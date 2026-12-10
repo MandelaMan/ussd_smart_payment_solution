@@ -15,7 +15,26 @@ describe("customer cancellation report", () => {
     assert.equal(def.dateFilter, true);
     assert.equal(def.available, undefined);
     assert.equal(isPartnerReport("customer-cancellation", "investor"), true);
-    assert.equal(isPartnerReport("customer-cancellation", "dstv"), true);
+    assert.equal(isPartnerReport("customer-cancellation", "dstv"), false);
+    assert.equal(isPartnerReport("customer-cancellation", "internet"), false);
+    assert.equal(isPartnerReport("dstv-iuc-roster", "dstv"), true);
+    assert.equal(isPartnerReport("pop-cam-cards", "dstv"), true);
+    assert.equal(isPartnerReport("dstv-customers-by-pop-building", "dstv"), true);
+    assert.equal(isPartnerReport("active-customers", "dstv"), true);
+    assert.equal(isPartnerReport("package-distribution", "dstv"), true);
+    assert.equal(isPartnerReport("dstv-customers-by-pop-building", "internet"), false);
+    assert.equal(isPartnerReport("dstv-iuc-roster", "internet"), false);
+    // Internal / finance reports must stay out of the DSTV partner catalog.
+    assert.equal(isPartnerReport("revenue-summary", "dstv"), false);
+    assert.equal(isPartnerReport("collection-efficiency", "dstv"), false);
+    assert.equal(isPartnerReport("expected-collections", "dstv"), false);
+    assert.equal(isPartnerReport("upcoming-invoices", "dstv"), false);
+    assert.equal(isPartnerReport("building-occupancy", "dstv"), false);
+    assert.equal(isPartnerReport("subscriber-census", "dstv"), false);
+    assert.equal(isPartnerReport("customers-by-pop-package", "dstv"), false);
+    assert.equal(isPartnerReport("new-subscribers", "dstv"), false);
+    assert.equal(isPartnerReport("churn-analysis", "dstv"), false);
+    assert.equal(isPartnerReport("monthly-payment-churn", "dstv"), false);
   });
 
   it("uses the stored cancellation reason as the move-out reason", () => {

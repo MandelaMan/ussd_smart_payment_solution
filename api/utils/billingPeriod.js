@@ -171,7 +171,7 @@ function computeTrialEndDate(anchorDate = new Date(), timeZone = DEFAULT_TZ) {
 /**
  * Service / TISP due date = payment (or signup) date + billing frequency period.
  * Quarterly → +3 months, yearly → +1 year, monthly → +1 month, custom → +N days.
- * TISP BillingCycle stays Monthly; only DueDate reflects the real period.
+ * TISP BillingCycle is mapped separately from the selected payment frequency.
  */
 function computeServiceDueDate({
   anchorDate = new Date(),
@@ -213,6 +213,69 @@ function dateOnlyYmd(value) {
 }
 
 /**
+ * Calendar date the customer says they already paid.
+ * Must be YYYY-MM-DD and not after today in the billing timezone.
+ */
+function parsePaymentMadeOn(value, timeZone = DEFAULT_TZ) {
+  const ymd = dateOnlyYmd(value);
+  if (!ymd || !/^\d{4}-\d{2}-\d{2}$/.test(ymd)) {
+    return { ok: false, error: "Enter the date the payment was made" };
+  }
+  const parsed = moment.tz(ymd, "YYYY-MM-DD", true, timeZone);
+  if (!parsed.isValid()) {
+    return { ok: false, error: "Enter a valid payment date" };
+  }
+  const today = moment.tz(timeZone).startOf("day");
+  if (parsed.clone().startOf("day").isAfter(today)) {
+    return { ok: false, error: "Payment date cannot be in the future" };
+  }
+  return { ok: true, date: ymd };
+}
+
+/**
+ * Next time an existing customer needs to pay. Used as the TISP due date and
+ * as the anchor for the Zoho Books recurring invoice. Must be today or later.
+ */
+function parseNextPaymentDueDate(value, timeZone = DEFAULT_TZ) {
+  const ymd = dateOnlyYmd(value);
+  if (!ymd || !/^\d{4}-\d{2}-\d{2}$/.test(ymd)) {
+    return { ok: false, error: "Enter the next payment due date" };
+  }
+  const parsed = moment.tz(ymd, "YYYY-MM-DD", true, timeZone);
+  if (!parsed.isValid()) {
+    return { ok: false, error: "Enter a valid next payment due date" };
+  }
+  const today = moment.tz(timeZone).startOf("day");
+  if (parsed.clone().startOf("day").isBefore(today)) {
+    return { ok: false, error: "Next payment due date cannot be in the past" };
+  }
+  return { ok: true, date: ymd };
+}
+
+/**
+ * Already-paid signup that covers the package: next service due is the
+ * payment date plus the selected billing frequency.
+ * Decoder-only payments do not move the internet due date.
+ */
+function resolveAdvancePaymentDueDate({
+  paymentDate,
+  paymentFrequency = "monthly",
+  customPeriodDays = null,
+  coversPackage = true,
+  timeZone = DEFAULT_TZ,
+} = {}) {
+  if (coversPackage !== true) return null;
+  const anchor = dateOnlyYmd(paymentDate);
+  if (!anchor) return null;
+  return computeServiceDueDate({
+    anchorDate: anchor,
+    paymentFrequency,
+    customPeriodDays,
+    timeZone,
+  });
+}
+
+/**
  * When the service / TISP due date is edited, Zoho should send the next
  * recurring invoice 7 days before that due. Returns null when the due date
  * did not change so pause-shifted profiles are left alone.
@@ -242,6 +305,82 @@ function clampRecurringStartDate(
   if (!start) return null;
   const today = moment.tz(now, timeZone).startOf("day").format("YYYY-MM-DD");
   return start < today ? today : start;
+}
+
+/**
+ * Next Zoho recurring send date from a service due date: 7 days before that due.
+ * If that day is today or earlier, step the due date forward by the billing
+ * period until the send date is strictly after today. Zoho creates and emails
+ * the child invoice immediately when start_date is today.
+ */
+function resolveFutureRecurringStartFromDue({
+  dueDate,
+  paymentFrequency = "monthly",
+  customPeriodDays = null,
+  now = new Date(),
+  timeZone = DEFAULT_TZ,
+} = {}) {
+  const due = dateOnlyYmd(dueDate);
+  if (!due) return null;
+  const today = moment.tz(now, timeZone).startOf("day").format("YYYY-MM-DD");
+  let cursor = due;
+  for (let i = 0; i < 4000; i++) {
+    const start = computeRecurringStartBeforeDue(
+      cursor,
+      RECURRING_LEAD_DAYS_BEFORE_DUE,
+      timeZone
+    );
+    if (start && start > today) {
+      return { startDate: start, dueDate: cursor };
+    }
+    const next = computeServiceDueDate({
+      anchorDate: cursor,
+      paymentFrequency,
+      customPeriodDays,
+      timeZone,
+    });
+    if (!next || next <= cursor) return null;
+    cursor = next;
+  }
+  return null;
+}
+
+/**
+ * A recurring replacement must not start today. Keep a future start date.
+ * A today-or-past date is treated as (due − 7) and rolled to the next cycle.
+ */
+function coerceRecurringStartAfterToday(
+  startDate,
+  {
+    paymentFrequency = "monthly",
+    customPeriodDays = null,
+    now = new Date(),
+    timeZone = DEFAULT_TZ,
+  } = {}
+) {
+  const today = moment.tz(now, timeZone).startOf("day").format("YYYY-MM-DD");
+  const requested = dateOnlyYmd(startDate);
+  if (requested && requested > today) return requested;
+  const due = requested
+    ? moment
+        .tz(requested, "YYYY-MM-DD", timeZone)
+        .add(RECURRING_LEAD_DAYS_BEFORE_DUE, "days")
+        .format("YYYY-MM-DD")
+    : computeServiceDueDate({
+        anchorDate: now,
+        paymentFrequency,
+        customPeriodDays,
+        timeZone,
+      });
+  return (
+    resolveFutureRecurringStartFromDue({
+      dueDate: due,
+      paymentFrequency,
+      customPeriodDays,
+      now,
+      timeZone,
+    })?.startDate || null
+  );
 }
 
 /**
@@ -324,9 +463,14 @@ module.exports = {
   resolveZohoPaymentTerms,
   computeTrialEndDate,
   computeServiceDueDate,
+  parsePaymentMadeOn,
+  parseNextPaymentDueDate,
+  resolveAdvancePaymentDueDate,
   computeRecurringStartBeforeDue,
   resolveRecurringStartForDueDateChange,
   clampRecurringStartDate,
+  resolveFutureRecurringStartFromDue,
+  coerceRecurringStartAfterToday,
   computeSignupRecurringWindow,
   resolveTispDueDateForEditBilling,
   buildPackageLabel,

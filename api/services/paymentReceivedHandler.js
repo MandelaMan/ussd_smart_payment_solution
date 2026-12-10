@@ -103,7 +103,33 @@ async function handleSubscriptionPaymentReceived({
   let tispError = null;
   let olt = { ok: true, skipped: true, reason: "not_checked" };
 
-  const effectiveSkipTisp = skipTisp || skipTispForDstvOnly;
+  let skipReason = skipTispForDstvOnly
+    ? "dstv_only"
+    : skipTisp
+      ? "caller_skip"
+      : null;
+  if (!skipReason && Number(amount) > 0) {
+    try {
+      const { shouldSkipSetIspPayment } = require("../utils/tispPaymentIdempotency");
+      const dedupe = await shouldSkipSetIspPayment({
+        referenceId,
+        customerNumber: canonicalRef,
+        amount,
+        source,
+      });
+      if (dedupe.skip) {
+        skipReason = dedupe.reason || "already_notified";
+        console.log(
+          `SetISPPayment skipped (${skipReason}) for ${canonicalRef}:`,
+          dedupe.existing?.reference_id || referenceId
+        );
+      }
+    } catch (e) {
+      console.warn("SetISPPayment idempotency check failed:", e.message);
+    }
+  }
+
+  const effectiveSkipTisp = Boolean(skipReason);
   if (!effectiveSkipTisp && Number(amount) > 0) {
     const payload = buildExternalTispPaymentPayload({
       customerNumber: canonicalRef,
@@ -124,7 +150,8 @@ async function handleSubscriptionPaymentReceived({
     } catch (e) {
       tispError = e.message || "TISP payment notification failed";
     }
-  } else if (skipTispForDstvOnly) {
+  } else if (effectiveSkipTisp) {
+    // Still treat as ok so pause credit / OLT reconnect can run.
     tispOk = true;
   }
 
@@ -176,6 +203,8 @@ async function handleSubscriptionPaymentReceived({
   return {
     ok: (tispOk || effectiveSkipTisp) && (olt.ok || olt.skipped),
     tispOk,
+    tispSkipped: effectiveSkipTisp,
+    tispSkipReason: skipReason,
     tispError,
     olt,
     customerNumber: canonicalRef,

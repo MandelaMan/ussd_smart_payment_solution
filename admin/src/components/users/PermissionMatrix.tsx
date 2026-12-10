@@ -69,6 +69,20 @@ function sourceBadge(sources: string[] | undefined) {
       </Badge>
     );
   }
+  if (sources.some((s) => s.startsWith("module:"))) {
+    return (
+      <Badge colorPalette="teal" size="sm" variant="subtle">
+        Module
+      </Badge>
+    );
+  }
+  if (sources.some((s) => s.startsWith("requires:"))) {
+    return (
+      <Badge colorPalette="teal" size="sm" variant="subtle">
+        Required
+      </Badge>
+    );
+  }
   return null;
 }
 

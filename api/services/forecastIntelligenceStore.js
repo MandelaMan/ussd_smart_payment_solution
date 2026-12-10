@@ -250,11 +250,11 @@ function buildRuleInsights({
     });
   }
 
-  if (kpis.collectionRate < 70 && kpis.mrr > 0) {
+  if (kpis.collectionRate != null && kpis.collectionRate < 70) {
     insights.push({
       severity: "danger",
       title: "Collection rate under 70%",
-      detail: `Period collection rate is ${kpis.collectionRate}% versus MRR obligation.`,
+      detail: `${kpis.collectionRate}% of the invoices raised in the period have been paid.`,
       action: "Open Revenue & Cash and Billing Health tabs.",
     });
   }
@@ -274,8 +274,9 @@ function buildRuleInsights({
 async function getVarianceAnalysis(filters = {}) {
   const range = resolveDateRange(filters.from, filters.to);
   const kpis = await getKpiSnapshot(filters, range);
-  const expected = kpis.mrr; // period obligation proxy
-  const actual = kpis.revenueCollected;
+  const raised = Number(kpis.invoiced) || 0;
+  const expected = raised > 0 ? raised : kpis.mrr;
+  const actual = raised > 0 ? Number(kpis.settledOnPeriodInvoices) || 0 : kpis.revenueCollected;
   const variance = actual - expected;
   const variancePct = expected > 0 ? round1((variance / expected) * 100) : 0;
   return {
@@ -284,7 +285,7 @@ async function getVarianceAnalysis(filters = {}) {
     actual,
     variance,
     variancePct,
-    label: "Collected vs MRR obligation",
+    label: raised > 0 ? "Paid on period invoices vs invoices raised" : "Collected vs MRR (nothing invoiced)",
   };
 }
 

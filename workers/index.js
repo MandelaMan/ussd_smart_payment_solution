@@ -6,6 +6,7 @@ const { startAllWorkers, closeAllWorkers } = require("../api/workers/registry");
 const { registerRepeatableJobs, triggerInitialSync } = require("../api/queue/schedulers");
 const { closeQueues } = require("../api/queue/manager");
 const { syncLog } = require("../api/lib/structuredLogger");
+const { ALL_INTEGRATIONS } = require("../api/queue/definitions");
 
 async function main() {
   const env = loadEnv();
@@ -29,16 +30,35 @@ async function main() {
   }
 
   startAllWorkers();
+  require("../api/services/reportScheduleStore").startReportScheduleRunner();
   await registerRepeatableJobs();
   await triggerInitialSync();
+  const {
+    startDailyJobWatch,
+    stopDailyJobWatch,
+    enqueueOverdueTispRemediationIfNeeded,
+  } = require("../api/services/dailyJobGuard");
+  startDailyJobWatch();
+  try {
+    const remediation = await enqueueOverdueTispRemediationIfNeeded();
+    syncLog.info("overdue_tisp_deploy_remediation", remediation);
+  } catch (err) {
+    syncLog.warn("overdue_tisp_deploy_remediation_failed", {
+      error: err?.message || String(err),
+    });
+  }
+  const { startLogArchiveScheduler, stopLogArchiveScheduler } = require("../api/services/logArchive");
+  startLogArchiveScheduler();
 
   syncLog.info("worker_process_ready", {
     concurrency: env.WORKER_CONCURRENCY,
-    integrations: 5,
+    integrations: ALL_INTEGRATIONS.length,
   });
 
   const shutdown = async (signal) => {
     syncLog.info("worker_shutdown", { signal });
+    stopDailyJobWatch();
+    stopLogArchiveScheduler();
     await closeAllWorkers();
     await closeQueues();
     process.exit(0);

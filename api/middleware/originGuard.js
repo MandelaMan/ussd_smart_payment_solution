@@ -19,6 +19,8 @@ const PUBLIC_MUTATION_PREFIXES = [
   "/api/payment/validation",
   "/api/payment/confirmation",
   "/api/payment/b2c",
+  // Bearer API keys, not the admin cookie. CSRF origin checks do not apply.
+  "/api/v1",
 ];
 
 function isPublicMutationPath(path) {

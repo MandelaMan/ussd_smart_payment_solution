@@ -24,6 +24,7 @@ const { DEFAULT_TZ } = require("../utils/billingPeriod");
 const {
   TISP_STANDARD_DUE_DATE,
   TISP_BILLING_CYCLE,
+  mapTispBillingCycle,
   TISP_RELEASE_PLACEHOLDER_IP,
   TISP_PPOE_PLACEHOLDER_STATIC_IP,
   TISP_PPOE_PACKAGE_IP_POOL,
@@ -148,6 +149,42 @@ async function postSetISPPayment(payload, meta = {}) {
   let httpStatus = null;
   let responseData = null;
   let logged = false;
+
+  const customerNumber =
+    meta.customerNumber || payload.BillRefNumber || payload.CustomerAccount || null;
+  const referenceId = meta.referenceId || payload.TransID || payload.ThirdPartyTransID || null;
+  const amount = meta.amount || payload.TransAmount || payload.Amount || null;
+
+  try {
+    const { shouldSkipSetIspPayment } = require("../utils/tispPaymentIdempotency");
+    const dedupe = await shouldSkipSetIspPayment({
+      referenceId,
+      customerNumber,
+      amount,
+      source: meta.channel || meta.source || null,
+    });
+    if (dedupe.skip) {
+      await logSetIspPaymentAttempt({
+        outcome: "skipped_duplicate",
+        url: ISP_PAYMENT_URL,
+        request: payload,
+        errorMessage: dedupe.reason,
+        customer_no: customerNumber,
+        transactionId: referenceId,
+        amount,
+        channel: meta.channel,
+        checkoutRequestId: meta.checkoutRequestId,
+      });
+      logged = true;
+      return {
+        skipped: true,
+        reason: dedupe.reason,
+        existingReferenceId: dedupe.existing?.reference_id || null,
+      };
+    }
+  } catch (e) {
+    console.warn("SetISPPayment idempotency check failed:", e.message);
+  }
 
   try {
     const r = await postTispJson(ISP_PAYMENT_URL, payload, { timeout: 20_000 });
@@ -518,6 +555,32 @@ function extractTispClientAccountId(payload) {
     : "";
 }
 
+/**
+ * CREATE and INSERT are the two TISP SetClientDetails types that add an
+ * account. If one is rejected, the other is the only alternate to try.
+ * UPDATE that reports the account is missing uses the same pair.
+ * Duplicate-account and package-missing errors stay with their existing handlers.
+ */
+function nextTispCreateInsertType(payload, err, meta = {}) {
+  if (meta._createInsertSwitched === true) return null;
+  const tx = String(payload?.TransactionType || "").toUpperCase();
+  if (tx === "CREATE") return "INSERT";
+  if (tx === "INSERT") {
+    if (isTispDuplicateAccountError(err) || isTispPackageMissingError(err)) {
+      return null;
+    }
+    return "CREATE";
+  }
+  if (
+    tx === "UPDATE" &&
+    meta.allowMissingAccountCreate !== false &&
+    isTispAccountMissingError(err)
+  ) {
+    return "INSERT";
+  }
+  return null;
+}
+
 /** TISP UPDATE / Client Status: account is not on TISP yet. */
 function isTispAccountMissingError(err) {
   const lower = tispErrorMessage(err).toLowerCase();
@@ -709,13 +772,18 @@ const getTISPCustomer = async (clientNo, options = {}) => {
 
 /**
  * Register or update a client on TISP (SetClientDetails).
- * Always forces BillingCycle to Monthly before send (create and update).
+ * Normalizes BillingCycle from the selected payment frequency before send.
  */
 async function postSetClientDetails(payload, meta = {}) {
   let httpStatus = null;
   let responseData = null;
-  // Invariant: TISP renews monthly — never map dashboard payment frequency here.
-  payload = { ...payload, BillingCycle: TISP_BILLING_CYCLE };
+  const billingCycle = mapTispBillingCycle(
+    meta.paymentFrequency ??
+      meta.payment_frequency ??
+      payload?.BillingCycle ??
+      payload?.billingcycle
+  );
+  payload = { ...payload, BillingCycle: billingCycle };
   const customerNumber =
     meta.customerNumber ??
     payload?.AccountNumber ??
@@ -902,6 +970,32 @@ async function postSetClientDetails(payload, meta = {}) {
           throw err;
         }
       }
+      const nextType = nextTispCreateInsertType(payload, parsed.message, meta);
+      if (nextType) {
+        const fromUpdate = String(payload.TransactionType || "").toUpperCase() === "UPDATE";
+        try {
+          return await postSetClientDetails(
+            { ...payload, TransactionType: nextType },
+            {
+              ...meta,
+              // UPDATE → INSERT may still switch to CREATE. CREATE ↔ INSERT stops after one flip.
+              _createInsertSwitched: fromUpdate ? meta._createInsertSwitched === true : true,
+              operation: "set_client_create",
+            }
+          );
+        } catch (switchErr) {
+          console.warn(
+            `TISP ${payload.TransactionType} failed; ${nextType} retry failed:`,
+            switchErr.message || switchErr
+          );
+          // CREATE/INSERT discovered the account already exists — keep the
+          // duplicate so callers can UPDATE. A missing-account UPDATE must
+          // still surface the original error if both create types fail.
+          if (!fromUpdate && isTispDuplicateAccountError(switchErr)) {
+            throw switchErr;
+          }
+        }
+      }
       throw err;
     }
 
@@ -1022,9 +1116,9 @@ function formatTispTelephone(phone) {
   return digits;
 }
 
-/** Always Monthly on TISP create/update — independent of dashboard payment frequency. */
-function tispBillingCycle() {
-  return TISP_BILLING_CYCLE;
+/** Map dashboard payment frequency → TISP BillingCycle (Monthly/Daily/Weekly/Quarterly/Annually). */
+function tispBillingCycle(paymentFrequency) {
+  return mapTispBillingCycle(paymentFrequency);
 }
 
 /** TISP Location/Router catalogs are keyed by POP name, not building name. */
@@ -1336,7 +1430,7 @@ function collectTispClientInput({
   return {
     packagetype,
     hasIp,
-    billingcycle: tispBillingCycle(),
+    billingcycle: tispBillingCycle(paymentFrequency),
     packageLabel,
     shortCode: String(TISP_DEFAULT_SHORTCODE).trim(),
     firstName: tispNamePart(firstName),
@@ -1397,12 +1491,14 @@ function buildTispSetClientPayload(input, transactionType) {
       ? lastRaw.toUpperCase()
       : "-";
   const routerLocation = tispRouterLocation(popName ?? input.pop_name);
+  const paymentFrequency =
+    input.paymentFrequency ?? input.payment_frequency;
   const packageLabel = buildTispPackageLabel({
     planName,
     categoryName,
     categoryCode: input.categoryCode ?? input.category_code,
     productName,
-    paymentFrequency: input.paymentFrequency ?? input.payment_frequency,
+    paymentFrequency,
     customPeriodDays: input.customPeriodDays ?? input.custom_period_days,
     price:
       input.price ??
@@ -1429,7 +1525,7 @@ function buildTispSetClientPayload(input, transactionType) {
     Package: packageLabel,
     Router: routerLocation,
     StaticIPAddress: staticIpAddress,
-    BillingCycle: tispBillingCycle(),
+    BillingCycle: tispBillingCycle(paymentFrequency),
     DueDate: formatTispDueDate(input.dueDate || TISP_STANDARD_DUE_DATE),
     PppoeUsername: String(
       input.ppoeUsername != null && String(input.ppoeUsername).trim() !== ""
@@ -1978,6 +2074,7 @@ module.exports = {
   extractTispClientAccountId,
   isTispAccountMissingError,
   isTispPackageMissingError,
+  nextTispCreateInsertType,
   ensureTispPackage,
   tispLabelFromProduct,
   syncProductToTisp,

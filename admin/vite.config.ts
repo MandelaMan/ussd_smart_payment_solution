@@ -151,6 +151,9 @@ export default defineConfig({
   },
   resolve: {
     dedupe: ["react", "react-dom"],
+    // Compiled .js twins used to sit next to the .tsx sources. Prefer the sources so
+    // edits are what the dev server and production build actually serve.
+    extensions: [".tsx", ".ts", ".jsx", ".mjs", ".js", ".json"],
   },
   optimizeDeps: {
     include: [

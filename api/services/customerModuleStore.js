@@ -1,8 +1,16 @@
 const crypto = require("crypto");
 const { getPool, query } = require("../config/db");
-const { validateIpForBuilding } = require("../config/buildingIpRules");
+const {
+  validateIpForBuilding,
+  getBuildingIpRules,
+  suggestNextIpAddresses,
+  inspectIpAssignment,
+} = require("../config/buildingIpRules");
 const catalogStore = require("./packageCatalogStore");
-const { normalizeSubscriptionStatus } = require("../utils/subscriptionStatus");
+const {
+  normalizeSubscriptionStatus,
+  subscriptionStatusForDisplay,
+} = require("../utils/subscriptionStatus");
 const {
   formatDateOnly,
 } = require("../utils/lastPaymentDate");
@@ -10,6 +18,10 @@ const { computeTrialEndDate } = require("../utils/billingPeriod");
 const { resolvePauseBalance } = require("../utils/pauseCredit");
 const { formatProductNameForDisplay } = require("../utils/productNameDisplay");
 const { resolveTvCountForProduct, resolveExtraDecoderCountForProduct } = require("../utils/zohoInvoiceLineItems");
+const {
+  parseStoredDecoderSerialSlots,
+  resolveDecoderSerials,
+} = require("../utils/dstvSetup");
 const {
   buildCustomerNumber,
   liveCustomerNumber,
@@ -27,6 +39,15 @@ const {
   assertProductMatchesPremise,
   assertProductAssignable,
 } = require("../utils/productPremise");
+const {
+  catalogPackageLookup,
+  duplicateCatalogPackageMessage,
+} = require("../utils/packageIdentity");
+const {
+  buildCustomerSearchFilter,
+  isShopSearchTerm,
+  shopIdentityMatchSql,
+} = require("../utils/customerSearch");
 
 /** Keep sync error columns short — TISP often returns full HTML error pages. */
 function sanitizeSyncError(message, maxLen = 240) {
@@ -40,103 +61,6 @@ function sanitizeSyncError(message, maxLen = 240) {
 
 function escapeLike(term) {
   return String(term).replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_");
-}
-
-/**
- * @param {string} term
- * @param {{ mode?: "fuzzy" | "exact" }} [options]
- * - fuzzy: substring match (default customers list)
- * - exact: billing gaps — exact CN/apt/name, or CN ending with the token
- *   (e.g. t506 → ET-T506). No starts-with prefixes (t50 must not hit T501–T506).
- */
-function buildCustomerSearchFilter(term, options = {}) {
-  const raw = String(term || "").trim();
-  if (!raw || raw === "undefined") return null;
-
-  const mode = options.mode === "exact" ? "exact" : "fuzzy";
-  const upper = raw.toUpperCase();
-  const compact = upper.replace(/[\s\-_/]+/g, "");
-
-  if (mode === "exact") {
-    // Hyphen boundary: ET-T506 matches t506 / T506; ET-T501 does not match t50.
-    const hyphenSuffix = `%-${escapeLike(upper)}`;
-    return {
-      sql: `(
-        UPPER(REPLACE(REPLACE(REPLACE(c.customer_number, '-', ''), ' ', ''), '_', '')) = ?
-        OR UPPER(TRIM(c.customer_number)) = ?
-        OR UPPER(TRIM(c.apartment_number)) = ?
-        OR UPPER(TRIM(c.business_name)) = ?
-        OR UPPER(TRIM(c.shop_location)) = ?
-        OR UPPER(TRIM(c.block)) = ?
-        OR UPPER(TRIM(CONCAT_WS(' ', c.first_name, c.middle_name, c.last_name))) = ?
-        OR UPPER(TRIM(CONCAT_WS(' ', c.first_name, c.last_name))) = ?
-        OR UPPER(TRIM(c.customer_number)) LIKE ?
-        OR RIGHT(
-          UPPER(REPLACE(REPLACE(REPLACE(c.customer_number, '-', ''), ' ', ''), '_', '')),
-          ?
-        ) = ?
-      )`,
-      params: [
-        compact,
-        upper,
-        upper,
-        upper,
-        upper,
-        upper,
-        upper,
-        upper,
-        hyphenSuffix,
-        compact.length,
-        compact,
-      ],
-    };
-  }
-
-  const escaped = escapeLike(raw);
-  const like = `%${escaped}%`;
-  const normalized = raw.toUpperCase().replace(/\s+/g, "");
-  const likeNormalized = `%${escapeLike(normalized)}%`;
-  const prefix = `${escapeLike(upper)}%`;
-
-  // Prefer equality / prefix (index-friendly) before contains-anywhere name matches.
-  return {
-    sql: `(
-      UPPER(TRIM(c.apartment_number)) = ?
-      OR UPPER(TRIM(c.customer_number)) = ?
-      OR UPPER(REPLACE(REPLACE(REPLACE(c.customer_number, '-', ''), ' ', ''), '_', '')) = ?
-      OR UPPER(c.customer_number) LIKE ?
-      OR UPPER(c.apartment_number) LIKE ?
-      OR UPPER(c.business_name) LIKE ?
-      OR UPPER(c.shop_location) LIKE ?
-      OR UPPER(c.block) LIKE ?
-      OR UPPER(REPLACE(c.customer_number, '-', '')) LIKE ?
-      OR RIGHT(
-        UPPER(REPLACE(REPLACE(REPLACE(c.customer_number, '-', ''), ' ', ''), '_', '')),
-        ?
-      ) = ?
-      OR c.first_name LIKE ?
-      OR c.middle_name LIKE ?
-      OR c.last_name LIKE ?
-      OR CONCAT_WS(' ', c.first_name, c.middle_name, c.last_name) LIKE ?
-    )`,
-    params: [
-      upper,
-      upper,
-      compact,
-      prefix,
-      prefix,
-      prefix,
-      prefix,
-      prefix,
-      likeNormalized,
-      compact.length,
-      compact,
-      like,
-      like,
-      like,
-      like,
-    ],
-  };
 }
 
 /** Random 7-char PPPoE password — letters, digits, and common specials. */
@@ -209,7 +133,8 @@ async function archiveCancelledCustomerIdentity(customerId, identity = {}) {
      SET customer_number = ?,
          ip_address = NULL,
          ppoe_username = NULL,
-         dstv_decoder_serial = NULL
+         dstv_decoder_serial = NULL,
+         dstv_extra_decoder_serials = NULL
      WHERE id = ? AND status = 'cancelled'`,
     [archived, id]
   );
@@ -290,6 +215,7 @@ async function releaseCancelledIdentityForReuse({
   customerNumber = null,
   ipAddress = null,
   dstvDecoderSerial = null,
+  dstvDecoderSerials = null,
   excludeCustomerId = null,
 } = {}) {
   const number = String(customerNumber || "").trim();
@@ -316,7 +242,8 @@ async function releaseCancelledIdentityForReuse({
          SET customer_number = ?,
              ip_address = NULL,
              ppoe_username = NULL,
-             dstv_decoder_serial = NULL
+             dstv_decoder_serial = NULL,
+             dstv_extra_decoder_serials = NULL
          WHERE id = ? AND status = 'cancelled'`,
         [archived, row.id]
       );
@@ -350,14 +277,25 @@ async function releaseCancelledIdentityForReuse({
     }
   }
 
-  const serial = normalizeDstvDecoderSerial(dstvDecoderSerial);
-  if (serial) {
+  const serials = [];
+  const addSerial = (value) => {
+    const serial = normalizeDstvDecoderSerial(value);
+    if (serial && !serials.includes(serial)) serials.push(serial);
+  };
+  addSerial(dstvDecoderSerial);
+  const extraSerials = Array.isArray(dstvDecoderSerials)
+    ? dstvDecoderSerials
+    : [];
+  for (const extra of extraSerials) addSerial(extra);
+
+  for (const serial of serials) {
     const holders = await query(
       `SELECT id, customer_number, first_name, middle_name, last_name, status
        FROM customers
        WHERE dstv_decoder_serial = ?
+          OR JSON_CONTAINS(dstv_extra_decoder_serials, JSON_QUOTE(?))
        LIMIT 5`,
-      [serial]
+      [serial, serial]
     );
     for (const row of holders) {
       if (excludeCustomerId && Number(row.id) === Number(excludeCustomerId)) {
@@ -373,7 +311,8 @@ async function releaseCancelledIdentityForReuse({
       }
       await query(
         `UPDATE customers
-         SET dstv_decoder_serial = NULL
+         SET dstv_decoder_serial = NULL,
+             dstv_extra_decoder_serials = NULL
          WHERE id = ? AND status = 'cancelled'`,
         [row.id]
       );
@@ -533,12 +472,24 @@ function mapCustomerRow(row) {
     buildingDstvSetup,
     dstvSerialRequired,
     dstvDecoderSerial: row.dstv_decoder_serial || null,
-    dstvSerialMissing: dstvSerialRequired && !String(row.dstv_decoder_serial || "").trim(),
-    subscriptionStatus: normalizeSubscriptionStatus(row.subscription_status),
+    dstvExtraDecoderSerials: parseStoredDecoderSerialSlots(
+      row.dstv_extra_decoder_serials
+    ),
+    dstvSerialMissing:
+      dstvSerialRequired && !String(row.dstv_decoder_serial || "").trim(),
+    subscriptionStatus: subscriptionStatusForDisplay(
+      row.subscription_status,
+      row.tisp_due_date
+    ),
     tispSyncStatus: row.tisp_sync_status || "pending",
     tispSyncError: sanitizeSyncError(row.tisp_sync_error),
     zohoBillingStatus: row.zoho_billing_status || "pending",
     zohoBillingError: sanitizeSyncError(row.zoho_billing_error),
+    formerTenantPromptDismissedAt: (() => {
+      if (!row.former_tenant_prompt_dismissed_at) return null;
+      const at = new Date(row.former_tenant_prompt_dismissed_at);
+      return Number.isNaN(at.getTime()) ? null : at.toISOString();
+    })(),
     zohoSignupInvoiceId: row.zoho_signup_invoice_id || null,
     zohoSignupInvoiceEmailedAt: row.zoho_signup_invoice_emailed_at || null,
     trialPeriodEnabled: Boolean(row.trial_period_enabled),
@@ -566,6 +517,7 @@ function mapCustomerRow(row) {
     pauseEndDate: formatDateOnly(row.pause_end_date),
     pauseReason: row.pause_reason || null,
     pauseIndefinite: Number(row.pause_indefinite) === 1,
+    iptvUserId: row.iptv_user_id ? String(row.iptv_user_id) : null,
     pauseCreditDays:
       row.pause_credit_days != null ? Number(row.pause_credit_days) : null,
     pauseOriginalDueDate: formatDateOnly(row.pause_original_due_date),
@@ -677,7 +629,7 @@ async function listBuildings(filters = {}) {
     `SELECT b.id, b.pop_id, b.name,
             b.address_attention, b.address_street, b.address_street2, b.address_po_box,
             b.address_city, b.address_state, b.address_zip, b.address_country,
-            b.building_code, b.ip_prefixes, b.created_at,
+            b.building_code, b.dstv_partner_amount, b.ip_prefixes, b.created_at,
             p.name AS pop_name,
             p.c2b_code, p.b2b_code, p.ip_setup, p.dstv_setup,
             p.ip_prefixes AS pop_ip_prefixes
@@ -761,6 +713,13 @@ function mapPopOltRow(row) {
 /** @deprecated Use mapPopOltRow */
 const mapBuildingOltRow = mapPopOltRow;
 
+function mapBuildingDstvPartnerAmount(row) {
+  const raw = row?.dstv_partner_amount ?? row?.dstvPartnerAmount;
+  if (raw == null || raw === "") return null;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.round(n * 100) / 100 : null;
+}
+
 function mapBuildingRow(row, olts = []) {
   return {
     id: row.id,
@@ -768,6 +727,7 @@ function mapBuildingRow(row, olts = []) {
     popName: row.pop_name || null,
     name: row.name,
     buildingCode: row.building_code || null,
+    dstvPartnerAmount: mapBuildingDstvPartnerAmount(row),
     c2bCode: row.c2b_code,
     b2bCode: row.b2b_code,
     ipSetup: row.ip_setup,
@@ -1037,6 +997,15 @@ async function createBuilding(data) {
       ? normalizeBuildingCode(data.buildingCode)
       : null;
 
+  let dstvPartnerAmount = 3370;
+  if (data.dstvPartnerAmount !== undefined && data.dstvPartnerAmount !== null && data.dstvPartnerAmount !== "") {
+    const n = Number(data.dstvPartnerAmount);
+    if (!Number.isFinite(n) || n <= 0) {
+      throw new Error("DSTV partner amount must be a positive number");
+    }
+    dstvPartnerAmount = Math.round(n * 100) / 100;
+  }
+
   let ipPrefixes = [];
   if (String(pop.ip_setup).toUpperCase() === "STATIC") {
     ipPrefixes = normalizeIpPrefixes(data.ipPrefixes || []);
@@ -1049,13 +1018,15 @@ async function createBuilding(data) {
 
   const result = await query(
     `INSERT INTO buildings (
-       pop_id, name, building_code, address_attention, address_street, address_street2, address_po_box,
+       pop_id, name, building_code, dstv_partner_amount,
+       address_attention, address_street, address_street2, address_po_box,
        address_city, address_state, address_zip, address_country, ip_prefixes
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       popId,
       name,
       buildingCode,
+      dstvPartnerAmount,
       address.addressAttention,
       address.addressStreet,
       address.addressStreet2,
@@ -1093,6 +1064,19 @@ async function updateBuilding(id, data) {
     data.buildingCode !== undefined
       ? normalizeBuildingCode(data.buildingCode)
       : existing.building_code || null;
+
+  let dstvPartnerAmount = mapBuildingDstvPartnerAmount(existing) ?? 3370;
+  if (data.dstvPartnerAmount !== undefined) {
+    if (data.dstvPartnerAmount === null || data.dstvPartnerAmount === "") {
+      dstvPartnerAmount = 3370;
+    } else {
+      const n = Number(data.dstvPartnerAmount);
+      if (!Number.isFinite(n) || n <= 0) {
+        throw new Error("DSTV partner amount must be a positive number");
+      }
+      dstvPartnerAmount = Math.round(n * 100) / 100;
+    }
+  }
 
   const addressIncoming = normalizeBuildingAddressFields(data);
   const pickAddress = (key, column) =>
@@ -1139,7 +1123,7 @@ async function updateBuilding(id, data) {
 
   await query(
     `UPDATE buildings
-     SET pop_id = ?, name = ?, building_code = ?,
+     SET pop_id = ?, name = ?, building_code = ?, dstv_partner_amount = ?,
          address_attention = ?, address_street = ?, address_street2 = ?,
          address_po_box = ?, address_city = ?, address_state = ?,
          address_zip = ?, address_country = ?, ip_prefixes = ?
@@ -1148,6 +1132,7 @@ async function updateBuilding(id, data) {
       popId,
       name,
       buildingCode,
+      dstvPartnerAmount,
       addressAttention,
       addressStreet,
       addressStreet2,
@@ -1351,6 +1336,15 @@ async function deleteBuildingOlt(id) {
   return deletePopOlt(id);
 }
 
+function withTispPackageName(product) {
+  if (!product) return product;
+  const { tispLabelFromProduct } = require("../controllers/tisp.controller");
+  return {
+    ...product,
+    tispPackageName: tispLabelFromProduct(product) || "",
+  };
+}
+
 async function listProducts(filters = {}) {
   const clauses = ["1=1"];
   const params = [];
@@ -1431,7 +1425,7 @@ async function listProducts(filters = {}) {
     [...params, limit, offset]
   );
 
-  const products = rows;
+  const products = rows.map(withTispPackageName);
   const total = Number(countRow.total);
   return {
     products,
@@ -1481,7 +1475,7 @@ async function getProductListRow(id) {
   const rows = await query(`${PRODUCT_LIST_SELECT} WHERE p.id = ? LIMIT 1`, [
     id,
   ]);
-  return rows[0] || null;
+  return withTispPackageName(rows[0] || null);
 }
 
 async function getProductById(id) {
@@ -1503,28 +1497,33 @@ async function getProductById(id) {
   return rows[0] || null;
 }
 
-async function assertUniquePriceInBuilding(
+/**
+ * A package is one catalog variant (category + plan + billing period)
+ * at one speed and extra bandwidth, per building and premise.
+ * The same plan can be offered again when speed or extra bandwidth differs.
+ */
+async function assertCatalogPackageAvailable({
+  planVariantId,
   buildingId,
-  price,
+  premiseType,
+  mbps,
+  extraBandwidth,
   excludeProductId = null,
-  premiseType = "apartment"
-) {
-  const params = [buildingId, Number(price), productPremiseType({ premiseType })];
-  let sql = `SELECT id
-             FROM products
-             WHERE building_id = ? AND price = ? AND premise_type = ?`;
-  if (excludeProductId != null) {
-    sql += ` AND id <> ?`;
-    params.push(Number(excludeProductId));
-  }
-  sql += ` LIMIT 1`;
+}) {
+  const variantId = Number(planVariantId);
+  if (!Number.isFinite(variantId) || variantId <= 0) return;
 
-  const rows = await query(sql, params);
+  const lookup = catalogPackageLookup({
+    planVariantId: variantId,
+    buildingId,
+    premiseType,
+    mbps,
+    extraBandwidth,
+    excludeProductId,
+  });
+  const rows = await query(lookup.sql, lookup.params);
   if (rows[0]) {
-    const label = params[2] === "shop" ? "shop" : "apartment";
-    throw new Error(
-      `Another ${label} package in this building already uses this price`
-    );
+    throw new Error(duplicateCatalogPackageMessage(lookup.premise));
   }
 }
 
@@ -1541,7 +1540,6 @@ async function createProduct(data) {
 
   const building = await getBuildingById(buildingId);
   if (!building) throw new Error("Building not found");
-  await assertUniquePriceInBuilding(buildingId, price, null, premiseType);
 
   const dstvOnly = Boolean(variant.isDstvOnly);
   let resolvedMbps;
@@ -1555,6 +1553,14 @@ async function createProduct(data) {
       throw new Error("Bandwidth (Mbps) must be greater than 0");
     }
   }
+
+  await assertCatalogPackageAvailable({
+    planVariantId,
+    buildingId,
+    premiseType,
+    mbps: resolvedMbps,
+    extraBandwidth: resolvedExtra,
+  });
 
   let monthly = monthlyPrice != null ? Number(monthlyPrice) : null;
   if (monthly == null) {
@@ -1643,6 +1649,7 @@ async function updateProduct(id, data) {
   }
 
   let nextMbps = Number(existing.mbps);
+  let nextExtra = Math.max(0, Number(existing.extra_bandwidth) || 0);
   let dstvOnly = catalogStore.isDstvOnlyCategory(existing.category_code);
   let resolvedVariant = null;
   if (data.planVariantId != null) {
@@ -1652,6 +1659,7 @@ async function updateProduct(id, data) {
     if (!resolvedVariant) throw new Error("Invalid plan variant");
     dstvOnly = Boolean(resolvedVariant.isDstvOnly);
     nextMbps = dstvOnly ? 0 : Number(resolvedVariant.defaultMbps);
+    if (dstvOnly) nextExtra = 0;
     fields.push(
       "plan_variant_id = ?",
       "name = ?",
@@ -1693,6 +1701,7 @@ async function updateProduct(id, data) {
     if (src !== undefined) {
       const value = transform(src);
       if (key === "mbps") nextMbps = value;
+      if (key === "extra_bandwidth") nextExtra = value;
       fields.push(`${key} = ?`);
       params.push(value);
     }
@@ -1714,15 +1723,28 @@ async function updateProduct(id, data) {
       fields.push("extra_bandwidth = ?");
       params.push(0);
     }
+    nextMbps = 0;
+    nextExtra = 0;
     if (!fields.some((f) => f.startsWith("name"))) {
       fields.push("name = ?");
       params.push(catalogStore.DSTV_ONLY_PRODUCT_NAME);
     }
   }
 
-  const nextPrice =
-    data.price !== undefined ? Number(data.price) : Number(existing.price);
-  await assertUniquePriceInBuilding(nextBuildingId, nextPrice, id, nextPremiseType);
+  const nextPlanVariantId =
+    data.planVariantId != null
+      ? Number(data.planVariantId)
+      : existing.plan_variant_id != null
+        ? Number(existing.plan_variant_id)
+        : null;
+  await assertCatalogPackageAvailable({
+    planVariantId: nextPlanVariantId,
+    buildingId: nextBuildingId,
+    premiseType: nextPremiseType,
+    mbps: nextMbps,
+    extraBandwidth: nextExtra,
+    excludeProductId: id,
+  });
 
   if (!fields.length) throw new Error("No changes to save");
   params.push(id);
@@ -1939,7 +1961,10 @@ async function listCustomers(filters = {}) {
   const { subscriptionStatusFilterClause } = require("../utils/subscriptionStatus");
   const clauses = ["1=1"];
   const params = [];
-  if (filters.accountStatus) {
+  if (filters.liveAccounts) {
+    clauses.push("c.status = 'active'");
+    clauses.push("UPPER(c.customer_number) NOT LIKE '%-CXL-%'");
+  } else if (filters.accountStatus) {
     clauses.push("c.status = ?");
     params.push(filters.accountStatus);
   }
@@ -1958,12 +1983,29 @@ async function listCustomers(filters = {}) {
     clauses.push("cat.id = ?");
     params.push(filters.categoryId);
   }
+  if (filters.planId) {
+    clauses.push("pl.id = ?");
+    params.push(Number(filters.planId));
+  }
+  if (filters.popId) {
+    clauses.push("b.pop_id = ?");
+    params.push(Number(filters.popId));
+  }
+  if (filters.paymentFrequency) {
+    clauses.push("c.payment_frequency = ?");
+    params.push(String(filters.paymentFrequency));
+  }
   if (filters.hasDstv === true || filters.hasDstv === 1 || filters.hasDstv === "true") {
     clauses.push("p.has_dstv = 1");
   }
   if (filters.customerType) {
     clauses.push("c.customer_type = ?");
     params.push(filters.customerType);
+  }
+  const productId = Number(filters.productId);
+  if (Number.isFinite(productId) && productId > 0) {
+    clauses.push("c.product_id = ?");
+    params.push(productId);
   }
   const premiseType = normalizePremiseType(filters.premiseType);
   if (filters.premiseType && (premiseType === "shop" || String(filters.premiseType).toLowerCase() === "apartment")) {
@@ -1983,49 +2025,100 @@ async function listCustomers(filters = {}) {
     : Math.min(100, Math.max(1, Number(filters.limit) || 25));
   const offset = (page - 1) * limit;
 
-  const { resolveListSort } = require("../utils/listSort");
+  const { resolveListSort, ipv4OrderSql } = require("../utils/listSort");
+  const customerListSort = require("../utils/customerListSort");
   const sort = resolveListSort(filters, {
     allowed: [
       { key: "customerType", sql: "c.customer_type" },
-      { key: "customerName", sql: "c.last_name" },
-      { key: "customerNumber", sql: "c.customer_number" },
+      { key: "customerName", orderSql: customerListSort.customerName },
+      {
+        key: "ipAddress",
+        orderSql: (dir) => `${ipv4OrderSql("c.ip_address")} ${dir}`,
+      },
+      { key: "customerNumber", orderSql: customerListSort.customerNumber },
+      { key: "popName", sql: "pop.name" },
       { key: "buildingName", sql: "b.name" },
       { key: "apartmentNumber", sql: "c.apartment_number" },
       { key: "productName", sql: "p.name" },
-      { key: "paymentFrequency", sql: "c.payment_frequency" },
-      { key: "subscriptionStatus", sql: "c.subscription_status" },
-      { key: "tispDueDate", sql: "COALESCE(ts.due_date, '')" },
+      { key: "productMbps", orderSql: customerListSort.productMbps },
+      { key: "paymentFrequency", orderSql: customerListSort.paymentFrequency },
+      { key: "subscriptionStatus", orderSql: customerListSort.subscriptionStatus },
+      { key: "tispDueDate", orderSql: customerListSort.tispDueDate },
       { key: "lastPaymentDate", sql: LAST_PAYMENT_SORT_EXPR },
-      { key: "packagePrice", sql: "c.package_price" },
+      { key: "packagePrice", orderSql: customerListSort.packagePrice },
     ],
     defaultSort: { sortBy: "customerName", sortDir: "asc" },
     defaultOrderClause: "c.created_at DESC",
   });
 
-  const needsProductJoin = Boolean(filters.categoryId) || Boolean(filters.hasDstv);
-  const [countRow] = await query(
-    needsProductJoin
-      ? `SELECT COUNT(*) AS total
-     FROM customers c
+  // Match CUSTOMER_SELECT joins so totals cannot exceed rows the page query can return
+  // (orphaned building_id / product_id would otherwise inflate COUNT while data stays empty).
+  const countJoins = `JOIN buildings b ON b.id = c.building_id
+     JOIN pops pop ON pop.id = b.pop_id
      JOIN products p ON p.id = c.product_id
      LEFT JOIN package_plan_variants v ON v.id = p.plan_variant_id
      LEFT JOIN package_plans pl ON pl.id = v.plan_id
-     LEFT JOIN package_categories cat ON cat.id = pl.category_id
-     WHERE ${clauses.join(" AND ")}`
-      : `SELECT COUNT(*) AS total
-     FROM customers c
-     WHERE ${clauses.join(" AND ")}`,
-    params
-  );
+     LEFT JOIN package_categories cat ON cat.id = pl.category_id`;
+  const whereSql = clauses.join(" AND ");
+  // Count and page are independent reads. Waiting for one before the other
+  // doubled the round trip on every search.
+  const pageSql = `${CUSTOMER_SELECT} WHERE ${whereSql}
+       ORDER BY ${sort.orderClause} LIMIT ? OFFSET ?`;
+  const pageParams = [...params, limit, offset];
+  let countRows;
+  let rows;
+  try {
+    [countRows, rows] = await Promise.all([
+      query(
+        `SELECT COUNT(*) AS total
+         FROM customers c
+         ${countJoins}
+         WHERE ${whereSql}`,
+        params
+      ),
+      query(pageSql, pageParams),
+    ]);
+  } catch (err) {
+    // Fancy ORDER BY (name / REGEXP / INET_ATON) can fail on older SQL modes.
+    // Fall back so the list still loads instead of returning an empty error page.
+    console.warn(
+      `listCustomers query failed (${sort.orderClause.slice(0, 80)}…):`,
+      err.message
+    );
+    [countRows, rows] = await Promise.all([
+      query(
+        `SELECT COUNT(*) AS total
+         FROM customers c
+         ${countJoins}
+         WHERE ${whereSql}`,
+        params
+      ),
+      query(
+        `${CUSTOMER_SELECT} WHERE ${whereSql}
+         ORDER BY c.created_at DESC, c.id DESC LIMIT ? OFFSET ?`,
+        pageParams
+      ),
+    ]);
+  }
+  const countRow = countRows[0];
 
-  const rows = await query(
-    `${CUSTOMER_SELECT} WHERE ${clauses.join(" AND ")}
-     ORDER BY ${sort.orderClause} LIMIT ? OFFSET ?`,
-    [...params, limit, offset]
-  );
+  // Display-only mapping on list. Persisting status here wrote Suspended for
+  // every past-due row on each page load and could time out / abort the list.
+  const data = [];
+  for (const row of rows) {
+    try {
+      const customer = mapCustomerRow(row);
+      if (customer) data.push(customer);
+    } catch (err) {
+      console.warn(
+        `listCustomers map failed for customer ${row?.id || "?"}:`,
+        err.message
+      );
+    }
+  }
 
   return {
-    data: rows.map(mapCustomerRow),
+    data,
     pagination: {
       page,
       limit,
@@ -2037,7 +2130,25 @@ async function listCustomers(filters = {}) {
 
 async function getCustomerById(id) {
   const rows = await query(`${CUSTOMER_SELECT} WHERE c.id = ? LIMIT 1`, [id]);
-  return mapCustomerRow(rows[0]);
+  const customer = mapCustomerRow(rows[0]);
+  await persistDisplayedSubscriptionStatus(rows[0], customer);
+  return customer;
+}
+
+/** Write Suspended when a past due date is the real service state. */
+async function persistDisplayedSubscriptionStatus(row, customer) {
+  if (!row || !customer?.id) return;
+  if (String(row.status || "").toLowerCase() === "cancelled") return;
+  const stored = normalizeSubscriptionStatus(row.subscription_status);
+  if (!customer.subscriptionStatus || customer.subscriptionStatus === stored) return;
+  try {
+    await updateCustomerSubscriptionStatus(customer.id, customer.subscriptionStatus);
+  } catch (err) {
+    console.warn(
+      `subscription status reconcile failed for ${customer.customerNumber || customer.id}:`,
+      err.message
+    );
+  }
 }
 
 async function getCustomerContext(id) {
@@ -2199,6 +2310,17 @@ async function updateCustomerZohoBillingStatus(id, billingStatus, billingError =
     `UPDATE customers SET zoho_billing_status = ?, zoho_billing_error = ? WHERE id = ?`,
     [billingStatus, billingError, id]
   );
+}
+
+/** Staff already fixed this contact in Zoho Books; stop showing the reuse warning. */
+async function dismissFormerTenantPrompt(id) {
+  await query(
+    `UPDATE customers
+     SET former_tenant_prompt_dismissed_at = COALESCE(former_tenant_prompt_dismissed_at, NOW())
+     WHERE id = ?`,
+    [id]
+  );
+  return getCustomerById(id);
 }
 
 /**
@@ -2448,28 +2570,16 @@ function normalizeDstvDecoderSerial(value) {
   return serial || null;
 }
 
-function assertDstvDecoderSerial(product, building, serial) {
-  if (!product?.has_dstv) return;
-  const setup = building?.dstv_setup || "decoder";
-  if (setup !== "decoder") return;
-  const normalized = normalizeDstvDecoderSerial(serial);
-  if (!normalized) {
-    throw new Error(
-      "DSTV decoder IUC/Serial number is required for DSTV packages in decoder buildings"
-    );
-  }
-  if (normalized.length < 4 || normalized.length > 50) {
-    throw new Error("DSTV decoder serial must be between 4 and 50 characters");
-  }
-}
-
 async function findCustomerByDstvSerial(serial) {
   const normalized = normalizeDstvDecoderSerial(serial);
   if (!normalized) return null;
   const rows = await query(
     `SELECT id, customer_number, first_name, middle_name, last_name, status
-     FROM customers WHERE dstv_decoder_serial = ? LIMIT 1`,
-    [normalized]
+     FROM customers
+     WHERE dstv_decoder_serial = ?
+        OR JSON_CONTAINS(dstv_extra_decoder_serials, JSON_QUOTE(?))
+     LIMIT 1`,
+    [normalized, normalized]
   );
   return rows[0] || null;
 }
@@ -2482,6 +2592,16 @@ async function assertDstvSerialUnique(serial, excludeCustomerId = null) {
     dstvDecoderSerial: normalized,
     excludeCustomerId,
   });
+}
+
+async function assertDstvSerialsUnique(serials, excludeCustomerId = null) {
+  const seen = new Set();
+  for (const serial of serials) {
+    const normalized = normalizeDstvDecoderSerial(serial);
+    if (!normalized || seen.has(normalized)) continue;
+    seen.add(normalized);
+    await assertDstvSerialUnique(normalized, excludeCustomerId);
+  }
 }
 
 async function validateAndNormalizeCustomerEmail(data, { existingCustomer = null } = {}) {
@@ -2634,16 +2754,6 @@ async function createCustomer(data) {
     premiseType
   );
 
-  const dstvDecoderSerial = normalizeDstvDecoderSerial(data.dstvDecoderSerial);
-  assertDstvDecoderSerial(product, building, dstvDecoderSerial);
-
-  // Cancelled prior tenants still hold UNIQUE keys — free them for the new occupant.
-  await releaseCancelledIdentityForReuse({
-    customerNumber,
-    ipAddress: resolvedIp,
-    dstvDecoderSerial,
-  });
-
   const tispPassword = dstvOnly
     ? null
     : building.ip_setup === "STATIC"
@@ -2676,6 +2786,23 @@ async function createCustomer(data) {
     data.extraDecoderCount,
     building
   );
+  const resolvedDecoders = resolveDecoderSerials({
+    product,
+    building,
+    primary: data.dstvDecoderSerial,
+    extras: data.dstvExtraDecoderSerials,
+    extraCount: extraDecoderCount,
+  });
+  const dstvDecoderSerial = resolvedDecoders.primary;
+  const dstvExtraDecoderSerials = resolvedDecoders.extras;
+
+  // Cancelled prior tenants still hold UNIQUE keys — free them for the new occupant.
+  await releaseCancelledIdentityForReuse({
+    customerNumber,
+    ipAddress: resolvedIp,
+    dstvDecoderSerial,
+    dstvDecoderSerials: dstvExtraDecoderSerials,
+  });
 
   let decoderFeeRequired = 0;
   let decoderFeeAmount = null;
@@ -2740,8 +2867,9 @@ async function createCustomer(data) {
        customer_number, tisp_password, ppoe_username, package_price, tv_count,
        extra_decoder_count,
        decoder_fee_amount, decoder_fee_required, dstv_decoder_serial,
+       dstv_extra_decoder_serials,
        trial_period_enabled, trial_ends_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       names.first_name,
       names.middle_name,
@@ -2779,6 +2907,9 @@ async function createCustomer(data) {
       decoderFeeAmount,
       decoderFeeRequired,
       dstvDecoderSerial,
+      dstvExtraDecoderSerials.some(Boolean)
+        ? JSON.stringify(dstvExtraDecoderSerials)
+        : null,
       trialPeriodEnabled ? 1 : 0,
       trialEndsAt,
     ]
@@ -2818,6 +2949,18 @@ async function createCustomer(data) {
 
   if (dstvOnly) {
     await updateCustomerTispSync(customerId, "skipped", null);
+  }
+
+  try {
+    const { releaseEquipmentHoldForUnit } = require("./equipmentPickup");
+    await releaseEquipmentHoldForUnit({
+      buildingId: building.id,
+      apartmentNumber,
+      exceptCustomerId: customerId,
+      reason: "A new customer took this unit. The equipment stays in place.",
+    });
+  } catch (err) {
+    console.warn("release equipment hold failed:", err?.message || err);
   }
 
   return {
@@ -3221,6 +3364,18 @@ async function switchCustomerApartment(
     ]
   );
 
+  try {
+    const { releaseEquipmentHoldForUnit } = require("./equipmentPickup");
+    await releaseEquipmentHoldForUnit({
+      buildingId: building.id,
+      apartmentNumber: newApartment,
+      exceptCustomerId: customerId,
+      reason: "A customer moved into this unit. The equipment stays in place.",
+    });
+  } catch (err) {
+    console.warn("release equipment hold failed:", err?.message || err);
+  }
+
   const updated = await getCustomerContext(customerId);
   return {
     customer: updated,
@@ -3240,6 +3395,9 @@ async function cancelCustomer(customerId, payload = {}) {
   if (!reason) {
     throw new Error("Cancellation reason is required");
   }
+  if (reason.length > 500) {
+    throw new Error("Cancellation reason must be 500 characters or fewer");
+  }
 
   const customer = await getCustomerContext(customerId);
   if (!customer) throw new Error("Customer not found");
@@ -3247,39 +3405,24 @@ async function cancelCustomer(customerId, payload = {}) {
     throw new Error("Customer is already cancelled");
   }
 
-  const onuCollectedAt = parseCancellationDate(
-    normalized.onuCollectedAt,
-    "ONU collected date"
+  const { buildEquipmentCollectionPlan, nairobiDateOnly } = require("../utils/equipmentHold");
+  const plan = buildEquipmentCollectionPlan(
+    { ...customer, cancellation_reason: reason },
+    normalized.cancelledOn || nairobiDateOnly()
   );
-  if (!onuCollectedAt) {
-    throw new Error("ONU collected date is required");
-  }
-
-  const needsDstvDecoder =
-    Boolean(customer.product_has_dstv) &&
-    String(customer.dstv_setup || "decoder") === "decoder";
-  let dstvDecoderCollectedAt = null;
-  if (needsDstvDecoder) {
-    dstvDecoderCollectedAt = parseCancellationDate(
-      normalized.dstvDecoderCollectedAt,
-      "DSTV decoder collected date"
-    );
-    if (!dstvDecoderCollectedAt) {
-      throw new Error(
-        "DSTV decoder collected date is required for DSTV decoder packages"
-      );
-    }
-  }
+  const equipmentNote = plan.hasEquipment
+    ? `Equipment left until ${plan.dueDate}: ${plan.collectLabels.join(", ")}`
+    : "No ONU or decoder to collect";
 
   await query(
     `UPDATE customers
      SET status = 'cancelled',
          subscription_status = 'Cancelled',
          cancellation_reason = ?,
-         onu_collected_at = ?,
-         dstv_decoder_collected_at = ?
+         onu_collected_at = NULL,
+         dstv_decoder_collected_at = NULL
      WHERE id = ?`,
-    [reason, onuCollectedAt, dstvDecoderCollectedAt, customerId]
+    [reason, customerId]
   );
 
   await query(
@@ -3287,27 +3430,16 @@ async function cancelCustomer(customerId, payload = {}) {
      SET moved_out_at = NOW(),
          reason = 'cancel',
          ip_address = COALESCE(NULLIF(TRIM(ip_address), ''), ?),
-         onu_collected_at = ?,
-         dstv_decoder_collected_at = ?
+         onu_collected_at = NULL,
+         dstv_decoder_collected_at = NULL
      WHERE customer_id = ? AND moved_out_at IS NULL`,
-    [
-      customer.ip_address || null,
-      onuCollectedAt,
-      dstvDecoderCollectedAt,
-      customerId,
-    ]
+    [customer.ip_address || null, customerId]
   );
-
-  const eventNotes = buildCancellationEventNotes({
-    reason,
-    onuCollectedAt,
-    dstvDecoderCollectedAt,
-  });
 
   await query(
     `INSERT INTO customer_events (customer_id, event_type, old_apartment, notes)
      VALUES (?, 'cancel', ?, ?)`,
-    [customerId, customer.apartment_number, eventNotes]
+    [customerId, customer.apartment_number, `Reason: ${reason} · ${equipmentNote}`]
   );
 
   // Eager identity release — apartment number / IP / DSTV free for next tenant.
@@ -3319,25 +3451,298 @@ async function cancelCustomer(customerId, payload = {}) {
   return customer;
 }
 
-function parseCancellationDate(value, label) {
-  if (value == null || value === "") return null;
-  const raw = String(value).trim().slice(0, 10);
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
-    throw new Error(`${label} must be a valid date (YYYY-MM-DD)`);
-  }
-  return raw;
+let reinstateSchemaPromise = null;
+
+async function appendEnumValue(table, column, value) {
+  const rows = await query(
+    `SELECT COLUMN_TYPE AS columnType, IS_NULLABLE AS isNullable
+     FROM information_schema.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?`,
+    [table, column]
+  );
+  const columnType = String(rows[0]?.columnType || "");
+  if (!/^enum\(/i.test(columnType)) return;
+  if (columnType.toLowerCase().includes(`'${value}'`)) return;
+  const nextType = columnType.replace(/\)\s*$/, `,'${value}')`);
+  const nullSql = rows[0].isNullable === "YES" ? "NULL" : "NOT NULL";
+  await query(`ALTER TABLE \`${table}\` MODIFY \`${column}\` ${nextType} ${nullSql}`);
 }
 
-function buildCancellationEventNotes({
-  reason,
-  onuCollectedAt,
-  dstvDecoderCollectedAt,
-}) {
-  const parts = [`Reason: ${reason}`, `ONU collected: ${onuCollectedAt}`];
-  if (dstvDecoderCollectedAt) {
-    parts.push(`DSTV decoder collected: ${dstvDecoderCollectedAt}`);
+function ensureReinstateSchema() {
+  if (!reinstateSchemaPromise) {
+    reinstateSchemaPromise = Promise.all([
+      appendEnumValue("apartment_history", "reason", "reinstate"),
+      appendEnumValue("customer_events", "event_type", "reinstate"),
+    ]).catch((err) => {
+      reinstateSchemaPromise = null;
+      throw err;
+    });
   }
-  return parts.join(" · ");
+  return reinstateSchemaPromise;
+}
+
+function parseReinstateDueDate(value) {
+  const due = String(value || "").trim().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(due)) return null;
+  const [year, month, day] = due.split("-").map(Number);
+  const check = new Date(Date.UTC(year, month - 1, day));
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return due;
+}
+
+async function recoverDecoderSerialsFromPickup(customerId) {
+  const {
+    parseDecoderSerialsFromPickupText,
+    PICKUP_TYPE_KEY,
+  } = require("../utils/equipmentHold");
+  let rows = [];
+  try {
+    rows = await query(
+      `SELECT s.description
+       FROM action_item_steps s
+       JOIN action_items ai ON ai.id = s.action_item_id
+       JOIN action_types at ON at.id = ai.action_type_id
+       WHERE ai.customer_id = ?
+         AND at.type_key = ?
+         AND s.step_key = 'collect_dstv'
+       ORDER BY ai.id DESC
+       LIMIT 3`,
+      [customerId, PICKUP_TYPE_KEY]
+    );
+  } catch (err) {
+    console.warn("decoder serial recovery skipped:", err?.message || err);
+    return [];
+  }
+  for (const row of rows) {
+    const serials = parseDecoderSerialsFromPickupText(row.description);
+    if (serials.length) return serials;
+  }
+  return [];
+}
+
+/**
+ * Put a cancelled customer back in service. Restores the live account number,
+ * the last IP on the occupancy record, and decoder serials from the collection
+ * reminder when they are still free. Refuses when another active customer
+ * already holds the number, the unit, or a required static IP.
+ */
+async function reinstateCustomer(customerId, payload = {}) {
+  await ensureReinstateSchema();
+  const customer = await getCustomerContext(customerId);
+  if (!customer) throw new Error("Customer not found");
+  if (customer.status !== "cancelled") {
+    throw new Error("Only a cancelled customer can be reinstated");
+  }
+
+  const due = parseReinstateDueDate(payload.dueDate);
+  if (!due) throw new Error("Service due date is required");
+
+  const liveNumber = liveCustomerNumber(customer.customer_number);
+  if (!liveNumber) throw new Error("This customer has no account number to restore");
+
+  await assertApartmentAvailable(
+    customer.building_id,
+    customer.apartment_number,
+    customerId
+  );
+  await releaseCancelledIdentityForReuse({
+    customerNumber: liveNumber,
+    excludeCustomerId: customerId,
+  });
+
+  const dstvOnly = catalogStore.isDstvOnlyRecord(customer);
+  const ipSetup = String(customer.ip_setup || "").toUpperCase();
+  let ip = String(customer.ip_address || "").trim() || null;
+  if (!ip) {
+    const ipRows = await query(
+      `SELECT ip_address
+       FROM apartment_history
+       WHERE customer_id = ?
+         AND NULLIF(TRIM(ip_address), '') IS NOT NULL
+       ORDER BY id DESC
+       LIMIT 1`,
+      [customerId]
+    );
+    ip = ipRows[0]?.ip_address ? String(ipRows[0].ip_address).trim() : null;
+  }
+  if (ip) {
+    try {
+      await releaseCancelledIdentityForReuse({
+        ipAddress: ip,
+        excludeCustomerId: customerId,
+      });
+    } catch (err) {
+      if (dstvOnly || ipSetup === "PPOE") {
+        ip = null;
+      } else {
+        throw err;
+      }
+    }
+  }
+  if (!dstvOnly && ipSetup === "STATIC" && !ip) {
+    throw new Error(
+      "No IP address is on file for this customer, so the static connection cannot be restored"
+    );
+  }
+  if (dstvOnly) ip = null;
+
+  let ppoeUsername = customer.ppoe_username || null;
+  let tispPassword = customer.tisp_password || null;
+  if (dstvOnly) {
+    ppoeUsername = null;
+    tispPassword = null;
+  } else if (ipSetup === "PPOE") {
+    ppoeUsername = normalizePppoeUsername(ppoeUsername, liveNumber);
+    if (!tispPassword) tispPassword = generatePppoePassword();
+  } else if (ipSetup === "STATIC") {
+    ppoeUsername = null;
+    if (!tispPassword) tispPassword = customer.apartment_number || null;
+  }
+
+  let primary = customer.dstv_decoder_serial || null;
+  let extras = customer.dstv_extra_decoder_serials || null;
+  if (extras && typeof extras !== "string") extras = JSON.stringify(extras);
+  let dstvSerialsRestored = Boolean(primary);
+  let dstvSerialsSkipped = false;
+  if (!primary) {
+    const recovered = await recoverDecoderSerialsFromPickup(customerId);
+    if (recovered.length) {
+      try {
+        await releaseCancelledIdentityForReuse({
+          dstvDecoderSerial: recovered[0],
+          dstvDecoderSerials: recovered.slice(1),
+          excludeCustomerId: customerId,
+        });
+        primary = recovered[0];
+        extras = recovered.length > 1 ? JSON.stringify(recovered.slice(1)) : null;
+        dstvSerialsRestored = true;
+      } catch (err) {
+        console.warn(
+          "reinstate skipped decoder serials:",
+          err?.message || err
+        );
+        dstvSerialsSkipped = true;
+      }
+    }
+  }
+
+  const previousCustomerNumber = /-CXL-/i.test(String(customer.customer_number || ""))
+    ? String(customer.customer_number).trim().toUpperCase()
+    : archiveCancelledCustomerNumber(liveNumber, customerId);
+
+  let result;
+  try {
+    result = await query(
+      `UPDATE customers
+       SET status = 'active',
+           subscription_status = 'Active',
+           cancellation_reason = NULL,
+           onu_collected_at = NULL,
+           dstv_decoder_collected_at = NULL,
+           pause_indefinite = 0,
+           pause_start_date = NULL,
+           pause_end_date = NULL,
+           pause_reason = NULL,
+           indefinite_pause_due_date = NULL,
+           indefinite_pause_iptv_user_id = NULL,
+           pause_stopped_recurring_ids = NULL,
+           customer_number = ?,
+           ip_address = ?,
+           ppoe_username = ?,
+           tisp_password = ?,
+           dstv_decoder_serial = ?,
+           dstv_extra_decoder_serials = ?
+       WHERE id = ? AND status = 'cancelled'`,
+      [liveNumber, ip, ppoeUsername, tispPassword, primary, extras, customerId]
+    );
+  } catch (err) {
+    if (err?.code === "ER_DUP_ENTRY") {
+      const message = String(err.message || "");
+      if (/ip_address/i.test(message)) {
+        throw new Error(`IP address ${ip} is already assigned to another customer`);
+      }
+      if (/dstv_decoder_serial/i.test(message)) {
+        throw new Error("A DSTV decoder serial for this customer is already in use");
+      }
+      throw new Error(`Account number ${liveNumber} is already used by another customer`);
+    }
+    throw err;
+  }
+  if (!result?.affectedRows) {
+    throw new Error("Customer is already active");
+  }
+
+  const customerName = [customer.first_name, customer.middle_name, customer.last_name]
+    .filter(Boolean)
+    .join(" ");
+  await query(
+    `UPDATE apartment_history
+     SET moved_out_at = COALESCE(moved_out_at, NOW())
+     WHERE customer_id = ? AND moved_out_at IS NULL`,
+    [customerId]
+  );
+  await query(
+    `INSERT INTO apartment_history
+       (building_id, apartment_number, customer_id, customer_number, customer_name, ip_address, reason)
+     VALUES (?, ?, ?, ?, ?, ?, 'reinstate')`,
+    [
+      customer.building_id,
+      customer.apartment_number,
+      customerId,
+      liveNumber,
+      customerName,
+      ip,
+    ]
+  );
+
+  const serialNote = dstvSerialsSkipped
+    ? " DSTV serials were already in use and were not restored."
+    : dstvSerialsRestored
+      ? " DSTV serials restored."
+      : "";
+  await query(
+    `INSERT INTO customer_events (customer_id, event_type, new_apartment, notes)
+     VALUES (?, 'reinstate', ?, ?)`,
+    [
+      customerId,
+      customer.apartment_number,
+      [
+        `Service restored. Due ${due}.`,
+        payload.billingNote ? String(payload.billingNote).trim() : "",
+        serialNote.trim(),
+      ]
+        .filter(Boolean)
+        .join(" "),
+    ]
+  );
+
+  let pickup = { ok: true, released: 0 };
+  try {
+    const { cancelEquipmentPickupsForCustomer } = require("./equipmentPickup");
+    pickup = await cancelEquipmentPickupsForCustomer(
+      customerId,
+      "Customer reinstated. Equipment stays."
+    );
+  } catch (err) {
+    console.warn("cancel equipment pickup on reinstate failed:", err?.message || err);
+    pickup = { ok: false, released: 0, error: err?.message || "Could not close the collection reminder" };
+  }
+
+  return {
+    customer: await getCustomerById(customerId),
+    previousCustomerNumber,
+    liveCustomerNumber: liveNumber,
+    dueDate: due,
+    pickup,
+    dstvSerialsRestored,
+    dstvSerialsSkipped,
+  };
 }
 
 /**
@@ -3490,7 +3895,7 @@ async function pauseCustomer(customerId, payload = {}) {
  * Resume internet after a temporary pause without applying pause credit.
  * Used days stay on the current billing period so later pauses consume the remainder.
  */
-async function resumeCustomer(customerId) {
+async function resumeCustomer(customerId, options = {}) {
   const customer = await getCustomerContext(customerId);
   if (!customer) throw new Error("Customer not found");
   if (customer.status === "cancelled") {
@@ -3510,18 +3915,22 @@ async function resumeCustomer(customerId) {
   const start = formatDateOnly(customer.pause_start_date);
   const end = formatDateOnly(customer.pause_end_date);
   const range = start && end ? ` (${start} → ${end})` : "";
+  const customNotes = String(options.notes || "").trim();
+  const eventNotes = customNotes
+    ? `${customNotes}${range}`
+    : `Service resumed after pause${range}`;
   try {
     await query(
       `INSERT INTO customer_events (customer_id, event_type, notes)
        VALUES (?, 'resume', ?)`,
-      [customerId, `Service resumed after pause${range}`]
+      [customerId, eventNotes]
     );
   } catch (err) {
     try {
       await query(
         `INSERT INTO customer_events (customer_id, event_type, notes)
          VALUES (?, 'pause', ?)`,
-        [customerId, `Service resumed after pause${range}`]
+        [customerId, eventNotes]
       );
     } catch (fallbackErr) {
       console.warn("resume event insert skipped:", fallbackErr.message || err.message);
@@ -3529,6 +3938,64 @@ async function resumeCustomer(customerId) {
   }
 
   return getCustomerContext(customerId);
+}
+
+/**
+ * Dated pauses whose return day has arrived (or passed). Skips indefinite holds.
+ */
+async function listExpiredDatedPauses(asOfDate, options = {}) {
+  const day = formatDateOnly(asOfDate);
+  if (!day) return [];
+  const limit = Math.min(
+    500,
+    Math.max(1, Number(options.limit) || 200)
+  );
+  try {
+    const rows = await query(
+      `SELECT id,
+              customer_number,
+              status,
+              subscription_status,
+              pause_indefinite,
+              pause_start_date,
+              pause_end_date,
+              pause_reason,
+              pause_original_due_date,
+              pause_credited_due_date,
+              pause_credit_days,
+              pause_credit_applied_at
+       FROM customers
+       WHERE status = 'active'
+         AND LOWER(TRIM(COALESCE(subscription_status, ''))) = 'paused'
+         AND COALESCE(pause_indefinite, 0) = 0
+         AND pause_end_date IS NOT NULL
+         AND pause_end_date <= ?
+       ORDER BY pause_end_date ASC, id ASC
+       LIMIT ?`,
+      [day, limit]
+    );
+    return Array.isArray(rows) ? rows : [];
+  } catch (err) {
+    if (err.code !== "ER_BAD_FIELD_ERROR") throw err;
+    const rows = await query(
+      `SELECT id,
+              customer_number,
+              status,
+              subscription_status,
+              pause_start_date,
+              pause_end_date,
+              pause_reason
+       FROM customers
+       WHERE status = 'active'
+         AND LOWER(TRIM(COALESCE(subscription_status, ''))) = 'paused'
+         AND pause_end_date IS NOT NULL
+         AND pause_end_date <= ?
+       ORDER BY pause_end_date ASC, id ASC
+       LIMIT ?`,
+      [day, limit]
+    );
+    return Array.isArray(rows) ? rows : [];
+  }
 }
 
 /**
@@ -3601,6 +4068,15 @@ async function setIndefinitePauseRecurringIds(customerId, ids = []) {
     `UPDATE customers SET pause_stopped_recurring_ids = ? WHERE id = ?`,
     [value || null, customerId]
   );
+}
+
+/** Persist the Startlyx / media-server user id for Apartonet IPTV accounts. */
+async function updateCustomerIptvUserId(customerId, iptvUserId) {
+  const value = iptvUserId ? String(iptvUserId).trim().slice(0, 64) : null;
+  await query(`UPDATE customers SET iptv_user_id = ? WHERE id = ?`, [
+    value || null,
+    customerId,
+  ]);
 }
 
 /**
@@ -3767,6 +4243,7 @@ async function updateCustomerDetails(id, data, options = {}) {
 
   let apartmentChanged = false;
   let previousCustomerNumber = null;
+  let previousApartmentNumber = null;
 
   const firstName = String(data.firstName || "").trim();
   const lastName = String(data.lastName || "").trim();
@@ -3941,12 +4418,25 @@ async function updateCustomerDetails(id, data, options = {}) {
   const extraDecoderCountChanged =
     extraDecoderCount !== Number(existing.extraDecoderCount || 0);
 
-  const dstvDecoderSerial =
-    data.dstvDecoderSerial !== undefined
-      ? normalizeDstvDecoderSerial(data.dstvDecoderSerial)
-      : existing.dstvDecoderSerial;
-  assertDstvDecoderSerial(effectiveProduct, building, dstvDecoderSerial);
-  await assertDstvSerialUnique(dstvDecoderSerial, id);
+  const resolvedDecoders = resolveDecoderSerials({
+    product: effectiveProduct,
+    building,
+    primary:
+      data.dstvDecoderSerial !== undefined
+        ? data.dstvDecoderSerial
+        : existing.dstvDecoderSerial,
+    extras:
+      data.dstvExtraDecoderSerials !== undefined
+        ? data.dstvExtraDecoderSerials
+        : existing.dstvExtraDecoderSerials,
+    extraCount: extraDecoderCount,
+  });
+  const dstvDecoderSerial = resolvedDecoders.primary;
+  const dstvExtraDecoderSerials = resolvedDecoders.extras;
+  await assertDstvSerialsUnique(
+    [dstvDecoderSerial, ...dstvExtraDecoderSerials],
+    id
+  );
 
   const isPpoe = String(building.ip_setup || "").toUpperCase() === "PPOE";
   let ppoeUsername = existing.ppoeUsername || null;
@@ -4071,7 +4561,7 @@ async function updateCustomerDetails(id, data, options = {}) {
          billing_attention = ?, billing_address = ?, billing_street2 = ?,
          billing_city = ?, billing_state = ?, billing_zip = ?, billing_country = ?,
          is_vat_exempt = ?, customer_type = ?, agency_id = ?, ip_address = ?,
-         dstv_decoder_serial = ?,
+         dstv_decoder_serial = ?, dstv_extra_decoder_serials = ?,
          tisp_password = ?, ppoe_username = ?,
          business_name = ?, shop_location = ?, block = ?,
          product_id = ?, payment_frequency = ?, custom_period_days = ?, package_price = ?,
@@ -4095,6 +4585,9 @@ async function updateCustomerDetails(id, data, options = {}) {
       agencyId,
       nextIp,
       dstvDecoderSerial,
+      dstvExtraDecoderSerials.some(Boolean)
+        ? JSON.stringify(dstvExtraDecoderSerials)
+        : null,
       tispPassword,
       isPpoe ? ppoeUsername : null,
       existingPremise === "shop" ? businessName : null,
@@ -4171,6 +4664,7 @@ async function updateCustomerDetails(id, data, options = {}) {
         ipAddress: data.ipAddress,
       });
       previousCustomerNumber = switchResult.previousCustomerNumber;
+      previousApartmentNumber = switchResult.oldApartment || existing.apartmentNumber;
       apartmentChanged = true;
     }
   }
@@ -4197,6 +4691,7 @@ async function updateCustomerDetails(id, data, options = {}) {
     packageChanged,
     apartmentChanged,
     previousCustomerNumber,
+    previousApartmentNumber,
     ipChanged: ipChanged && !apartmentChanged,
     previousIp: ipChanged && !apartmentChanged ? previousIp : null,
     tvCountChanged,
@@ -4205,21 +4700,15 @@ async function updateCustomerDetails(id, data, options = {}) {
   };
 }
 
-async function updateCustomerNotes(id, notes) {
+async function updateCustomerNotes(id, notes, actorId) {
   const existing = await getCustomerById(id);
   if (!existing) throw new Error("Customer not found");
-  const value = String(notes ?? "").trim();
-  if (value.length > 4000) {
-    throw new Error("Notes must be 4000 characters or fewer");
+  const value = String(notes ?? "");
+  if (value.length > 60000) {
+    throw new Error("Notes are too long");
   }
-  const stored = value || null;
-  await query(
-    `UPDATE customers
-     SET staff_notes = ?,
-         staff_notes_updated_at = CASE WHEN ? IS NULL THEN NULL ELSE NOW() END
-     WHERE id = ?`,
-    [stored, stored, id]
-  );
+  const noteStore = require("./customerNoteStore");
+  await noteStore.reconcileFromText(id, value, actorId);
   return getCustomerById(id);
 }
 
@@ -4255,10 +4744,12 @@ async function listCustomerNotes(filters = {}) {
       OR c.customer_number LIKE ?
       OR c.apartment_number LIKE ?
       OR c.business_name LIKE ?
+      OR c.shop_location LIKE ?
       OR b.name LIKE ?
       OR c.staff_notes LIKE ?
+      ${isShopSearchTerm(raw) ? `OR ${shopIdentityMatchSql("c")}` : ""}
     )`);
-    params.push(like, like, like, like, like, like, like, like, like);
+    params.push(like, like, like, like, like, like, like, like, like, like);
   }
 
   const page = Math.max(1, Number(filters.page) || 1);
@@ -4632,9 +5123,9 @@ async function listApartmentHistory(filters = {}) {
   if (filters.search) {
     const term = `%${String(filters.search).trim()}%`;
     clauses.push(
-      "(h.customer_name LIKE ? OR h.customer_number LIKE ? OR h.apartment_number LIKE ? OR b.name LIKE ?)"
+      `(h.customer_name LIKE ? OR h.customer_number LIKE ? OR h.apartment_number LIKE ? OR b.name LIKE ? OR c.business_name LIKE ? OR c.shop_location LIKE ?${isShopSearchTerm(filters.search) ? ` OR ${shopIdentityMatchSql("c")}` : ""})`
     );
-    params.push(term, term, term, term);
+    params.push(term, term, term, term, term, term);
   }
 
   const page = Math.max(1, Number(filters.page) || 1);
@@ -4869,6 +5360,100 @@ async function findCustomerByApartmentNumber(
   return rows[0] || null;
 }
 
+/**
+ * Every non-empty customer IP. Uniqueness is global (uk_ip_address), and stored
+ * text is not always canonical (spaces, leading zeros), so prefix LIKE is not
+ * a safe occupancy check. Cancelled rows still hold the unique key until signup
+ * releases them; they are reusable only after unused hosts are exhausted.
+ */
+async function listAssignedIpAddresses() {
+  return query(
+    `SELECT ip_address, status
+     FROM customers
+     WHERE ip_address IS NOT NULL
+       AND ip_address <> ''`
+  );
+}
+
+async function suggestNextCustomerIps(building, { prefix, limit } = {}) {
+  const rules = getBuildingIpRules(building);
+  const ipSetup = rules?.ipSetup || null;
+  const empty = {
+    suggestions: [],
+    preferredPrefix: null,
+    preferredFreeCount: 0,
+    preferredExhausted: false,
+    buildingExhausted: false,
+    unavailableLastOctets: [],
+    releasableLastOctets: [],
+    reservedLastOctets: [],
+    ipSetup,
+  };
+
+  if (!rules || rules.ipSetup !== "STATIC") {
+    return {
+      ...empty,
+      message:
+        ipSetup === "PPOE"
+          ? "This building does not use a fixed IP address."
+          : "This building has no IP range set up.",
+    };
+  }
+
+  if (!rules.prefixes.length) {
+    return {
+      ...empty,
+      message: `${building.name || "This building"} has no IP range set up.`,
+    };
+  }
+
+  const rows = await listAssignedIpAddresses();
+  const occupiedIps = [];
+  const releasableIps = [];
+  for (const row of rows) {
+    const ip = row.ip_address;
+    if (!ip) continue;
+    if (String(row.status || "").trim().toLowerCase() === "cancelled") {
+      releasableIps.push(ip);
+    } else {
+      occupiedIps.push(ip);
+    }
+  }
+
+  return {
+    ...suggestNextIpAddresses({
+      prefixes: rules.prefixes,
+      occupiedIps,
+      releasableIps,
+      preferredPrefix: prefix,
+      limit,
+    }),
+    ipSetup: "STATIC",
+  };
+}
+
+async function checkCustomerIpAvailability(ipAddress) {
+  const verdict = inspectIpAssignment(ipAddress, []);
+  if (verdict.status === "invalid" || verdict.status === "reserved") return verdict;
+
+  const rows = await query(
+    `SELECT ip_address, status
+     FROM customers
+     WHERE ip_address IS NOT NULL
+       AND ip_address <> ''
+       AND (
+         TRIM(ip_address) = ?
+         OR INET_ATON(TRIM(ip_address)) = INET_ATON(?)
+       )
+     LIMIT 10`,
+    [verdict.ip, verdict.ip]
+  );
+  return inspectIpAssignment(
+    verdict.ip,
+    rows.map((row) => ({ ip: row.ip_address, status: row.status }))
+  );
+}
+
 async function findCustomerByIp(ipAddress) {
   if (!ipAddress) return null;
   const rows = await query(
@@ -5086,6 +5671,7 @@ async function getSubscriberStats(days = 29) {
   const [
     [row],
     [newInPeriod],
+    [lifecycleCounts],
     [buildingCount],
     [agencyCount],
     topBuildings,
@@ -5109,6 +5695,23 @@ async function getSubscriberStats(days = 29) {
          AND created_at >= DATE_SUB(CURDATE(), INTERVAL ? DAY)`,
       [days]
     ),
+    // Calendar week (Mon–Sun) / month for dashboard growth + churn tiles.
+    query(`
+      SELECT
+        SUM(CASE
+          WHEN status = 'active'
+           AND created_at >= DATE_SUB(CURDATE(), INTERVAL WEEKDAY(CURDATE()) DAY)
+          THEN 1 ELSE 0 END) AS new_this_week,
+        SUM(CASE
+          WHEN status = 'active'
+           AND created_at >= DATE_FORMAT(CURDATE(), '%Y-%m-01')
+          THEN 1 ELSE 0 END) AS new_this_month,
+        SUM(CASE
+          WHEN status = 'cancelled'
+           AND updated_at >= DATE_FORMAT(CURDATE(), '%Y-%m-01')
+          THEN 1 ELSE 0 END) AS lost_this_month
+      FROM customers
+    `),
     query(`SELECT COUNT(*) AS count FROM buildings`),
     query(`SELECT COUNT(*) AS count FROM agencies`),
     query(`
@@ -5158,6 +5761,9 @@ async function getSubscriberStats(days = 29) {
     tispFailed: Number(row?.tisp_failed || 0),
     tispPending: Number(row?.tisp_pending || 0),
     newInPeriod: Number(newInPeriod?.count || 0),
+    newThisWeek: Number(lifecycleCounts?.new_this_week || 0),
+    newThisMonth: Number(lifecycleCounts?.new_this_month || 0),
+    lostThisMonth: Number(lifecycleCounts?.lost_this_month || 0),
     buildings: Number(buildingCount?.count || 0),
     agencies: Number(agencyCount?.count || 0),
     topBuildings: topBuildings.map((d) => ({
@@ -5256,9 +5862,9 @@ async function listApartments(filters = {}) {
   if (filters.search) {
     const term = `%${String(filters.search).trim()}%`;
     whereClauses.push(
-      `(units.apartment_number LIKE ? OR b.name LIKE ? OR open_h.customer_number LIKE ? OR COALESCE(NULLIF(TRIM(open_h.ip_address), ''), NULLIF(TRIM(open_c.ip_address), ''), NULLIF(TRIM(last_ip.ip_address), '')) LIKE ?)`
+      `(units.apartment_number LIKE ? OR b.name LIKE ? OR open_h.customer_number LIKE ? OR COALESCE(NULLIF(TRIM(open_h.ip_address), ''), NULLIF(TRIM(open_c.ip_address), ''), NULLIF(TRIM(last_ip.ip_address), '')) LIKE ? OR open_c.business_name LIKE ? OR open_c.shop_location LIKE ?${isShopSearchTerm(filters.search) ? ` OR ${shopIdentityMatchSql("open_c")}` : ""})`
     );
-    whereParams.push(term, term, term, term);
+    whereParams.push(term, term, term, term, term, term);
   }
   if (filters.occupancy === "occupied") {
     whereClauses.push("open_h.customer_id IS NOT NULL");
@@ -5438,6 +6044,7 @@ module.exports = {
   updateCustomerTispSync,
   reconcileTispSyncStatus,
   updateCustomerZohoBillingStatus,
+  dismissFormerTenantPrompt,
   reconcileZohoBillingStatus,
   allocateZohoInvoiceSequence,
   recordSignupInvoiceDelivery,
@@ -5448,11 +6055,14 @@ module.exports = {
   findProductForBillingFrequency,
   switchCustomerApartment,
   cancelCustomer,
+  reinstateCustomer,
   disconnectCustomer,
   pauseCustomer,
   resumeCustomer,
+  listExpiredDatedPauses,
   pauseCustomerIndefinitely,
   setIndefinitePauseRecurringIds,
+  updateCustomerIptvUserId,
   restartIndefinitePause,
   markPauseCreditApplied,
   updateCustomerOltMapping,
@@ -5477,6 +6087,8 @@ module.exports = {
   resolveCustomerByPaybillRef,
   findCustomerByApartmentNumber,
   findCustomerByIp,
+  suggestNextCustomerIps,
+  checkCustomerIpAvailability,
   findCustomerByDstvSerial,
   assertDstvSerialUnique,
   releaseCancelledIdentityForReuse,

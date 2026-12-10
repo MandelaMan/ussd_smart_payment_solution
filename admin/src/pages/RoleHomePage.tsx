@@ -42,15 +42,23 @@ export function RoleHomePage() {
   const support = useSupportDashboard(user);
   const ceo = useCeoDashboard(user);
   const financeHome = hasPermission(user, "dashboard.finance");
+  const supportStats =
+    hasPermission(user, "dashboard.support") ||
+    hasPermission(user, "customers.view");
 
   let home = <LimitedHomePage />;
-  if (admin || (financeHome && !partner && !support && !ceo)) {
+  if (admin) {
     home = <DashboardPage />;
-  }
-  if (!admin) {
-    if (partner) home = <PartnerDashboardPage />;
-    else if (support) home = <SupportDashboardPage />;
-    else if (ceo) home = <CeoDashboardPage />;
+  } else if (partner) {
+    home = <PartnerDashboardPage />;
+  } else if (support) {
+    home = <SupportDashboardPage />;
+  } else if (ceo) {
+    home = <CeoDashboardPage />;
+  } else if (financeHome) {
+    home = <DashboardPage />;
+  } else if (supportStats) {
+    home = <SupportDashboardPage />;
   }
 
   return (

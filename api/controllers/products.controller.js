@@ -98,16 +98,7 @@ async function createProduct(req, res, next) {
     return res.status(201).json({ ok: true, id, tisp });
   } catch (err) {
     if (err.code === "ER_DUP_ENTRY") {
-      const msg = String(err.message || "");
-      if (msg.includes("uk_products_building_price")) {
-        return res.status(409).json({
-          error: "Another package for this premise already uses this price in the building",
-        });
-      }
-      return res.status(409).json({
-        error:
-          "A price for this package variant already exists for the selected building and premise",
-      });
+      return res.status(409).json({ error: duplicatePackageMessage(err) });
     }
     if (err.message) {
       return res.status(400).json({ error: err.message });
@@ -156,19 +147,7 @@ async function updateProduct(req, res, next) {
     return res.json({ ok: true, product, tisp, billing });
   } catch (err) {
     if (err.code === "ER_DUP_ENTRY") {
-      const msg = String(err.message || "");
-      if (msg.includes("uk_products_building_price")) {
-        return res.status(409).json({
-          error: "Another package for this premise already uses this price in the building",
-        });
-      }
-      if (msg.includes("uk_product_building_variant")) {
-        return res.status(409).json({
-          error:
-            "A price for this package variant already exists for the selected building and premise",
-        });
-      }
-      return res.status(409).json({ error: "Duplicate package record" });
+      return res.status(409).json({ error: duplicatePackageMessage(err) });
     }
     if (err.message === "Product not found") {
       return res.status(404).json({ error: err.message });
@@ -245,6 +224,17 @@ async function deleteProduct(req, res, next) {
     }
     return next(err);
   }
+}
+
+function duplicatePackageMessage(err) {
+  const msg = String(err?.message || "");
+  if (
+    msg.includes("uk_product_building_variant") ||
+    msg.includes("uk_product_variant")
+  ) {
+    return "This speed and extra bandwidth already exist for the selected building and premise. Change the bandwidth or edit the existing package.";
+  }
+  return "Duplicate package record";
 }
 
 module.exports = { listProducts, createProduct, updateProduct, deleteProduct };

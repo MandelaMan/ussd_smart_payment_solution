@@ -88,15 +88,57 @@ const ALL_SCHEDULES = [
     payload: { triggeredBy: "scheduled" },
     enabled: true,
   },
+  {
+    integration: INTEGRATIONS.OVERDUE_TISP,
+    jobId: "repeat-overdue-tisp",
+    intervalMs: 24 * 60 * 60 * 1000,
+    pattern: "15 6 * * *",
+    tz: "Africa/Nairobi",
+    payload: { triggeredBy: "scheduled" },
+    enabled: true,
+  },
+  {
+    integration: INTEGRATIONS.AUTO_RESUME_PAUSE,
+    jobId: "repeat-auto-resume-pause",
+    intervalMs: 60 * 60 * 1000,
+    payload: { triggeredBy: "scheduled" },
+    enabled: true,
+  },
 ];
 
 const SCHEDULES = ALL_SCHEDULES.filter((s) => s.enabled);
+
+let appliedOverdueSignature = null;
+
+async function resolveSchedules() {
+  let overdue = null;
+  try {
+    overdue = await require("../services/jobSettingsStore").getOverdueTispJobSettings();
+  } catch (err) {
+    syncLog.warn("overdue_tisp_settings_unavailable", { error: err?.message || String(err) });
+  }
+  return ALL_SCHEDULES.map((schedule) => {
+    if (schedule.integration !== INTEGRATIONS.OVERDUE_TISP || !overdue) return schedule;
+    return {
+      ...schedule,
+      pattern: overdue.cron,
+      tz: overdue.timezone,
+      enabled: overdue.enabled,
+    };
+  }).filter((schedule) => schedule.enabled);
+}
 
 async function registerRepeatableJobs() {
   if (!env.SYNC_ENABLED || !env.SYNC_SCHEDULER_ENABLED) {
     syncLog.info("sync_scheduler_disabled");
     return;
   }
+
+  const activeSchedules = await resolveSchedules();
+  const overdue = activeSchedules.find((schedule) => schedule.integration === INTEGRATIONS.OVERDUE_TISP);
+  appliedOverdueSignature = overdue
+    ? `${overdue.enabled}|${overdue.pattern}|${overdue.tz}`
+    : "disabled";
 
   syncLog.info("sync_scheduler_policy", {
     mode: policy.mode,
@@ -108,7 +150,7 @@ async function registerRepeatableJobs() {
   // Remove stale repeatable jobs (e.g. recurring/payments left from before minimal mode).
   await clearAllRepeatableJobs();
 
-  for (const schedule of SCHEDULES) {
+  for (const schedule of activeSchedules) {
     const queue = getQueue(schedule.integration);
     const jobId = schedule.jobId || `repeat-${schedule.integration}`;
 
@@ -120,9 +162,12 @@ async function registerRepeatableJobs() {
       },
       {
         jobId,
-        repeat: { every: schedule.intervalMs },
+        repeat: schedule.pattern
+          ? { pattern: schedule.pattern, tz: schedule.tz || "Africa/Nairobi" }
+          : { every: schedule.intervalMs },
         removeOnComplete: true,
         removeOnFail: false,
+        ...(schedule.integration === INTEGRATIONS.OVERDUE_TISP ? { attempts: 1 } : {}),
       }
     );
 
@@ -130,11 +175,51 @@ async function registerRepeatableJobs() {
       integration: schedule.integration,
       jobId,
       intervalMs: schedule.intervalMs,
+      pattern: schedule.pattern || null,
+      tz: schedule.tz || null,
       fullZoho: schedule.payload.fullZoho,
     });
   }
 
   markQueuesInitialized();
+}
+
+async function refreshOverdueTispSchedule() {
+  const settings = await require("../services/jobSettingsStore").getOverdueTispJobSettings();
+  const signature = settings.enabled
+    ? `true|${settings.cron}|${settings.timezone}`
+    : "disabled";
+  if (signature === appliedOverdueSignature) return settings;
+  if (!env.SYNC_ENABLED || !env.SYNC_SCHEDULER_ENABLED) {
+    appliedOverdueSignature = signature;
+    return settings;
+  }
+
+  const queue = getQueue(INTEGRATIONS.OVERDUE_TISP);
+  const repeatable = await queue.getRepeatableJobs();
+  for (const job of repeatable) {
+    await queue.removeRepeatableByKey(job.key);
+  }
+  if (settings.enabled) {
+    await queue.add(
+      `scheduled-${INTEGRATIONS.OVERDUE_TISP}`,
+      { triggeredBy: "scheduled", integration: INTEGRATIONS.OVERDUE_TISP },
+      {
+        jobId: "repeat-overdue-tisp",
+        repeat: { pattern: settings.cron, tz: settings.timezone },
+        removeOnComplete: true,
+        removeOnFail: false,
+        attempts: 1,
+      }
+    );
+  }
+  appliedOverdueSignature = signature;
+  syncLog.info("overdue_tisp_schedule_updated", {
+    enabled: settings.enabled,
+    pattern: settings.cron,
+    tz: settings.timezone,
+  });
+  return settings;
 }
 
 async function triggerInitialSync() {
@@ -165,6 +250,7 @@ async function triggerInitialSync() {
 
 module.exports = {
   registerRepeatableJobs,
+  refreshOverdueTispSchedule,
   triggerInitialSync,
   SCHEDULES,
   ALL_SCHEDULES,

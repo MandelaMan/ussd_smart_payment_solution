@@ -51,14 +51,14 @@ export const BILLING_RECONCILIATION_GUIDES: BillingGuide[] = [
     whenToUse:
       "Service and billing are out of sync — free service while overdue, paid but disconnected, missing Zoho setup, or invoice gaps.",
     steps: [
-      "Free service (overdue/unpaid) — TISP is active but Zoho has overdue or open invoices. Disconnect TISP or collect/allocate payment.",
-      "Paid up, disconnected — Zoho shows no balance but TISP is suspended. Reconnect TISP after confirming invoices are paid.",
-      "Browse shows up to 10 local records (API budget). Search by customer number or name to live-check Zoho invoices, payments, and TISP.",
-      "Not in Zoho Books — open the customer and use Retry billing onboarding to create/link the Zoho contact and signup invoice.",
-      "Missing invoice — verify package price, then retry billing or check Zoho Books for draft/void invoices.",
-      "Recurring invoice stopped — update payment frequency on the customer, then push billing sync from customer edit.",
-      "Disconnected, not invoiced — service was suspended before a current-period invoice existed; issue invoice before reconnecting.",
-      "Expand a row for system checks across Dashboard, TISP, and Zoho with recommended actions.",
+      "Read What's wrong — it states the mismatch in one sentence, such as internet on while a balance is unpaid.",
+      "Use Fix on the row. It runs the step that closes that gap: suspend or restore service, create the invoice, link Zoho, apply M-Pesa, or email the customer.",
+      "Service on, unpaid — Fix suspends internet. If an M-Pesa receipt is sitting unallocated, Fix applies that payment instead of suspending.",
+      "Paid, service off — Fix restores service and moves the TISP due date forward by one billing period.",
+      "Not in Zoho Books — Fix links the Zoho contact. No invoice this period or Off and not invoiced — Fix creates the Zoho invoice. Invoices stopped — Fix resumes automatic invoices.",
+      "Missed a month — Fix emails the customer about the skipped payment.",
+      "Expand a row for dates, system checks, and any extra steps (keep service on, review a payment, open the customer).",
+      "Browse shows up to 10 local records. Search a customer to live-check Zoho invoices, payments, and TISP.",
     ],
     whereToCheck: [
       "Customers → customer detail → Billing & Zoho sections.",

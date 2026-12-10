@@ -23,9 +23,10 @@ const {
   roundMoney,
   amountsEqual,
   invoiceOutstandingBalance,
-  findTargetOpenInvoice,
+  allocatePaymentAcrossInvoices,
 } = require("../utils/mpesaInvoiceMatching");
 const { planInvoicePayment } = require("../utils/mpesaPaymentPlan");
+const { recordMpesaDepositPayment } = require("../utils/mpesaZohoDepositFlow");
 const { isValidPaybillAccountRef, normalizePaybillAccountRef } = require("../utils/customerNumber");
 
 // 👇 ADD: import Zoho helpers (adjust path if needed)
@@ -35,6 +36,8 @@ const {
   getInvoices_JS,
   markInvoiceAsPaid_JS,
   resolveMpesaDepositAccountId_JS,
+  updateCustomerPayment_JS,
+  getCustomerPayment_JS,
 } = require("./zoho.controller"); // or "../zoho/zoho.controller" etc.
 const { postSetISPPayment, getTISPCustomer } = require("./tisp.controller");
 const { ISP_PAYMENT_URL } = require("../utils/tispUrls");
@@ -524,35 +527,17 @@ async function postISPPayment(payload) {
     });
     return;
   }
+  // Prefer the shared TISP helper (durable DB idempotency + api_call_logs).
   try {
-    console.log("Posting ISP payload:", payload);
-    const r = await axios.post(ISP_PAYMENT_URL, payload, {
-      headers: { "Content-Type": "application/json" },
-      timeout: 15000,
-      validateStatus: () => true, // don't throw on 4xx/5xx automatically
-      transformRequest: [(data) => JSON.stringify(data)],
-    });
-    const ok = r.status >= 200 && r.status < 300;
-    await logSetIspPaymentAttempt({
-      outcome: ok ? "success" : "failure",
-      httpStatus: r.status,
-      url: ISP_PAYMENT_URL,
-      request: payload,
-      response: r.data,
-      customerAccount: payload.CustomerAccount || payload.BillRefNumber,
+    await postSetISPPayment(payload, {
+      customerNumber: payload.BillRefNumber || payload.CustomerAccount,
+      referenceId: key || null,
       amount: payload.TransAmount || payload.Amount,
-      transactionId: payload.TransID || payload.ThirdPartyTransID,
       channel: "C2B",
     });
-    if (!ok) {
-      const err = new Error(
-        `ISP responded ${r.status}: ${JSON.stringify(r.data)}`,
-      );
-      err._setIspLogged = true;
-      throw err;
-    }
     if (key) _postedTransIds.add(key);
     console.log("ISP payment posted:", payload.TransID);
+    return;
   } catch (e) {
     console.error("ISP payment post failed:", e?.response?.data || e.message);
     if (!e._setIspLogged) {
@@ -712,25 +697,6 @@ async function processTransactionSplit({ source, transactionId, totalAmount }) {
 /*                   ZOHO INVOICE INTEGRATION HELPERS                  */
 /* ================================================================== */
 
-async function findOpenInvoiceForPayment({
-  customerNumber,
-  customer_id,
-  paymentAmount,
-  billedViaAgency = false,
-}) {
-  let customerInvoices = await getInvoices_JS({
-    customer_id,
-    per_page: 200,
-    page: 1,
-  });
-  if (billedViaAgency) {
-    customerInvoices = filterAgencyInvoicesForCustomer(
-      customerInvoices,
-      customerNumber
-    );
-  }
-  return findTargetOpenInvoice(customerInvoices, customerNumber, paymentAmount);
-}
 async function createInvoiceForExactAmount({
   companyName,
   customer_id,
@@ -769,28 +735,23 @@ async function recordInvoicePayment({
   customer_id,
   paymentAmount,
   amountApplied,
+  invoices,
   transactionId,
   source,
 }) {
-  let account_id;
-  try {
-    account_id = await resolveMpesaDepositAccountId_JS();
-  } catch (e) {
-    console.warn("M-Pesa Zoho deposit account lookup failed:", e.message);
-  }
-  if (!account_id) {
-    console.warn(
-      "M-Pesa Zoho payment has no paybill deposit account_id — Zoho may default to Paystack Funds"
-    );
-  }
-  return markInvoiceAsPaid_JS({
+  return recordMpesaDepositPayment({
+    resolveAccountId: resolveMpesaDepositAccountId_JS,
+    markPaid: markInvoiceAsPaid_JS,
+    updatePayment: updateCustomerPayment_JS,
+    getPayment: getCustomerPayment_JS,
+    paymentMode: process.env.ZOHO_PAYMENT_MODE || "Mobile Money",
     invoice_id,
     customer_id,
-    amount: paymentAmount,
-    amount_applied: amountApplied,
-    reference_number: transactionId ? String(transactionId) : undefined,
-    description: `M-Pesa ${source || "payment"} ${transactionId || ""}`.trim(),
-    account_id: account_id || undefined,
+    paymentAmount,
+    amountApplied,
+    invoices,
+    transactionId,
+    source,
   });
 }
 
@@ -850,9 +811,9 @@ async function logZohoMpesaPaymentResult(result, meta = {}) {
 
 /**
  * Apply an M-Pesa payment to Zoho Books.
- * Guarantee: when the Zoho contact exists and amount is valid —
- *   1) pay an open invoice if one matches, OR
- *   2) create an invoice for the exact payment amount and mark it paid.
+ * When a sent, overdue, or other open invoice exists, never create another.
+ * The payment is applied from the oldest invoice date forward until the
+ * amount is used. A new invoice is created only when nothing is open.
  */
 async function applyZohoPaymentForMpesa({
   customerNumber,
@@ -901,39 +862,38 @@ async function applyZohoPaymentForMpesa({
   }
 
   const customer_id = customer.contact_id;
-  let openInvoice = null;
+  const customerInvoices = await getInvoices_JS({
+    customer_id,
+    per_page: 200,
+    page: 1,
+    sort_column: "date",
+    sort_order: "A",
+  });
+  const pool = billedViaAgency
+    ? filterAgencyInvoicesForCustomer(customerInvoices, companyName)
+    : customerInvoices;
 
   if (forceInvoiceId) {
-    const customerInvoices = await getInvoices_JS({
-      customer_id,
-      per_page: 200,
-      page: 1,
-    });
-    const pool = billedViaAgency
-      ? filterAgencyInvoicesForCustomer(customerInvoices, companyName)
-      : customerInvoices;
-    openInvoice = (pool || []).find(
+    const forced = (pool || []).find(
       (inv) => String(inv.invoice_id) === String(forceInvoiceId)
     );
-    if (!openInvoice?.invoice_id) {
+    if (!forced?.invoice_id) {
       console.warn(
-        "Zoho forceInvoiceId not found — creating invoice for M-Pesa payment",
+        "Zoho forceInvoiceId not found — applying payment to open invoices from the oldest date",
         { forceInvoiceId, customerNumber: companyName, transactionId }
       );
     }
   }
 
-  if (!openInvoice?.invoice_id) {
-    openInvoice = await findOpenInvoiceForPayment({
-      customerNumber: companyName,
-      customer_id,
-      paymentAmount,
-      billedViaAgency,
-    });
-  }
+  const allocation = allocatePaymentAcrossInvoices(
+    pool,
+    companyName,
+    paymentAmount,
+    { preferInvoiceId: forceInvoiceId || null }
+  );
 
-  // No usable open invoice → create one for this payment amount, then mark paid.
-  if (!openInvoice?.invoice_id) {
+  // Nothing sent, overdue, or otherwise open → create one invoice and mark it paid.
+  if (!allocation.allocations.length) {
     return createAndMarkInvoicePaidForMpesa({
       companyName,
       customer_id,
@@ -944,49 +904,66 @@ async function applyZohoPaymentForMpesa({
     });
   }
 
-  const invoiceBalance = invoiceOutstandingBalance(openInvoice);
-  const balanceForPlan =
-    invoiceBalance > 0 ? invoiceBalance : paymentAmount;
-  const plan = planInvoicePayment(paymentAmount, balanceForPlan);
+  const paymentLines = allocation.allocations.map((line) => ({
+    invoice_id: line.invoice_id,
+    amount_applied: line.amount_applied,
+  }));
+  const first = allocation.allocations[0];
+  const appliedTotal = roundMoney(
+    paymentLines.reduce((sum, line) => sum + line.amount_applied, 0)
+  );
+  const singlePlan = planInvoicePayment(
+    paymentAmount,
+    allocation.allocations.length === 1 ? first.invoice_balance : appliedTotal
+  );
   const payment = await recordInvoicePayment({
-    invoice_id: openInvoice.invoice_id,
+    invoice_id: first.invoice_id,
     customer_id,
-    paymentAmount: plan.payment_amount,
-    amountApplied: plan.amount_applied,
+    paymentAmount,
+    amountApplied: appliedTotal,
+    invoices: paymentLines,
     transactionId,
     source,
   });
 
-  if (!payment) {
+  if (!payment?.payment_id) {
     return {
       paid: false,
-      reason: "mark_paid_failed",
-      invoice_id: openInvoice.invoice_id,
-      plan,
+      reason: payment?.reason || "mark_paid_failed",
+      invoice_id: first.invoice_id,
+      allocations: allocation.allocations,
     };
   }
+
+  const strategy =
+    allocation.allocations.length > 1
+      ? allocation.remainder > 0
+        ? "allocated_oldest_first_with_credit"
+        : "allocated_oldest_first"
+      : singlePlan.outcome;
 
   console.log("Zoho payment applied:", {
     source,
     transactionId,
     customerNumber: companyName,
-    invoiceId: openInvoice.invoice_id,
-    outcome: plan.outcome,
-    payment_amount: plan.payment_amount,
-    amount_applied: plan.amount_applied,
-    excess_amount: plan.excess_amount || 0,
+    invoiceId: first.invoice_id,
+    invoiceCount: allocation.allocations.length,
+    outcome: strategy,
+    payment_amount: paymentAmount,
+    amount_applied: appliedTotal,
+    excess_amount: allocation.remainder || 0,
   });
 
   if (dbCustomer?.id) {
     try {
       const integrationSnapshot = require("../repositories/integrationSnapshot.repository");
       await integrationSnapshot.recordZohoPaymentSnapshot(dbCustomer.id, {
-        invoiceId: openInvoice.invoice_id,
-        invoiceNumber: openInvoice.invoice_number,
+        invoiceId: first.invoice_id,
+        invoiceNumber: first.invoice_number,
         paymentId: payment.payment_id,
-        amount: plan.payment_amount,
+        amount: paymentAmount,
         referenceId: transactionId,
-        remainingBalance: plan.remaining_balance ?? 0,
+        remainingBalance: first.remaining_balance ?? 0,
       });
       const { invalidateCustomerZoho } = require("../utils/zohoInvoiceCache");
       invalidateCustomerZoho(dbCustomer.id);
@@ -997,14 +974,20 @@ async function applyZohoPaymentForMpesa({
 
   return {
     paid: true,
-    strategy: plan.outcome,
-    invoice_id: openInvoice.invoice_id,
-    invoice_number: openInvoice.invoice_number,
-    invoice_balance_before: invoiceBalance,
-    payment_amount: plan.payment_amount,
-    amount_applied: plan.amount_applied,
-    excess_amount: plan.excess_amount || 0,
-    remaining_balance: plan.remaining_balance ?? 0,
+    strategy,
+    invoice_id: first.invoice_id,
+    invoice_number: first.invoice_number,
+    invoice_balance_before: first.invoice_balance,
+    payment_amount: paymentAmount,
+    amount_applied: appliedTotal,
+    excess_amount: allocation.remainder || 0,
+    remaining_balance: first.remaining_balance ?? 0,
+    allocations: allocation.allocations.map((line) => ({
+      invoice_id: line.invoice_id,
+      invoice_number: line.invoice_number,
+      amount_applied: line.amount_applied,
+      remaining_balance: line.remaining_balance,
+    })),
     zoho_payment_id: payment.payment_id || null,
   };
 }
@@ -1060,10 +1043,10 @@ async function createAndMarkInvoicePaidForMpesa({
     transactionId,
     source,
   });
-  if (!payment) {
+  if (!payment?.payment_id) {
     return {
       paid: false,
-      reason: "created_mark_paid_failed",
+      reason: payment?.reason || "created_mark_paid_failed",
       invoice_id: created.invoice_id,
       invoice_number: created.invoice_number || null,
     };
@@ -1708,34 +1691,41 @@ const mpesaCallback = async (req, res) => {
           });
           tispOk = true;
         } else {
-          await postSetISPPayment(ispPayload);
+          const ispResult = await postSetISPPayment(ispPayload, {
+            customerNumber: accountRef,
+            referenceId: idemKey || null,
+            amount: transaction.Amount,
+            channel: "STK",
+            checkoutRequestId: transaction.CheckoutRequestID,
+          });
           if (idemKey) _postedTransIds.add(idemKey);
           tispOk = true;
-          await logSetIspPaymentAttempt({
-            outcome: "success",
-            accountRef,
-            amount: transaction.Amount,
-            transactionId: transaction.MpesaReceiptNumber,
-            checkoutRequestId: transaction.CheckoutRequestID,
-            channel: "STK",
-            request: ispPayload,
-          });
+          if (ispResult?.skipped) {
+            console.log(
+              "TISP SetISPPayment skipped (durable dedupe):",
+              idemKey || accountRef,
+              ispResult.reason || ""
+            );
+          }
         }
       } catch (e) {
         console.error(
           "TISP SetISPPayment failed (STK)",
           e?.response?.data || e.message,
         );
-        await logSetIspPaymentAttempt({
-          outcome: "failure",
-          accountRef,
-          amount: transaction.Amount,
-          transactionId: transaction.MpesaReceiptNumber,
-          checkoutRequestId: transaction.CheckoutRequestID,
-          channel: "STK",
-          errorMessage: e.message,
-          request: ispPayload,
-        });
+        // postSetISPPayment already logs failures; avoid a duplicate activity row.
+        if (!e._setIspLogged) {
+          await logSetIspPaymentAttempt({
+            outcome: "failure",
+            accountRef,
+            amount: transaction.Amount,
+            transactionId: transaction.MpesaReceiptNumber,
+            checkoutRequestId: transaction.CheckoutRequestID,
+            channel: "STK",
+            errorMessage: e.message,
+            request: ispPayload,
+          });
+        }
       }
 
       if (tispOk) {

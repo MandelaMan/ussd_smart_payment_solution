@@ -17,8 +17,17 @@ export type ExportColumnOption = {
   required?: boolean;
 };
 
+export type ExportSortDir = "asc" | "desc";
+
+export type ExportSortOption = {
+  key: string;
+  label: string;
+};
+
 export type ExportOptions = {
   columns?: "all" | string[];
+  sortBy?: string;
+  sortDir?: ExportSortDir;
 };
 
 export function resolveExportColumnKeys(

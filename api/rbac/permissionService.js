@@ -8,9 +8,12 @@ const {
   LEGACY_ROLE_GROUPS,
   allPermissionKeys,
   getPermission,
+  expandGrantedModules,
 } = require("./permissionCatalog");
 
 const CACHE_NS = "rbac_perms";
+/** Bump when effective-permission shape changes so Redis does not serve a pre-expansion list. */
+const PERMISSION_CACHE_VERSION = "module-full-v5";
 const CACHE_TTL = 300; // 5 minutes
 /** Process-local hot cache — skips Redis on every list request. */
 const MEMORY_TTL_MS = 60_000;
@@ -132,6 +135,7 @@ async function syncPermissionsToDb() {
 async function invalidateUserPermissionCache(userId) {
   if (userId != null) {
     memoryPermCache.delete(String(userId));
+    memoryPermCache.delete(`${PERMISSION_CACHE_VERSION}:${userId}`);
   } else {
     memoryPermCache.clear();
   }
@@ -151,7 +155,7 @@ async function resolveUserPermissions(user) {
     return { permissions: [], sources: {}, groups: [] };
   }
 
-  const cacheKey = String(user.id);
+  const cacheKey = `${PERMISSION_CACHE_VERSION}:${user.id}`;
   const mem = memoryPermCache.get(cacheKey);
   if (mem && mem.expiresAt > Date.now()) {
     return mem.value;
@@ -229,6 +233,19 @@ async function resolveUserPermissions(user) {
         sources.get(row.perm_key).add("user:deny");
       }
     }
+
+    // Partner profiles do not gain extra module actions. A revoke still clears that module.
+    const partnerSlugs = new Set([
+      "partner-investor",
+      "partner-dstv",
+      "customer-relations",
+    ]);
+    const partnerUser =
+      effective.has("partner.investor") ||
+      effective.has("partner.dstv") ||
+      effective.has("partner.internet") ||
+      groups.some((group) => partnerSlugs.has(group.slug));
+    expandGrantedModules(effective, sources, { expandGrants: !partnerUser });
   }
 
   const permissions = [...effective].sort();

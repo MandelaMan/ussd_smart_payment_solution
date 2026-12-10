@@ -1,6 +1,8 @@
 import { Box, IconButton, Portal } from "@chakra-ui/react";
 import { useEffect, type ReactNode } from "react";
 import { FiX } from "react-icons/fi";
+import { useLocation } from "react-router-dom";
+import { useScreenActive } from "../../lib/screenActivity";
 
 export const MODAL_Z_INDEX = 2000;
 
@@ -14,10 +16,17 @@ type Props = {
   /** Top-right close control (in addition to footer Cancel actions). */
   showCloseButton?: boolean;
   /**
+   * Stretch the dialog to the viewport and let children manage scrolling.
+   * Use when the body is a flex column with its own scroll region.
+   */
+  fill?: boolean;
+  /**
    * `sheet` — edge-to-edge below the `lg` breakpoint (mobile filter/sort panels).
    * `dialog` — centered card from `sm` up (default).
    */
   variant?: "dialog" | "sheet";
+  /** Stable id so a reload restores this record's fields, not another record's. */
+  draftScope?: string;
 };
 
 export function ModalShell({
@@ -27,10 +36,16 @@ export function ModalShell({
   maxW = "32rem",
   closeOnBackdropClick = false,
   showCloseButton = true,
+  fill = false,
   variant = "dialog",
+  draftScope,
 }: Props) {
+  const screenActive = useScreenActive();
+  const { pathname } = useLocation();
+  const visible = open && screenActive;
+
   useEffect(() => {
-    if (!open) return;
+    if (!visible) return;
     function onKeyDown(event: KeyboardEvent) {
       if (event.key === "Escape") onClose();
     }
@@ -41,7 +56,7 @@ export function ModalShell({
       document.removeEventListener("keydown", onKeyDown);
       document.body.style.overflow = prevOverflow;
     };
-  }, [open, onClose]);
+  }, [visible, onClose]);
 
   if (!open) return null;
 
@@ -53,7 +68,8 @@ export function ModalShell({
         position="fixed"
         inset={0}
         zIndex={MODAL_Z_INDEX}
-        display="flex"
+        display={visible ? "flex" : "none"}
+        aria-hidden={visible ? undefined : true}
         alignItems={sheet ? { base: "stretch", lg: "center" } : { base: "stretch", sm: "center" }}
         justifyContent="center"
         px={sheet ? { base: 0, lg: 4 } : { base: 0, sm: 4 }}
@@ -71,9 +87,19 @@ export function ModalShell({
         <Box
           role="dialog"
           aria-modal="true"
+          data-draft-page={pathname}
+          data-draft-scope={draftScope}
           position="relative"
           w="full"
-          h={sheet ? { base: "100dvh", lg: "auto" } : { base: "100dvh", sm: "auto" }}
+          h={
+            fill
+              ? sheet
+                ? { base: "100dvh", lg: "calc(100dvh - 2rem)" }
+                : { base: "100dvh", sm: "calc(100dvh - 2rem)" }
+              : sheet
+                ? { base: "100dvh", lg: "auto" }
+                : { base: "100dvh", sm: "auto" }
+          }
           maxW={sheet ? { base: "100%", lg: maxW } : { base: "100%", sm: maxW }}
           maxH={
             sheet
@@ -122,7 +148,14 @@ export function ModalShell({
               <FiX size={18} />
             </IconButton>
           ) : null}
-          <Box overflowY="auto" flex={1} minH={0} w="full">
+          <Box
+            overflowY={fill ? "hidden" : "auto"}
+            flex={1}
+            minH={0}
+            w="full"
+            display={fill ? "flex" : undefined}
+            flexDirection={fill ? "column" : undefined}
+          >
             {children}
           </Box>
         </Box>

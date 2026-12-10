@@ -4,6 +4,7 @@
  */
 
 const { plainIssueText } = require("./productNameDisplay");
+const { EMAIL_FOOTER_HTML } = require("./emailFooter");
 
 function roundMoney(value) {
   const n = Number(value);
@@ -39,7 +40,7 @@ const TEMPLATE_DEFS = {
 <p>Our records show an outstanding balance of <strong>${outstanding}</strong> on your Starlynx account <strong>${ctx.customerNumber}</strong>.</p>
 <p>Please settle via M-Pesa Paybill using your account number as the payment reference to avoid service interruption.</p>
 <p>If you have already paid, kindly disregard this message — we will reconcile shortly.</p>
-<p>Thank you,<br/>Starlynx Billing</p>`);
+${EMAIL_FOOTER_HTML}`);
     },
   },
   partial_payment: {
@@ -52,7 +53,7 @@ const TEMPLATE_DEFS = {
 <p>Dear ${g},</p>
 <p>We received a partial payment on account <strong>${ctx.customerNumber}</strong>. The remaining balance is <strong>${formatKes(ctx.outstandingBalance)}</strong>.</p>
 <p>Please complete payment via M-Pesa Paybill to keep your service active.</p>
-<p>Thank you,<br/>Starlynx Billing</p>`);
+${EMAIL_FOOTER_HTML}`);
     },
   },
   missing_invoice: {
@@ -66,7 +67,7 @@ const TEMPLATE_DEFS = {
 <p>We are preparing your invoice for the current billing period on account <strong>${ctx.customerNumber}</strong>.</p>
 <p>Your package: ${ctx.productName || "Internet service"} (${ctx.billingFrequency || "monthly"} billing).</p>
 <p>You will receive your invoice shortly. Expected amount: <strong>${formatKes(ctx.expectedAmount)}</strong>.</p>
-<p>Thank you,<br/>Starlynx Billing</p>`);
+${EMAIL_FOOTER_HTML}`);
     },
   },
   skipped_payment: {
@@ -82,7 +83,7 @@ const TEMPLATE_DEFS = {
 <p>Outstanding balance: <strong>${outstanding}</strong>.</p>
 <p>Please settle via M-Pesa Paybill using your account number as the payment reference to avoid service interruption.</p>
 <p>If you have already paid, kindly disregard this message — we will reconcile shortly.</p>
-<p>Thank you,<br/>Starlynx Billing</p>`);
+${EMAIL_FOOTER_HTML}`);
     },
   },
   recurring_invoice: {
@@ -95,8 +96,7 @@ const TEMPLATE_DEFS = {
 <p>Dear ${g},</p>
 <p>Your recurring billing profile on Starlynx account <strong>${ctx.customerNumber}</strong> requires attention — automatic invoicing may have stopped.</p>
 <p>Our team is reviewing your account to restore regular billing.</p>
-<p>This is a no-reply email. If you have any issues, please email wecare@sulsolutions.biz or support@sulsolutions.biz.</p>
-<p>Thank you,<br/>Starlynx Billing</p>`);
+${EMAIL_FOOTER_HTML}`);
     },
   },
   disconnected_billing: {
@@ -110,7 +110,7 @@ const TEMPLATE_DEFS = {
 <p>Your internet service on account <strong>${ctx.customerNumber}</strong> is currently suspended.</p>
 <p>We are resolving a billing gap on your account. Once your invoice is issued and payment is confirmed, service will be restored.</p>
 <p>Expected package amount: <strong>${formatKes(ctx.expectedAmount)}</strong>.</p>
-<p>Thank you,<br/>Starlynx Billing</p>`);
+${EMAIL_FOOTER_HTML}`);
     },
   },
   reconnection: {
@@ -123,7 +123,7 @@ const TEMPLATE_DEFS = {
 <p>Dear ${g},</p>
 <p>We confirm payment on account <strong>${ctx.customerNumber}</strong>. Your service reconnection is being processed.</p>
 <p>Service should be active shortly. If you remain offline after 30 minutes, please contact support.</p>
-<p>Thank you,<br/>Starlynx Billing</p>`);
+${EMAIL_FOOTER_HTML}`);
     },
   },
   payment_required: {
@@ -136,7 +136,7 @@ const TEMPLATE_DEFS = {
 <p>Dear ${g},</p>
 <p>Your Starlynx account <strong>${ctx.customerNumber}</strong> has active service but no matching payment on record.</p>
 <p>Outstanding: <strong>${formatKes(ctx.outstandingBalance)}</strong>. Please pay via M-Pesa Paybill to avoid disconnection.</p>
-<p>Thank you,<br/>Starlynx Billing</p>`);
+${EMAIL_FOOTER_HTML}`);
     },
   },
   payment_allocation: {
@@ -149,7 +149,7 @@ const TEMPLATE_DEFS = {
 <p>Dear ${g},</p>
 <p>We received your M-Pesa payment on account <strong>${ctx.customerNumber}</strong> and it is being applied to your invoice.</p>
 <p>Your service will remain active while we complete allocation. No action is needed unless we contact you.</p>
-<p>Thank you,<br/>Starlynx Billing</p>`);
+${EMAIL_FOOTER_HTML}`);
     },
   },
   billing_frequency: {
@@ -162,7 +162,7 @@ const TEMPLATE_DEFS = {
 <p>Dear ${g},</p>
 <p>We noticed a mismatch between your payment and billing frequency on account <strong>${ctx.customerNumber}</strong>.</p>
 <p>Please contact us to confirm your preferred billing cycle (${ctx.billingFrequency || "monthly"}).</p>
-<p>Thank you,<br/>Starlynx Billing</p>`);
+${EMAIL_FOOTER_HTML}`);
     },
   },
   billing_setup: {
@@ -175,7 +175,7 @@ const TEMPLATE_DEFS = {
 <p>Dear ${g},</p>
 <p>We are completing billing setup for your Starlynx account <strong>${ctx.customerNumber}</strong>.</p>
 <p>Your service is registered with us; invoicing will be activated shortly. No payment is required until you receive your first invoice.</p>
-<p>Thank you,<br/>Starlynx Billing</p>`);
+${EMAIL_FOOTER_HTML}`);
     },
   },
   general_billing: {
@@ -189,7 +189,7 @@ const TEMPLATE_DEFS = {
 <p>Dear ${g},</p>
 <p>We are reviewing your Starlynx account <strong>${ctx.customerNumber}</strong> regarding ${issue}.</p>
 <p>Our billing team will follow up if any action is required from you.</p>
-<p>Thank you,<br/>Starlynx Billing</p>`);
+${EMAIL_FOOTER_HTML}`);
     },
   },
 };

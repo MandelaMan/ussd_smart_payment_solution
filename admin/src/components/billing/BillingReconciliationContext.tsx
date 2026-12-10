@@ -2,6 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState, ty
 import { api, type ReconciliationSummary } from "../../lib/api";
 import { toaster } from "../ui/toaster";
 import { useBillingSync } from "./useBillingSync";
+import { useScreenActive } from "../../lib/screenActivity";
 
 type BillingContextValue = {
   summary: ReconciliationSummary | null;
@@ -21,6 +22,9 @@ export function BillingReconciliationProvider({ children }: { children: ReactNod
   const [reloadKey, setReloadKey] = useState(0);
   const syncStatusRef = useRef<string | null>(null);
   const lastProcessedRef = useRef(0);
+  const screenActive = useScreenActive();
+  const screenActiveRef = useRef(screenActive);
+  screenActiveRef.current = screenActive;
 
   const refreshSummary = useCallback(async (opts?: { silent?: boolean }) => {
     if (!opts?.silent) setSummaryLoading(true);
@@ -67,7 +71,7 @@ export function BillingReconciliationProvider({ children }: { children: ReactNod
 
     let cancelled = false;
     const id = window.setInterval(() => {
-      if (!cancelled) {
+      if (!cancelled && screenActiveRef.current) {
         refreshSummary({ silent: true });
       }
     }, 3000);

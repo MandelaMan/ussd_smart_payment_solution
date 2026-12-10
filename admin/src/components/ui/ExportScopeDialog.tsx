@@ -8,14 +8,17 @@ import {
   Text,
 } from "@chakra-ui/react";
 import { useEffect, useMemo, useState } from "react";
-import { AppDialog } from "./AppDialog";
+import { AppDialog, NESTED_APP_DIALOG_Z_INDEX } from "./AppDialog";
 import { RowCheckbox } from "./RowCheckbox";
+import { SelectField } from "./SelectField";
 import {
   DEFAULT_EXPORT_FORMATS,
   type ExportColumnOption,
   type ExportFormat,
   type ExportOptions,
   type ExportScope,
+  type ExportSortDir,
+  type ExportSortOption,
 } from "../../lib/tableExport";
 
 type Props = {
@@ -26,6 +29,8 @@ type Props = {
   totalCount: number;
   formats?: ExportFormat[];
   columnOptions?: ExportColumnOption[];
+  sortOptions?: ExportSortOption[];
+  defaultSort?: { sortBy: string; sortDir: ExportSortDir };
   onConfirm: (scope: ExportScope, format: ExportFormat, options?: ExportOptions) => void;
   confirming?: boolean;
 };
@@ -130,6 +135,8 @@ export function ExportScopeDialog({
   totalCount,
   formats = DEFAULT_EXPORT_FORMATS,
   columnOptions,
+  sortOptions,
+  defaultSort,
   onConfirm,
   confirming = false,
 }: Props) {
@@ -139,11 +146,14 @@ export function ExportScopeDialog({
   const [includedOptionalKeys, setIncludedOptionalKeys] = useState<Set<string>>(
     () => new Set()
   );
+  const [sortBy, setSortBy] = useState("");
+  const [sortDir, setSortDir] = useState<ExportSortDir>("asc");
 
   const optionalColumns = useMemo(
     () => columnOptions?.filter((col) => !col.required) ?? [],
     [columnOptions]
   );
+  const sortOptionKeys = sortOptions?.map((option) => option.key).join(",") ?? "";
 
   useEffect(() => {
     if (!open) return;
@@ -151,7 +161,17 @@ export function ExportScopeDialog({
     setFormat(formats[0] ?? "csv");
     setColumnMode("all");
     setIncludedOptionalKeys(new Set(optionalColumns.map((col) => col.key)));
-  }, [open, formats, optionalColumns]);
+    const match = sortOptions?.find((option) => option.key === defaultSort?.sortBy);
+    const fallback = sortOptions?.[0];
+    setSortBy(match?.key ?? fallback?.key ?? "");
+    setSortDir(
+      match && (defaultSort?.sortDir === "asc" || defaultSort?.sortDir === "desc")
+        ? defaultSort.sortDir
+        : "asc"
+    );
+    // sortOptions is read when the dialog opens; sortOptionKeys tracks the list.
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- avoid resetting while the dialog is open
+  }, [open, formats, optionalColumns, sortOptionKeys, defaultSort?.sortBy, defaultSort?.sortDir]);
 
   const label = titleCase(entityLabel);
   const optionalSelectedCount = optionalColumns.filter((col) =>
@@ -168,29 +188,39 @@ export function ExportScopeDialog({
   }
 
   function handleConfirm() {
-    let options: ExportOptions | undefined;
+    const options: ExportOptions = {};
     if (columnOptions?.length) {
       if (columnMode === "all") {
-        options = { columns: "all" };
+        options.columns = "all";
       } else {
-        options = {
-          columns: [
-            ...columnOptions.filter((col) => col.required).map((col) => col.key),
-            ...optionalColumns
-              .filter((col) => includedOptionalKeys.has(col.key))
-              .map((col) => col.key),
-          ],
-        };
+        options.columns = [
+          ...columnOptions.filter((col) => col.required).map((col) => col.key),
+          ...optionalColumns
+            .filter((col) => includedOptionalKeys.has(col.key))
+            .map((col) => col.key),
+        ];
       }
     }
-    onConfirm(scope, format, options);
+    if (sortOptions?.length && sortBy) {
+      options.sortBy = sortBy;
+      options.sortDir = sortDir;
+    }
+    onConfirm(scope, format, options.columns || options.sortBy ? options : undefined);
   }
 
   return (
     <AppDialog
       open={open}
       onOpenChange={(details) => onOpenChange(details.open)}
-      maxW={columnOptions?.length ? "lg" : "md"}
+      // Package and other record dialogs use the base dialog layer, which covers this panel.
+      zIndex={NESTED_APP_DIALOG_Z_INDEX}
+      maxW={
+        columnOptions?.length && sortOptions?.length
+          ? "2xl"
+          : columnOptions?.length
+            ? "lg"
+            : "md"
+      }
     >
       <Box
         px={5}
@@ -264,83 +294,142 @@ export function ExportScopeDialog({
             </Stack>
           </Box>
 
-          {columnOptions?.length ? (
+          {columnOptions?.length || sortOptions?.length ? (
             <Box>
-              <Flex align="center" justify="space-between" gap={2} mb={1.5}>
-                <Text fontSize="sm" fontWeight="medium" color="fg">
-                  Columns
-                </Text>
-                {columnMode === "custom" ? (
-                  <Text fontSize="xs" color="fg.muted">
-                    {optionalSelectedCount} of {optionalColumns.length} optional selected
-                  </Text>
-                ) : null}
-              </Flex>
               <Flex
-                borderWidth="1px"
-                borderColor="border"
-                borderRadius="md"
-                overflow="hidden"
-                w="fit-content"
+                direction={{ base: "column", md: "row" }}
+                align={{ base: "stretch", md: "flex-end" }}
+                justify="space-between"
+                gap={3}
                 mb={2}
               >
-                <SegmentButton
-                  selected={columnMode === "all"}
-                  label="All columns"
-                  onClick={() => setColumnMode("all")}
-                />
-                <Box borderLeftWidth="1px" borderColor="border" />
-                <SegmentButton
-                  selected={columnMode === "custom"}
-                  label="Select columns"
-                  onClick={() => setColumnMode("custom")}
-                />
+                {columnOptions?.length ? (
+                  <Box>
+                    <Flex align="center" justify="space-between" gap={2} mb={1.5}>
+                      <Text fontSize="sm" fontWeight="medium" color="fg">
+                        Columns
+                      </Text>
+                      {columnMode === "custom" ? (
+                        <Text fontSize="xs" color="fg.muted">
+                          {optionalSelectedCount} of {optionalColumns.length} optional
+                        </Text>
+                      ) : null}
+                    </Flex>
+                    <Flex
+                      borderWidth="1px"
+                      borderColor="border"
+                      borderRadius="md"
+                      overflow="hidden"
+                      w="fit-content"
+                    >
+                      <SegmentButton
+                        selected={columnMode === "all"}
+                        label="All columns"
+                        onClick={() => setColumnMode("all")}
+                      />
+                      <Box borderLeftWidth="1px" borderColor="border" />
+                      <SegmentButton
+                        selected={columnMode === "custom"}
+                        label="Select columns"
+                        onClick={() => setColumnMode("custom")}
+                      />
+                    </Flex>
+                  </Box>
+                ) : null}
+
+                {sortOptions?.length ? (
+                  <Box minW={{ md: "280px" }}>
+                    <Text fontSize="sm" fontWeight="medium" color="fg" mb={1.5}>
+                      Sort
+                    </Text>
+                    <Flex gap={2} align="center">
+                      <Box flex="1" minW="140px">
+                        <SelectField
+                          size="sm"
+                          fieldProps={{
+                            value: sortBy,
+                            "aria-label": "Sort export by",
+                            onChange: (event) => setSortBy(event.target.value),
+                          }}
+                        >
+                          {sortOptions.map((option) => (
+                            <option key={option.key} value={option.key}>
+                              {option.label}
+                            </option>
+                          ))}
+                        </SelectField>
+                      </Box>
+                      <Flex
+                        borderWidth="1px"
+                        borderColor="border"
+                        borderRadius="md"
+                        overflow="hidden"
+                        flexShrink={0}
+                      >
+                        <SegmentButton
+                          selected={sortDir === "asc"}
+                          label="A–Z"
+                          onClick={() => setSortDir("asc")}
+                        />
+                        <Box borderLeftWidth="1px" borderColor="border" />
+                        <SegmentButton
+                          selected={sortDir === "desc"}
+                          label="Z–A"
+                          onClick={() => setSortDir("desc")}
+                        />
+                      </Flex>
+                    </Flex>
+                  </Box>
+                ) : null}
               </Flex>
 
-              {columnMode === "custom" ? (
-                <Box
-                  borderWidth="1px"
-                  borderColor="border"
-                  borderRadius="md"
-                  p={3}
-                  bg="bg.subtle"
-                  maxH="220px"
-                  overflowY="auto"
-                >
-                  <Grid templateColumns={{ base: "1fr", sm: "1fr 1fr" }} gap={2}>
-                    {columnOptions.map((col) => {
-                      const checked = col.required || includedOptionalKeys.has(col.key);
-                      return (
-                        <Flex key={col.key} align="center" gap={2} minW={0}>
-                          <RowCheckbox
-                            checked={checked}
-                            disabled={col.required}
-                            onChange={() => toggleOptionalColumn(col.key)}
-                            aria-label={col.label}
-                          />
-                          <Text
-                            fontSize="sm"
-                            color={col.required ? "gray.800" : "gray.700"}
-                            fontWeight={col.required ? "medium" : "normal"}
-                            truncate
-                          >
-                            {col.label}
-                            {col.required ? (
-                              <Text as="span" fontSize="xs" color="fg.muted" ml={1}>
-                                (required)
-                              </Text>
-                            ) : null}
-                          </Text>
-                        </Flex>
-                      );
-                    })}
-                  </Grid>
-                </Box>
-              ) : (
-                <Text fontSize="sm" color="fg.muted">
-                  All {columnOptions.length} columns will be included.
-                </Text>
-              )}
+              {columnOptions?.length ? (
+                columnMode === "custom" ? (
+                  <Box
+                    borderWidth="1px"
+                    borderColor="border"
+                    borderRadius="md"
+                    p={3}
+                    bg="bg.subtle"
+                    maxH="220px"
+                    overflowY="auto"
+                  >
+                    <Grid templateColumns={{ base: "1fr", sm: "1fr 1fr" }} gap={2}>
+                      {columnOptions.map((col) => {
+                        const checked = col.required || includedOptionalKeys.has(col.key);
+                        return (
+                          <Flex key={col.key} align="center" gap={2} minW={0}>
+                            <RowCheckbox
+                              checked={checked}
+                              disabled={col.required}
+                              onChange={() => toggleOptionalColumn(col.key)}
+                              aria-label={col.label}
+                            />
+                            <Text
+                              fontSize="sm"
+                              color={col.required ? "gray.800" : "gray.700"}
+                              fontWeight={col.required ? "medium" : "normal"}
+                              truncate
+                              title={col.label}
+                            >
+                              {col.label}
+                              {col.required ? (
+                                <Text as="span" fontSize="xs" color="fg.muted" ml={1}>
+                                  (required)
+                                </Text>
+                              ) : null}
+                            </Text>
+                          </Flex>
+                        );
+                      })}
+                    </Grid>
+                  </Box>
+                ) : (
+                  <Text fontSize="sm" color="fg.muted">
+                    All {columnOptions.length} columns will be included.
+                  </Text>
+                )
+              ) : null}
             </Box>
           ) : null}
         </Stack>

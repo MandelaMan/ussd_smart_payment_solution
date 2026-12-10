@@ -10,7 +10,12 @@ function roundMoney(value) {
 
 function isUnpaidLikeInvoice(inv) {
   const s = String(inv?.status || "").toLowerCase();
-  return ["sent", "overdue", "partially_paid", "unpaid", "draft"].includes(s);
+  return ["sent", "overdue", "partially_paid", "unpaid", "draft", "viewed"].includes(s);
+}
+
+/** Sent, overdue, or otherwise still open with a balance. Do not create another invoice. */
+function isBlockingOpenInvoice(inv) {
+  return isUnpaidLikeInvoice(inv) && invoiceOutstandingBalance(inv) > 0;
 }
 
 function invoiceOrderRef(inv) {
@@ -73,50 +78,111 @@ function sortInvoicesOldestFirst(list) {
   return [...list].sort((a, b) => {
     const da = new Date(a?.date || a?.created_time || 0).getTime();
     const db = new Date(b?.date || b?.created_time || 0).getTime();
-    return da - db;
+    if (da !== db) return da - db;
+    const dueA = new Date(a?.due_date || 0).getTime();
+    const dueB = new Date(b?.due_date || 0).getTime();
+    return dueA - dueB;
   });
 }
 
 /**
- * Find an open invoice to apply an M-Pesa payment to.
- * Falls back to creating a new invoice when no suitable match exists.
+ * Open invoices this payment may settle. When any invoice cites the customer
+ * number, only those are used so an agency contact does not pay another house.
  */
-function findTargetOpenInvoice(invoices, customerNumber, paymentAmount) {
-  const list = (Array.isArray(invoices) ? invoices : []).filter(isUnpaidLikeInvoice);
-  if (!list.length) return null;
+function openInvoicesForAllocation(invoices, customerNumber) {
+  const list = (Array.isArray(invoices) ? invoices : []).filter(isBlockingOpenInvoice);
+  if (!list.length) return [];
+  const ref = String(customerNumber || "").trim();
+  if (ref) {
+    const matched = list.filter((inv) => invoiceMatchesCustomerRef(inv, ref));
+    if (matched.length) return sortInvoicesOldestFirst(matched);
+  }
+  return sortInvoicesOldestFirst(list);
+}
 
-  const normalizedRef = String(customerNumber || "").trim().toUpperCase();
-  if (normalizedRef) {
-    const byRef = list.find((inv) => invoiceMatchesCustomerRef(inv, normalizedRef));
-    if (byRef) return byRef;
+/**
+ * Apply a payment to open invoices from the oldest date forward.
+ * A new invoice is allowed only when nothing sent, overdue, or otherwise open exists.
+ * preferInvoiceId (an invoice this payment was raised for) is settled first;
+ * any remainder still continues from the oldest remaining invoice.
+ */
+function allocatePaymentAcrossInvoices(
+  invoices,
+  customerNumber,
+  paymentAmount,
+  options = {}
+) {
+  const pay = roundMoney(paymentAmount);
+  let ordered = openInvoicesForAllocation(invoices, customerNumber);
+  const prefer = String(options.preferInvoiceId || "").trim();
+  if (prefer) {
+    const index = ordered.findIndex(
+      (inv) => String(inv.invoice_id) === prefer
+    );
+    if (index > 0) {
+      const [picked] = ordered.splice(index, 1);
+      ordered = [picked, ...ordered];
+    }
   }
 
-  const byBalance = list.find((inv) => invoiceBalanceMatchesPayment(inv, paymentAmount));
-  if (byBalance) return byBalance;
+  if (!ordered.length || pay <= 0) {
+    return {
+      allocations: [],
+      remainder: pay,
+      createNew: pay > 0 && ordered.length === 0,
+    };
+  }
 
-  if (list.length === 1) return list[0];
+  let remaining = pay;
+  const allocations = [];
+  for (const inv of ordered) {
+    if (remaining <= 0) break;
+    const balance = invoiceOutstandingBalance(inv);
+    const applied = roundMoney(Math.min(remaining, balance));
+    if (applied <= 0) continue;
+    remaining = roundMoney(remaining - applied);
+    allocations.push({
+      invoice: inv,
+      invoice_id: inv.invoice_id,
+      invoice_number: inv.invoice_number || null,
+      invoice_balance: balance,
+      amount_applied: applied,
+      remaining_balance: roundMoney(balance - applied),
+    });
+  }
 
-  const openWithBalance = sortInvoicesOldestFirst(
-    list.filter((inv) => invoiceOutstandingBalance(inv) > 0)
+  return {
+    allocations,
+    remainder: remaining,
+    createNew: false,
+  };
+}
+
+/**
+ * Oldest open invoice that should receive this payment.
+ * Null only when no sent, overdue, or other open invoice exists.
+ */
+function findTargetOpenInvoice(invoices, customerNumber, paymentAmount, options = {}) {
+  const plan = allocatePaymentAcrossInvoices(
+    invoices,
+    customerNumber,
+    paymentAmount,
+    options
   );
-  if (openWithBalance.length === 1) return openWithBalance[0];
-
-  const pay = roundMoney(paymentAmount);
-  const fullPayCandidate = openWithBalance.find(
-    (inv) => invoiceOutstandingBalance(inv) <= pay
-  );
-  if (fullPayCandidate) return fullPayCandidate;
-
-  return null;
+  return plan.allocations[0]?.invoice || null;
 }
 
 module.exports = {
   roundMoney,
   isUnpaidLikeInvoice,
+  isBlockingOpenInvoice,
   invoiceOrderRef,
   invoiceOutstandingBalance,
   amountsEqual,
   invoiceBalanceMatchesPayment,
   invoiceMatchesCustomerRef,
+  sortInvoicesOldestFirst,
+  openInvoicesForAllocation,
+  allocatePaymentAcrossInvoices,
   findTargetOpenInvoice,
 };

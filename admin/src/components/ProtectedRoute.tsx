@@ -7,6 +7,7 @@ import {
   hasAnyPermission,
   hasPermission,
   isAdministrator,
+  isPartner,
 } from "../lib/rbac";
 import type { User } from "../lib/api";
 
@@ -113,6 +114,26 @@ export function CustomerReadRoute() {
   return <PermissionRoute permissions={["customers.view"]} />;
 }
 
+/** Staff notes — partners see metrics only and must not open note content. */
+export function CustomerNotesRoute() {
+  const { user, loading } = useStableAuth();
+  if (loading) return <AppShellSkeleton />;
+  if (!user || !hasPermission(user, "customers.view") || isPartner(user)) {
+    return <Navigate to="/" replace />;
+  }
+  return <Outlet />;
+}
+
+/** Service pauses — same staff gate as notes (not for partner accounts). */
+export function CustomerPausesRoute() {
+  const { user, loading } = useStableAuth();
+  if (loading) return <AppShellSkeleton />;
+  if (!user || !hasPermission(user, "customers.view") || isPartner(user)) {
+    return <Navigate to="/" replace />;
+  }
+  return <Outlet />;
+}
+
 export function ApartmentsRoute() {
   return <PermissionRoute permissions={["apartments.view"]} />;
 }
@@ -153,8 +174,20 @@ export function LeadsRoute() {
   return <PermissionRoute permissions={["leads.view"]} />;
 }
 
+export function BuildingPipelineRoute() {
+  return <PermissionRoute permissions={["buildings.pipeline_view"]} />;
+}
+
 export function CommunicationRoute() {
-  return <PermissionRoute permissions={["communication.view"]} />;
+  return (
+    <PermissionRoute
+      permissions={[
+        "communication.view",
+        "communication.send",
+        "communication.settings",
+      ]}
+    />
+  );
 }
 
 export function CustomerWriteRoute() {

@@ -82,6 +82,8 @@ function formatMsgTime(value: string | null | undefined): string {
 type Props = {
   message: CustomerEmailMessage;
   outboundLabel?: string;
+  /** Stretch the card to the pane so wide HTML mail (invoices) stays readable. */
+  fullWidth?: boolean;
 };
 
 /**
@@ -91,6 +93,7 @@ type Props = {
 export function EmailMessageBubble({
   message,
   outboundLabel = "Support",
+  fullWidth = false,
 }: Props) {
   const outbound = message.direction === "outbound";
   const fromLabel = outbound
@@ -100,8 +103,8 @@ export function EmailMessageBubble({
   return (
     <Flex justify={outbound ? "flex-end" : "flex-start"} w="full">
       <Box
-        maxW={{ base: "96%", md: "88%" }}
-        w="fit-content"
+        maxW={fullWidth ? "100%" : { base: "96%", md: "88%" }}
+        w={fullWidth ? "full" : "fit-content"}
         minW={{ base: "0", md: "220px" }}
         bg="bg.panel"
         color="fg"

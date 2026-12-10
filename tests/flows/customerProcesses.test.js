@@ -21,6 +21,10 @@ const {
   computeServiceDueDate,
   computeRecurringStartBeforeDue,
   computeSignupRecurringWindow,
+  parsePaymentMadeOn,
+  parseNextPaymentDueDate,
+  resolveAdvancePaymentDueDate,
+  resolveFutureRecurringStartFromDue,
 } = require("../../api/utils/billingPeriod");
 const {
   isB2BCustomer,
@@ -28,7 +32,7 @@ const {
   applyAgencyUnitDiscount,
 } = require("../../api/utils/b2bBilling");
 const { normalizeSubscriptionStatus } = require("../../api/utils/subscriptionStatus");
-const { findTargetOpenInvoice } = require("../../api/utils/mpesaInvoiceMatching");
+const { findTargetOpenInvoice, allocatePaymentAcrossInvoices } = require("../../api/utils/mpesaInvoiceMatching");
 const { planInvoicePayment } = require("../../api/utils/mpesaPaymentPlan");
 const { detectBillingScenarios } = require("../../api/utils/reconciliationEngine");
 
@@ -200,32 +204,125 @@ describe("process: Signup billing window (C2B vs B2B agency)", () => {
     assert.equal(window.startDate, "2026-09-05");
     assert.equal(applyAgencyUnitDiscount(10000, 10), 9000);
   });
+
+  it("already-paid due date follows the payment date and selected frequency", () => {
+    const paidOn = "2026-10-13";
+    assert.equal(
+      resolveAdvancePaymentDueDate({
+        paymentDate: paidOn,
+        paymentFrequency: "monthly",
+        coversPackage: true,
+        timeZone: "Africa/Nairobi",
+      }),
+      "2026-11-13"
+    );
+    assert.equal(
+      resolveAdvancePaymentDueDate({
+        paymentDate: paidOn,
+        paymentFrequency: "quarterly",
+        coversPackage: true,
+        timeZone: "Africa/Nairobi",
+      }),
+      "2027-01-13"
+    );
+    assert.equal(
+      resolveAdvancePaymentDueDate({
+        paymentDate: paidOn,
+        paymentFrequency: "yearly",
+        coversPackage: true,
+        timeZone: "Africa/Nairobi",
+      }),
+      "2027-10-13"
+    );
+    assert.equal(
+      resolveAdvancePaymentDueDate({
+        paymentDate: paidOn,
+        paymentFrequency: "custom",
+        customPeriodDays: 45,
+        coversPackage: true,
+        timeZone: "Africa/Nairobi",
+      }),
+      "2026-11-27"
+    );
+    assert.equal(
+      resolveAdvancePaymentDueDate({
+        paymentDate: "2026-01-31",
+        paymentFrequency: "monthly",
+        coversPackage: true,
+        timeZone: "Africa/Nairobi",
+      }),
+      "2026-02-28"
+    );
+    assert.equal(
+      resolveAdvancePaymentDueDate({
+        paymentDate: paidOn,
+        paymentFrequency: "monthly",
+        coversPackage: false,
+        timeZone: "Africa/Nairobi",
+      }),
+      null
+    );
+    assert.equal(parsePaymentMadeOn("not-a-date").ok, false);
+    assert.equal(parsePaymentMadeOn("2099-01-01", "Africa/Nairobi").ok, false);
+    assert.equal(parsePaymentMadeOn(paidOn, "Africa/Nairobi").date, paidOn);
+  });
+
+  it("existing-customer due date drives recurring 7 days before, never today", () => {
+    const now = "2026-11-16T10:00:00+03:00";
+    const zone = "Africa/Nairobi";
+    assert.equal(parseNextPaymentDueDate("2020-01-01", zone).ok, false);
+    assert.equal(parseNextPaymentDueDate("not-a-date", zone).ok, false);
+    assert.equal(parseNextPaymentDueDate("2099-12-01", zone).date, "2099-12-01");
+    assert.deepEqual(
+      resolveFutureRecurringStartFromDue({
+        dueDate: "2026-12-01",
+        paymentFrequency: "monthly",
+        now,
+        timeZone: zone,
+      }),
+      { startDate: "2026-11-24", dueDate: "2026-12-01" }
+    );
+    // Due within 7 days would start today or earlier — roll a full cycle
+    // so Zoho does not email an invoice on create.
+    assert.deepEqual(
+      resolveFutureRecurringStartFromDue({
+        dueDate: "2026-11-20",
+        paymentFrequency: "monthly",
+        now,
+        timeZone: zone,
+      }),
+      { startDate: "2026-12-13", dueDate: "2026-12-20" }
+    );
+  });
 });
 
 describe("process: Paybill C2B confirmation matching path", () => {
-  it("accepts multi-POP refs and allocates oldest affordable open invoice", () => {
+  it("accepts multi-POP refs and allocates from the oldest open invoice", () => {
     assert.equal(isValidPaybillAccountRef("AZE-TGA-401A"), true);
-    const target = findTargetOpenInvoice(
-      [
-        {
-          invoice_id: "old",
-          status: "overdue",
-          balance: 2000,
-          date: "2026-06-01",
-          reference_number: "OTHER",
-        },
-        {
-          invoice_id: "new",
-          status: "sent",
-          balance: 5000,
-          date: "2026-07-01",
-          reference_number: "OTHER",
-        },
-      ],
-      "NO-REF",
-      2500
-    );
+    const invoices = [
+      {
+        invoice_id: "old",
+        status: "overdue",
+        balance: 2000,
+        date: "2026-06-01",
+        reference_number: "OTHER",
+      },
+      {
+        invoice_id: "new",
+        status: "sent",
+        balance: 5000,
+        date: "2026-07-01",
+        reference_number: "OTHER",
+      },
+    ];
+    const target = findTargetOpenInvoice(invoices, "NO-REF", 2500);
     assert.equal(target?.invoice_id, "old");
-    assert.equal(planInvoicePayment(2500, 2000).outcome, "paid_with_excess_credit");
+    const plan = allocatePaymentAcrossInvoices(invoices, "NO-REF", 2500);
+    assert.equal(plan.createNew, false);
+    assert.equal(plan.allocations[0].invoice_id, "old");
+    assert.equal(plan.allocations[0].amount_applied, 2000);
+    assert.equal(plan.allocations[1].invoice_id, "new");
+    assert.equal(plan.allocations[1].amount_applied, 500);
+    assert.equal(plan.remainder, 0);
   });
 });

@@ -6,6 +6,7 @@ import { MobileBottomNav } from "./MobileBottomNav";
 import { MobilePageTransition } from "./MobilePageTransition";
 import { NotificationProvider } from "./notifications/NotificationProvider";
 import { ImpersonationBanner } from "./ImpersonationBanner";
+import { DueReminderBanner } from "./reminders/DueReminderBanner";
 import {
   MOBILE_BOTTOM_NAV_GAP,
   MOBILE_BOTTOM_NAV_H,
@@ -13,7 +14,7 @@ import {
 } from "../lib/mobileNav";
 import { MobileSearchProvider, useMobileSearchClose, useMobileSearchOpen } from "../lib/mobileSearch";
 
-/** Float the pill 8px above the visible bottom — never safe-area (that paints the dead strip). */
+/** Float the pill 8px above the shell content box. Safe area is padding on the shell. */
 const MOBILE_NAV_BOTTOM = MOBILE_BOTTOM_NAV_GAP;
 
 function LayoutShell() {
@@ -33,15 +34,15 @@ function LayoutShell() {
 
   return (
     <Flex
-      position="relative"
-      h="100%"
-      maxH="100%"
-      minH="100%"
+      position="absolute"
+      inset={0}
       overflow="hidden"
       bg={{ base: "bg.panel", lg: "bg" }}
       direction="column"
+      pb={{ base: "var(--app-safe-bottom, 0px)", lg: 0 }}
     >
       <ImpersonationBanner />
+      <DueReminderBanner />
 
       <Flex flex="1" minH={0} minW={0} overflow="hidden" position="relative">
         <Sidebar open={open} onClose={() => setOpen(false)} />
@@ -58,7 +59,7 @@ function LayoutShell() {
             display={{ base: "block", lg: "flex" }}
             flexDirection="column"
             overflow="auto"
-            overflowX="auto"
+            overflowX="hidden"
             WebkitOverflowScrolling="touch"
             p={{ base: 0, lg: 3 }}
             pt={{ base: 0, lg: 3 }}
@@ -85,7 +86,7 @@ function LayoutShell() {
 
         {!open && !hideBottomNav ? (
           <Box
-            className="sul-mobile-nav-v5"
+            className="sul-mobile-nav-v6"
             display={{ base: "block", lg: "none" }}
             position="absolute"
             left={0}

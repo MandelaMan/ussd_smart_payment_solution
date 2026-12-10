@@ -325,6 +325,13 @@ export function UsersPage({ embedded = false }: { embedded?: boolean } = {}) {
 
   function handlePermToggle(key: string, nextChecked: boolean) {
     if (!permUser) return;
+    const mod = permCatalog.find((item) =>
+      item.permissions.some((perm) => perm.key === key)
+    );
+    if (mod) {
+      handleSelectAllModule(mod.key, nextChecked);
+      return;
+    }
     const { nextGrants, nextDenies } = computeOverrideToggle(
       key,
       nextChecked,
@@ -671,6 +678,13 @@ export function UsersPage({ embedded = false }: { embedded?: boolean } = {}) {
   }
 
   function handleGroupPermToggle(key: string, nextChecked: boolean) {
+    const mod = catalog.find((item) =>
+      item.permissions.some((perm) => perm.key === key)
+    );
+    if (mod) {
+      handleGroupSelectAllModule(mod.key, nextChecked);
+      return;
+    }
     setGroupPermKeys((prev) => {
       const next = new Set(prev);
       if (nextChecked) next.add(key);
@@ -838,10 +852,6 @@ export function UsersPage({ embedded = false }: { embedded?: boolean } = {}) {
         {section === "groups" ? (
           <DataTableCard>
             <VStack align="stretch" gap={3} p={4}>
-              <Text fontSize="sm" color="fg.muted">
-                Assigning a user to a group grants that group&apos;s permissions.
-                Individual overrides on a user always take precedence.
-              </Text>
               {groups.map((g) => (
                 <Box
                   key={g.id}
@@ -933,19 +943,14 @@ export function UsersPage({ embedded = false }: { embedded?: boolean } = {}) {
                     </SelectField>
                   </Field.Root>
                 </Grid>
-                <Box mt={3}>
-                  <Text fontSize="sm" fontWeight="medium" mb={2}>
-                    User groups
-                  </Text>
-                  {role === "admin" ? (
-                    <Text fontSize="sm" color="fg.muted">
-                      Administrators automatically have access to all modules.
-                      Groups are optional and do not limit their access.
+                {role === "admin" ? null : (
+                  <Box mt={3}>
+                    <Text fontSize="sm" fontWeight="medium" mb={2}>
+                      User groups
                     </Text>
-                  ) : (
-                    renderGroupPicker(selectedGroupIds, setSelectedGroupIds)
-                  )}
-                </Box>
+                    {renderGroupPicker(selectedGroupIds, setSelectedGroupIds)}
+                  </Box>
+                )}
                 <Field.Root mt={3}>
                   <Field.Label>Notes (optional)</Field.Label>
                   <Textarea
@@ -1002,13 +1007,7 @@ export function UsersPage({ embedded = false }: { embedded?: boolean } = {}) {
                         />
                       </Field.Root>
                     </Grid>
-                  ) : (
-                    <Text fontSize="sm" color="fg.muted" mt={2}>
-                      A strong temporary password is generated automatically —
-                      you can copy it or email it to the user. The user must
-                      change it on first login.
-                    </Text>
-                  )}
+                  ) : null}
                 </Box>
                 <Flex gap={2} mt={4}>
                   <Button type="submit" colorPalette="brand" loading={submitting}>
@@ -1206,6 +1205,7 @@ export function UsersPage({ embedded = false }: { embedded?: boolean } = {}) {
           if (!details.open && !savingEdit) setEditUser(null);
         }}
         maxW="lg"
+        draftScope={editUser ? `user:${editUser.id}` : undefined}
       >
         <Dialog.Header pr={12}>
           <Dialog.Title>{editUser ? `Edit ${editUser.name}` : "Edit user"}</Dialog.Title>
@@ -1239,19 +1239,14 @@ export function UsersPage({ embedded = false }: { embedded?: boolean } = {}) {
                 ))}
               </SelectField>
             </Field.Root>
-            <Box>
-              <Text fontSize="sm" fontWeight="medium" mb={2}>
-                Groups
-              </Text>
-              {editRole === "admin" ? (
-                <Text fontSize="sm" color="fg.muted">
-                  Administrators automatically have access to all modules. Groups
-                  are optional and do not limit their access.
+            {editRole === "admin" ? null : (
+              <Box>
+                <Text fontSize="sm" fontWeight="medium" mb={2}>
+                  Groups
                 </Text>
-              ) : (
-                renderGroupPicker(editGroupIds, setEditGroupIds)
-              )}
-            </Box>
+                {renderGroupPicker(editGroupIds, setEditGroupIds)}
+              </Box>
+            )}
             <Field.Root>
               <Field.Label>Notes</Field.Label>
               <Textarea value={editNotes} onChange={(e) => setEditNotes(e.target.value)} rows={2} />
@@ -1284,10 +1279,6 @@ export function UsersPage({ embedded = false }: { embedded?: boolean } = {}) {
           </Dialog.Title>
         </Dialog.Header>
         <Dialog.Body overflowY="auto" flex="1" minH={0}>
-          <Text fontSize="sm" color="fg.muted" mb={3}>
-            Members of this group inherit every permission checked below. Individual
-            user overrides still take precedence.
-          </Text>
           <PermissionMatrix
             catalog={catalog}
             effective={groupPermKeys}
@@ -1341,22 +1332,16 @@ export function UsersPage({ embedded = false }: { embedded?: boolean } = {}) {
               if you need group-based or override-based access.
             </Text>
           ) : (
-            <Box>
-              <Text fontSize="sm" color="fg.muted" mb={3}>
-                Effective access comes from the system role, group membership, then
-                individual overrides. Toggles here set direct grants or denies.
-              </Text>
-              <PermissionMatrix
-                catalog={permCatalog.length ? permCatalog : catalog}
-                effective={permEffective}
-                sources={permSources}
-                grants={permGrants}
-                denies={permDenies}
-                onToggle={handlePermToggle}
-                onSelectAllModule={handleSelectAllModule}
-                onSelectAll={handleSelectAll}
-              />
-            </Box>
+            <PermissionMatrix
+              catalog={permCatalog.length ? permCatalog : catalog}
+              effective={permEffective}
+              sources={permSources}
+              grants={permGrants}
+              denies={permDenies}
+              onToggle={handlePermToggle}
+              onSelectAllModule={handleSelectAllModule}
+              onSelectAll={handleSelectAll}
+            />
           )}
         </Dialog.Body>
         <Dialog.Footer flexShrink={0}>
@@ -1434,15 +1419,6 @@ export function UsersPage({ embedded = false }: { embedded?: boolean } = {}) {
           </Dialog.Title>
         </Dialog.Header>
         <Dialog.Body>
-          <Text fontSize="sm" color="fg.muted" mb={3}>
-            Prefer sending a reset link from the user menu. This fallback sets a temporary
-            password for{" "}
-            <Text as="span" fontWeight="medium" color="fg">
-              {resetUser?.name}
-            </Text>
-            {resetUser?.email ? ` (${resetUser.email})` : ""}. They must change it
-            on next login. A lockout, if any, is cleared.
-          </Text>
           <Checkbox.Root
             checked={resetSetPassword}
             onCheckedChange={(details) => {
@@ -1482,12 +1458,7 @@ export function UsersPage({ embedded = false }: { embedded?: boolean } = {}) {
                 />
               </Field.Root>
             </VStack>
-          ) : (
-            <Text fontSize="sm" color="fg.muted" mt={3}>
-              A strong temporary password will be generated. You can copy it or
-              email it to them after generation.
-            </Text>
-          )}
+          ) : null}
         </Dialog.Body>
         <Dialog.Footer>
           <Flex gap={2} justify="flex-end" w="full">

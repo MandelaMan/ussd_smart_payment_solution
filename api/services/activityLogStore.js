@@ -262,21 +262,19 @@ async function listActivityAudit({
 
   const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
 
-  const countRows = await query(
-    `SELECT COUNT(*) AS total FROM activity_logs ${whereSql}`,
-    params
-  );
+  const [countRows, rows] = await Promise.all([
+    query(`SELECT COUNT(*) AS total FROM activity_logs ${whereSql}`, params),
+    query(
+      `SELECT id, event_type, title, message, source, status, customer_ref,
+              amount, reference_id, actor_user_id, actor_name, metadata, created_at
+       FROM activity_logs
+       ${whereSql}
+       ORDER BY created_at DESC
+       LIMIT ? OFFSET ?`,
+      [...params, capped, offset]
+    ),
+  ]);
   const total = Number(countRows[0]?.total || 0);
-
-  const rows = await query(
-    `SELECT id, event_type, title, message, source, status, customer_ref,
-            amount, reference_id, actor_user_id, actor_name, metadata, created_at
-     FROM activity_logs
-     ${whereSql}
-     ORDER BY created_at DESC
-     LIMIT ? OFFSET ?`,
-    [...params, capped, offset]
-  );
 
   return {
     data: rows.map((row) => formatActivity(row, { includeMetadata: true })),

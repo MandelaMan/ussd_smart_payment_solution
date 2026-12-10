@@ -5,7 +5,9 @@ const {
   getCustomerEmailSettings,
   CUSTOMER_EMAIL_TEMPLATE_DEFS,
   CUSTOMER_EMAIL_TEMPLATE_KEYS,
+  customerEmailMustSend,
 } = require("./appSettingsStore");
+const { PAUSE_POLICY_TEXT } = require("../utils/pauseCredit");
 const {
   sendZohoMail,
   isZohoMailConfigured,
@@ -14,49 +16,10 @@ const {
 const { resolveOperationalEmailRecipients } = require("../utils/b2bBilling");
 const customerEmailStore = require("./customerEmailStore");
 const { logActivity } = require("./activityLogStore");
-
-const PLACEHOLDER_KEYS = [
-  "firstName",
-  "lastName",
-  "fullName",
-  "customerNumber",
-  "email",
-  "phone",
-  "buildingName",
-  "apartmentNumber",
-  "productName",
-  "productMbps",
-  "paymentFrequency",
-  "packagePrice",
-  "previousProductName",
-  "previousMbps",
-  "previousApartment",
-  "previousCustomerNumber",
-  "cancellationReason",
-  "pauseStartDate",
-  "pauseEndDate",
-  "pauseReason",
-  "pauseCreditDays",
-  "pauseCreditedDueDate",
-  "pauseCreditAmount",
-  "pauseCreditNote",
-  "trialEndsAt",
-  "installationDate",
-  "installationTime",
-  "installationDateTime",
-  "technicianName",
-  "referralDiscountPercent",
-  "referralDiscountedPrice",
-  "referredCustomerNumber",
-  "referredCustomerName",
-  "campaignName",
-  "actionTitle",
-  "actionTypeName",
-  "dueDate",
-  "assignedStaff",
-  "actionNotes",
-  "checklistSummary",
-];
+const { ensureEmailFooter } = require("../utils/emailFooter");
+const {
+  LIFECYCLE_EMAIL_PLACEHOLDERS: PLACEHOLDER_KEYS,
+} = require("../utils/emailPlaceholders");
 
 function escapeHtml(value) {
   return String(value ?? "")
@@ -133,6 +96,11 @@ function buildCustomerTemplateVars(customer, extra = {}) {
     pauseCreditedDueDate: "",
     pauseCreditAmount: "",
     pauseCreditNote: "",
+    pausePolicy: PAUSE_POLICY_TEXT,
+    pauseAllowanceNote: "",
+    serviceOffDate: "",
+    serviceOnDate: "",
+    serviceSwitchNote: "",
     trialEndsAt: String(
       extra.trialEndsAt != null
         ? extra.trialEndsAt
@@ -256,8 +224,19 @@ async function sendCustomerLifecycleEmail(
     };
   }
 
-  const template = settings.templates?.[templateKey];
-  if (!template?.enabled) {
+  const def = CUSTOMER_EMAIL_TEMPLATE_DEFS[templateKey];
+  const mustSend = customerEmailMustSend(templateKey);
+  const template =
+    settings.templates?.[templateKey] ||
+    (mustSend
+      ? {
+          enabled: true,
+          subject: def.defaultSubject,
+          bodyHtml: def.defaultBodyHtml,
+          ccEmails: [],
+        }
+      : null);
+  if (!template?.enabled && !mustSend) {
     return { ok: false, skipped: true, reason: "disabled" };
   }
 
@@ -274,7 +253,9 @@ async function sendCustomerLifecycleEmail(
   const label =
     CUSTOMER_EMAIL_TEMPLATE_DEFS[templateKey].label || templateKey;
   const subject = applyTemplate(template.subject, vars);
-  const templatedBody = applyTemplate(template.bodyHtml, vars, { escape: false });
+  const templatedBody = ensureEmailFooter(
+    applyTemplate(template.bodyHtml, vars, { escape: false })
+  );
   const bodyInner =
     templateKey === "welcome" || templateKey === "apartment_move"
       ? ensureInstallationBlock(templatedBody, vars)
@@ -410,5 +391,6 @@ module.exports = {
   PLACEHOLDER_KEYS,
   wrapWelcomeHtml: wrapLifecycleHtml,
   wrapLifecycleHtml,
+  ensureInstallationBlock,
   CUSTOMER_EMAIL_TEMPLATE_KEYS,
 };

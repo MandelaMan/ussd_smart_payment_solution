@@ -14,7 +14,7 @@ import {
   Textarea,
 } from "@chakra-ui/react";
 import { FiArrowLeft, FiPlus, FiSend } from "react-icons/fi";
-import { useDebouncedValue } from "../../hooks/useDebouncedValue";
+import { DeferredSearchInput } from "../ui/DeferredSearchInput";
 import { useMobileViewport } from "../../hooks/useMobileViewport";
 import { useVisibilityRefresh } from "../../hooks/useVisibilityRefresh";
 import {
@@ -78,8 +78,7 @@ export function ProspectWhatsAppInbox({ initialLeadId = null }: Props) {
   const isMobile = useMobileViewport();
   const [prospects, setProspects] = useState<Lead[]>([]);
   const [loading, setLoading] = useState(true);
-  const [searchInput, setSearchInput] = useState("");
-  const search = useDebouncedValue(searchInput);
+  const [search, setSearch] = useState("");
   const [selectedId, setSelectedId] = useState<number | null>(initialLeadId);
   const [selected, setSelected] = useState<Lead | null>(null);
   const [messages, setMessages] = useState<LeadMessage[]>([]);
@@ -149,7 +148,7 @@ export function ProspectWhatsAppInbox({ initialLeadId = null }: Props) {
 
   const openChat = useCallback(async (id: number, opts?: { silent?: boolean }) => {
     setSelectedId(id);
-    setDraft("");
+    if (!opts?.silent) setDraft("");
     if (!opts?.silent) setChatLoading(true);
     try {
       const res = await api.getLead(id);
@@ -168,8 +167,8 @@ export function ProspectWhatsAppInbox({ initialLeadId = null }: Props) {
   }, []);
 
   useEffect(() => {
-    if (initialLeadId) void openChat(initialLeadId);
-  }, [initialLeadId, openChat]);
+    if (initialLeadId && initialLeadId !== selectedId) void openChat(initialLeadId);
+  }, [initialLeadId, selectedId, openChat]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -269,11 +268,11 @@ export function ProspectWhatsAppInbox({ initialLeadId = null }: Props) {
                   </Button>
                 ) : null}
               </Flex>
-              <Input
+              <DeferredSearchInput
                 size="sm"
                 placeholder="Search name or phone…"
-                value={searchInput}
-                onChange={(e) => setSearchInput(e.target.value)}
+                value={search}
+                onChange={setSearch}
                 borderRadius="md"
                 bg={fieldControlStyles.bg}
                 boxShadow={fieldControlStyles.boxShadow}
@@ -505,9 +504,6 @@ export function ProspectWhatsAppInbox({ initialLeadId = null }: Props) {
           <Dialog.Title>Add prospect</Dialog.Title>
         </Dialog.Header>
         <Dialog.Body>
-          <Text fontSize="sm" color="fg.muted" mb={3}>
-            Minimal details for someone who is not a customer yet.
-          </Text>
           <Stack gap={3}>
             <Field.Root required>
               <Field.Label>Name</Field.Label>

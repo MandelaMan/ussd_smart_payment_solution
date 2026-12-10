@@ -170,6 +170,87 @@ export function DashboardSkeleton() {
   );
 }
 
+/** Partner home skeleton — matches Internet / DSTV metric layout (no activity rail). */
+export function PartnerDashboardSkeleton({
+  variant = "internet",
+}: {
+  variant?: "internet" | "dstv" | "investor";
+}) {
+  const isDstv = variant === "dstv";
+  const metricH = { base: "92px", md: "104px" } as const;
+
+  return (
+    <Stack
+      gap={{ base: 2.5, md: 4 }}
+      p={{ base: 0, md: 4 }}
+      w="full"
+      minW={0}
+      maxW="100%"
+      overflowX="hidden"
+    >
+      <Flex
+        justify="space-between"
+        align={{ base: "stretch", sm: "center" }}
+        gap={3}
+        direction={{ base: "column", sm: "row" }}
+      >
+        <Box minW={0} flex="1">
+          <SkeletonBlock height="28px" width={{ base: "70%", sm: "220px" }} mb={2} />
+          <SkeletonBlock height="14px" width={{ base: "95%", sm: "360px" }} />
+        </Box>
+        <SkeletonBlock height="56px" width={{ base: "full", sm: "160px" }} borderRadius="md" />
+      </Flex>
+
+      <Grid
+        templateColumns={{ base: "1fr 1fr", md: "repeat(2, 1fr)", xl: "repeat(4, 1fr)" }}
+        gap={{ base: 1.5, md: 4 }}
+        w="full"
+      >
+        {Array.from({ length: 4 }).map((_, i) => (
+          <SkeletonBlock key={`kpi-a-${i}`} height={metricH} borderRadius="lg" />
+        ))}
+      </Grid>
+
+      <Grid
+        templateColumns={
+          isDstv
+            ? { base: "1fr 1fr", md: "repeat(4, 1fr)" }
+            : { base: "1fr 1fr", md: "repeat(3, 1fr)" }
+        }
+        gap={{ base: 1.5, md: 4 }}
+        w="full"
+      >
+        {Array.from({ length: isDstv ? 4 : 3 }).map((_, i) => (
+          <SkeletonBlock key={`kpi-b-${i}`} height={metricH} borderRadius="lg" />
+        ))}
+      </Grid>
+
+      <Grid templateColumns={{ base: "1fr", xl: "1.4fr 1fr" }} gap={{ base: 2.5, xl: 4 }} w="full">
+        <ChartSkeleton height="280px" />
+        <ChartSkeleton height="280px" />
+      </Grid>
+
+      <Grid templateColumns={{ base: "1fr", lg: "repeat(3, 1fr)" }} gap={{ base: 2.5, lg: 4 }} w="full">
+        <ChartSkeleton height="240px" />
+        <ChartSkeleton height="240px" />
+        <ChartSkeleton height="240px" />
+      </Grid>
+
+      {isDstv ? <ChartSkeleton height="220px" /> : null}
+
+      <Grid templateColumns={{ base: "1fr", xl: "1fr 1fr" }} gap={{ base: 2.5, xl: 4 }} w="full">
+        <ChartSkeleton height="260px" />
+        <ChartSkeleton height="260px" />
+      </Grid>
+
+      <Flex gap={2} flexWrap="wrap">
+        <SkeletonBlock height="36px" width="160px" borderRadius="lg" />
+        <SkeletonBlock height="36px" width="150px" borderRadius="lg" />
+      </Flex>
+    </Stack>
+  );
+}
+
 export function ActivityPanelSkeleton() {
   return (
     <Box

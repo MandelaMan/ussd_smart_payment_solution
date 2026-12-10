@@ -1,16 +1,15 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
-import { useDebouncedValue } from "../hooks/useDebouncedValue";
+import { DeferredSearchInput, useSearchQuery } from "../components/ui/DeferredSearchInput";
 import { mergeInfinitePage, useMobileViewport } from "../hooks/useMobileViewport";
 import { useTableSort } from "../hooks/useTableSort";
 import {
   Badge,
   Flex,
-  Input,
   Table,
   Text,
 } from "@chakra-ui/react";
 import { FiChevronDown, FiChevronRight } from "react-icons/fi";
-import { DataTableExportButton } from "../components/ui/DataTableExportButton";
+import { ModuleReportsButton } from "../components/module/ModuleReportsButton";
 import type { ExportFormat, ExportScope } from "../lib/tableExport";
 import { api, formatCurrency, formatDate, type ListPagination, type UnifiedTransaction } from "../lib/api";
 import { TransactionExpandPanel } from "../components/TransactionExpandPanel";
@@ -71,9 +70,7 @@ type TransactionSortKey =
 export function TransactionsPage() {
   const isMobile = useMobileViewport();
   const [source, setSource] = useState("all");
-  const [searchInput, setSearchInput] = useState("");
-  const [search, setSearch] = useState("");
-  const debouncedSearchInput = useDebouncedValue(searchInput);
+  const { query: search, commit: commitSearch } = useSearchQuery();
   const [status, setStatus] = useState("");
   const [channel, setChannel] = useState("");
   const [from, setFrom] = useState("");
@@ -93,6 +90,11 @@ export function TransactionsPage() {
   });
   const [exporting, setExporting] = useState(false);
   const [expanded, setExpanded] = useState<string | null>(null);
+  const applySearch = (next: string) => {
+    if (!commitSearch(next)) return;
+    setPage(1);
+    setExpanded(null);
+  };
   const { sorts, toggleSort, sortQuery } = useTableSort<TransactionSortKey>({
     sortBy: "createdAt",
     sortDir: "desc",
@@ -151,14 +153,6 @@ export function TransactionsPage() {
     setPage(1);
     setExpanded(null);
   }
-
-  useEffect(() => {
-    const next = debouncedSearchInput.trim();
-    if (next === search) return;
-    setSearch(next);
-    setPage(1);
-    setExpanded(null);
-  }, [debouncedSearchInput, search]);
 
   useEffect(() => {
     load();
@@ -269,8 +263,8 @@ export function TransactionsPage() {
           <ListPageStickyChrome>
             <MobilePageChrome
         title="Transactions"
-        searchValue={searchInput}
-        onSearchChange={setSearchInput}
+        searchValue={search}
+        onSearchChange={applySearch}
         searchPlaceholder="Phone, receipt, customer…"
         chips={[
           { key: "all", label: "All", active: source === "all", onClick: () => { setSource("all"); setPage(1); setExpanded(null); } },
@@ -321,12 +315,15 @@ export function TransactionsPage() {
           },
         ]}
         desktopActions={
-          <DataTableExportButton
-            entityLabel="transactions"
-            viewCount={rows.length}
-            totalCount={pagination.total}
-            loading={exporting}
-            onExport={handleExport}
+          <ModuleReportsButton
+            moduleKey="transactions"
+            tableExport={{
+              entityLabel: "transactions",
+              viewCount: rows.length,
+              totalCount: pagination.total,
+              loading: exporting,
+              onExport: handleExport,
+            }}
           />
         }
             />
@@ -353,11 +350,11 @@ export function TransactionsPage() {
           </FilterField>
 
           <FilterField label="Search" flex={FILTER_FLEX.search} minW={0} hideOnMobile>
-            <Input
+            <DeferredSearchInput
               size="sm"
               placeholder="Phone, receipt, customer…"
-              value={searchInput}
-              onChange={(e) => setSearchInput(e.target.value)}
+              value={search}
+              onChange={applySearch}
               borderRadius="md"
             />
           </FilterField>

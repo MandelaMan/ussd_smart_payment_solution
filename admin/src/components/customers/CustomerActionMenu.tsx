@@ -15,6 +15,7 @@ import {
   FiPlayCircle,
   FiXCircle,
   FiCheckSquare,
+  FiRotateCcw,
 } from "react-icons/fi";
 import type { Customer } from "../../lib/api";
 import { isShopPremise } from "../../lib/premise";
@@ -41,6 +42,7 @@ export type CustomerAction =
   | "resume"
   | "restart"
   | "cancel"
+  | "reinstate"
   | "history"
   | "convertType"
   | "deletePermanent"
@@ -192,6 +194,12 @@ export function CustomerActionMenu({ customer, onAction, allowPermanentDelete }:
                 ) : null}
               </>
             )}
+            {cancelled && canCancel ? (
+              <Menu.Item value="reinstate">
+                <FiRotateCcw />
+                Reinstate customer
+              </Menu.Item>
+            ) : null}
             <Menu.Separator />
             <Menu.Item value="history">
               <FiClock />

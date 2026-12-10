@@ -36,6 +36,7 @@ import {
   PageHeader,
 } from "../components/ui/pageLayout";
 import { TabStrip } from "../components/ui/TabStrip";
+import { RetainedPanel } from "../components/ui/RetainedPanel";
 import { PasswordInput } from "../components/ui/PasswordInput";
 import {
   dataTableCellProps,
@@ -50,7 +51,9 @@ import {
 } from "../components/ui/MobileDataList";
 import { FILTER_CONTROL_HEIGHT } from "../theme";
 import { useAuth } from "../lib/authContext";
-import { hasPermission } from "../lib/rbac";
+import { canViewModuleReports, hasPermission } from "../lib/rbac";
+import { isIptvTestUser } from "../lib/iptvUsers";
+import { ModuleReportsButton } from "../components/module/ModuleReportsButton";
 
 const DURATION_OPTIONS = [
   { value: "1", label: "1 month" },
@@ -74,6 +77,8 @@ function defaultUsername() {
   const stamp = Date.now().toString(36).slice(-6).toUpperCase();
   return `IPTVTEST-${stamp}`;
 }
+
+type UserKindFilter = "all" | "real" | "test";
 
 function asList<T>(value: unknown): T[] {
   return Array.isArray(value) ? (value as T[]) : [];
@@ -158,6 +163,7 @@ export function IptvConsolePage() {
   const { user } = useAuth();
   const canOperate = hasPermission(user, "iptv.operate");
   const canConfigure = hasPermission(user, "iptv.settings");
+  const canReports = canViewModuleReports(user, "iptv");
   const visibleTabs = useMemo(
     () =>
       IPTV_TABS.filter((tab) => {
@@ -172,6 +178,15 @@ export function IptvConsolePage() {
   const view: ConsoleView = visibleTabs.some((tab) => tab.id === tabParam)
     ? (tabParam as ConsoleView)
     : visibleTabs[0]?.id ?? "channels";
+  const [visitedTabs, setVisitedTabs] = useState<Set<ConsoleView>>(
+    () => new Set([view])
+  );
+  const mountedTabs = useMemo(() => {
+    if (visitedTabs.has(view)) return visitedTabs;
+    const next = new Set(visitedTabs);
+    next.add(view);
+    return next;
+  }, [visitedTabs, view]);
 
   const [statusFilter, setStatusFilter] = useState("all");
   const [status, setStatus] = useState<IptvStatus | null>(null);
@@ -179,17 +194,30 @@ export function IptvConsolePage() {
   const [consoleUrl, setConsoleUrl] = useState(DEFAULT_STARTLYX_URL);
   const [adminEmail, setAdminEmail] = useState("");
   const [adminPassword, setAdminPassword] = useState("");
+  const [defaultPackageId, setDefaultPackageId] = useState("");
+  const [defaultPackageIdDstv, setDefaultPackageIdDstv] = useState("");
   const [savingSettings, setSavingSettings] = useState(false);
   const autoOpenedSettings = useRef(false);
+  const channelsFetchedRef = useRef(false);
+  const usersFetchedRef = useRef(false);
+  const channelsRef = useRef<IptvChannel[]>([]);
+  const usersRef = useRef<IptvRemoteUser[]>([]);
+  const packagesRef = useRef<IptvPackage[]>([]);
   const [channels, setChannels] = useState<IptvChannel[]>([]);
   const [packages, setPackages] = useState<IptvPackage[]>([]);
   const [users, setUsers] = useState<IptvRemoteUser[]>([]);
   const [loading, setLoading] = useState(true);
   const [channelsLoading, setChannelsLoading] = useState(false);
   const [usersLoading, setUsersLoading] = useState(false);
+  channelsRef.current = channels;
+  usersRef.current = users;
+  packagesRef.current = packages;
   const [error, setError] = useState("");
   const [listError, setListError] = useState("");
-  const [query, setQuery] = useState("");
+  const [channelQuery, setChannelQuery] = useState("");
+  const [packageQuery, setPackageQuery] = useState("");
+  const [userQuery, setUserQuery] = useState("");
+  const [userKindFilter, setUserKindFilter] = useState<UserKindFilter>("all");
 
   const [email, setEmail] = useState("");
   const [username, setUsername] = useState(defaultUsername);
@@ -204,6 +232,12 @@ export function IptvConsolePage() {
   } | null>(null);
   const [pickerPackageId, setPickerPackageId] = useState("");
   const [pickerDuration, setPickerDuration] = useState("1");
+  const [editUser, setEditUser] = useState<IptvRemoteUser | null>(null);
+  const [editUsername, setEditUsername] = useState("");
+  const [editEmail, setEditEmail] = useState("");
+  const [editPhone, setEditPhone] = useState("");
+  const [editAddress, setEditAddress] = useState("");
+  const [savingUser, setSavingUser] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [actioning, setActioning] = useState<string | null>(null);
   const [result, setResult] = useState<IptvSimulateResult | null>(readLastCreated);
@@ -227,10 +261,13 @@ export function IptvConsolePage() {
     setIptvSettings(next);
     setConsoleUrl(next.baseUrl || DEFAULT_STARTLYX_URL);
     setAdminEmail(next.adminEmail || "");
+    setDefaultPackageId(next.defaultPackageId || "");
+    setDefaultPackageIdDstv(next.defaultPackageIdDstv || "");
   }
 
   const loadCore = useCallback(async () => {
-    setLoading(true);
+    const quiet = packagesRef.current.length > 0;
+    if (!quiet) setLoading(true);
     setError("");
     try {
       const [statusRes, settingsRes] = await Promise.all([
@@ -248,7 +285,7 @@ export function IptvConsolePage() {
           return list.find((p) => p.active)?.id || list[0]?.id || "";
         });
       } catch (err) {
-        setPackages([]);
+        if (!packagesRef.current.length) setPackages([]);
         setError(err instanceof Error ? err.message : "Failed to load packages");
       }
     } catch (err) {
@@ -259,13 +296,15 @@ export function IptvConsolePage() {
   }, []);
 
   const loadChannels = useCallback(async () => {
-    setChannelsLoading(true);
+    const quiet = channelsRef.current.length > 0;
+    if (!quiet) setChannelsLoading(true);
     setListError("");
     try {
       const channelRes = await api.getIptvChannels();
       setChannels(asList<IptvChannel>(channelRes.items));
+      channelsFetchedRef.current = true;
     } catch (err) {
-      setChannels([]);
+      if (!channelsRef.current.length) setChannels([]);
       setListError(err instanceof Error ? err.message : "Failed to load channels");
     } finally {
       setChannelsLoading(false);
@@ -273,13 +312,15 @@ export function IptvConsolePage() {
   }, []);
 
   const loadUsers = useCallback(async () => {
-    setUsersLoading(true);
+    const quiet = usersRef.current.length > 0;
+    if (!quiet) setUsersLoading(true);
     setListError("");
     try {
       const userRes = await api.getIptvUsers();
       setUsers(asList<IptvRemoteUser>(userRes.users));
+      usersFetchedRef.current = true;
     } catch (err) {
-      setUsers([]);
+      if (!usersRef.current.length) setUsers([]);
       setListError(err instanceof Error ? err.message : "Failed to load users");
     } finally {
       setUsersLoading(false);
@@ -295,6 +336,11 @@ export function IptvConsolePage() {
   }, [result]);
 
   useEffect(() => {
+    if (visitedTabs.has(view)) return;
+    setVisitedTabs(mountedTabs);
+  }, [view, visitedTabs, mountedTabs]);
+
+  useEffect(() => {
     if (autoOpenedSettings.current) return;
     if (!canConfigure) return;
     if (!status || status.authenticated) return;
@@ -304,20 +350,14 @@ export function IptvConsolePage() {
   }, [status, tabParam, setSearchParams, canConfigure]);
 
   useEffect(() => {
-    if (view === "channels") void loadChannels();
-    if (view === "users") void loadUsers();
+    if (view === "channels" && !channelsFetchedRef.current) void loadChannels();
+    if (view === "users" && !usersFetchedRef.current) void loadUsers();
   }, [view, loadChannels, loadUsers]);
-
-  useEffect(() => {
-    setQuery("");
-    setStatusFilter("all");
-    setListError("");
-  }, [view]);
 
   const counts = useMemo(() => statusCounts(asList(channels)), [channels]);
 
   const filteredChannels = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = channelQuery.trim().toLowerCase();
     return asList<IptvChannel>(channels).filter((ch) => {
       const label = channelStatusLabel(ch);
       if (statusFilter !== "all" && label !== statusFilter) return false;
@@ -328,27 +368,40 @@ export function IptvConsolePage() {
         .toLowerCase()
         .includes(q);
     });
-  }, [channels, query, statusFilter]);
+  }, [channels, channelQuery, statusFilter]);
+
+  const userKindCounts = useMemo(() => {
+    const list = asList<IptvRemoteUser>(users);
+    let test = 0;
+    let real = 0;
+    for (const user of list) {
+      if (isIptvTestUser(user)) test += 1;
+      else real += 1;
+    }
+    return { all: list.length, test, real };
+  }, [users]);
 
   const filteredUsers = useMemo(() => {
     const list = asList<IptvRemoteUser>(users).map((user) => ({
       ...user,
       status: user.status || (user.id && userAccess[user.id]) || null,
     }));
-    const q = query.trim().toLowerCase();
-    if (!q) return list;
-    return list.filter((user) =>
-      [user.username, user.email, user.phoneNumber, user.status]
+    const q = userQuery.trim().toLowerCase();
+    return list.filter((user) => {
+      if (userKindFilter === "test" && !isIptvTestUser(user)) return false;
+      if (userKindFilter === "real" && isIptvTestUser(user)) return false;
+      if (!q) return true;
+      return [user.username, user.email, user.phoneNumber, user.status]
         .filter(Boolean)
         .join(" ")
         .toLowerCase()
-        .includes(q)
-    );
-  }, [users, query, userAccess]);
+        .includes(q);
+    });
+  }, [users, userQuery, userAccess, userKindFilter]);
 
   const filteredPackages = useMemo(() => {
     const list = asList<IptvPackage>(packages);
-    const q = query.trim().toLowerCase();
+    const q = packageQuery.trim().toLowerCase();
     if (!q) return list;
     return list.filter((pkg) =>
       [pkg.name, pkg.id, pkg.currency, pkg.price]
@@ -357,7 +410,7 @@ export function IptvConsolePage() {
         .toLowerCase()
         .includes(q)
     );
-  }, [packages, query]);
+  }, [packages, packageQuery]);
 
   function applyPackageToTest(pkg: IptvPackage) {
     if (!canOperate || !pkg.id) return;
@@ -372,6 +425,85 @@ export function IptvConsolePage() {
     setPhone(remoteUser.phoneNumber || "");
     setAddress(remoteUser.address || "");
     setView("create");
+  }
+
+  function openEditUser(remoteUser: IptvRemoteUser) {
+    if (!canOperate || !remoteUser.id) return;
+    setEditUser(remoteUser);
+    setEditUsername(remoteUser.username || "");
+    setEditEmail(remoteUser.email || "");
+    setEditPhone(remoteUser.phoneNumber || "");
+    setEditAddress(remoteUser.address || "");
+  }
+
+  async function saveEditUser() {
+    if (!canOperate || !editUser?.id || savingUser) return;
+    const nextUsername = editUsername.trim();
+    const nextEmail = editEmail.trim();
+    const nextPhone = editPhone.trim();
+    const nextAddress = editAddress.trim();
+    if (!nextUsername || !nextEmail) {
+      toaster.create({ title: "Username and email are required", type: "error" });
+      return;
+    }
+    // Startlyx rejects no-op email/username patches as "already registered".
+    const patch: {
+      email?: string;
+      username?: string;
+      phoneNumber?: string;
+      address?: string;
+    } = {};
+    if (nextUsername !== String(editUser.username || "").trim()) {
+      patch.username = nextUsername;
+    }
+    if (nextEmail.toLowerCase() !== String(editUser.email || "").trim().toLowerCase()) {
+      patch.email = nextEmail;
+    }
+    if (nextPhone !== String(editUser.phoneNumber || "").trim()) {
+      patch.phoneNumber = nextPhone;
+    }
+    if (nextAddress !== String(editUser.address || "").trim()) {
+      patch.address = nextAddress;
+    }
+    if (!Object.keys(patch).length) {
+      setEditUser(null);
+      toaster.create({ title: "No changes to save", type: "info" });
+      return;
+    }
+    setSavingUser(true);
+    try {
+      const res = await api.updateIptvUser(editUser.id, patch);
+      const updated = {
+        ...editUser,
+        ...(res.user || {}),
+        username: res.user?.username ?? patch.username ?? editUser.username,
+        email: res.user?.email ?? patch.email ?? editUser.email,
+        phoneNumber:
+          res.user?.phoneNumber ??
+          (patch.phoneNumber !== undefined ? patch.phoneNumber : editUser.phoneNumber),
+        address:
+          res.user?.address ??
+          (patch.address !== undefined ? patch.address : editUser.address),
+        status: editUser.status || res.user?.status || null,
+        lastPackageId: editUser.lastPackageId,
+        lastPackageName: editUser.lastPackageName,
+      };
+      setUsers((prev) =>
+        prev.map((row) => (row.id === editUser.id ? { ...row, ...updated } : row))
+      );
+      if (result?.user?.id === editUser.id) {
+        setResult({ ...result, user: { ...result.user, ...updated } });
+      }
+      setEditUser(null);
+      toaster.create({ title: "User details saved on Startlyx", type: "success" });
+    } catch (err) {
+      toaster.create({
+        title: err instanceof Error ? err.message : "Could not update Startlyx user",
+        type: "error",
+      });
+    } finally {
+      setSavingUser(false);
+    }
   }
 
   function refresh() {
@@ -396,6 +528,8 @@ export function IptvConsolePage() {
         baseUrl: consoleUrl.trim(),
         adminEmail: adminEmail.trim(),
         adminPassword: adminPassword.trim() || undefined,
+        defaultPackageId: defaultPackageId.trim() || "",
+        defaultPackageIdDstv: defaultPackageIdDstv.trim() || "",
       });
       applyPublicSettings(res.settings);
       setStatus({ ...res.status, ok: true });
@@ -603,9 +737,9 @@ export function IptvConsolePage() {
     <Stack gap={PAGE_STACK_GAP} pb={6} minW={0} w="full">
       <PageHeader
         title="IPTV"
-        description="Test Startlyx without creating a local customer."
         actions={
           <Flex align="center" gap={2} justify="flex-end" wrap="wrap">
+            {canReports ? <ModuleReportsButton moduleKey="iptv" /> : null}
             <Badge colorPalette={connected ? "green" : "orange"} variant="subtle">
               {connected ? "Connected" : "Not connected"}
             </Badge>
@@ -640,19 +774,16 @@ export function IptvConsolePage() {
             <PageErrorBanner>{listError}</PageErrorBanner>
           ) : null}
 
-          {view === "create" ? (
+          <RetainedPanel active={view === "create"} mounted={mountedTabs.has("create")}>
             <Grid
               templateColumns={{ base: "1fr", lg: "minmax(0, 1fr) minmax(0, 1fr)" }}
               gap={{ base: 5, lg: 6 }}
               alignItems="start"
             >
               <Box as="form" onSubmit={onSimulate} minW={0}>
-                <Heading size="sm" mb={1}>
+                <Heading size="sm" mb={4}>
                   Create a test subscriber
                 </Heading>
-                <Text fontSize="sm" color="fg.muted" mb={4}>
-                  Creates the user on Startlyx and assigns the selected package. Nothing is saved in billing.
-                </Text>
 
                 <Text fontSize="xs" fontWeight="semibold" color="fg.muted" mb={2}>
                   Subscriber
@@ -840,9 +971,9 @@ export function IptvConsolePage() {
                 ) : null}
               </Box>
             </Grid>
-          ) : null}
+          </RetainedPanel>
 
-          {view === "channels" ? (
+          <RetainedPanel active={view === "channels"} mounted={mountedTabs.has("channels")}>
             <Stack gap={3}>
               <Flex gap={2} wrap="wrap" align="center" justify="space-between">
                 <Flex gap={2} wrap="wrap">
@@ -872,8 +1003,8 @@ export function IptvConsolePage() {
                   <Input
                     size="sm"
                     h={FILTER_CONTROL_HEIGHT}
-                    value={query}
-                    onChange={(e) => setQuery(e.target.value)}
+                    value={channelQuery}
+                    onChange={(e) => setChannelQuery(e.target.value)}
                     placeholder="Search channels"
                   />
                 </Box>
@@ -967,16 +1098,16 @@ export function IptvConsolePage() {
                 />
               )}
             </Stack>
-          ) : null}
+          </RetainedPanel>
 
-          {view === "packages" ? (
+          <RetainedPanel active={view === "packages"} mounted={mountedTabs.has("packages")}>
             <Stack gap={3}>
               <Input
                 size="sm"
                 maxW="260px"
                 h={FILTER_CONTROL_HEIGHT}
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
+                value={packageQuery}
+                onChange={(e) => setPackageQuery(e.target.value)}
                 placeholder="Search packages"
               />
               {loading && !packages.length ? (
@@ -1048,19 +1179,41 @@ export function IptvConsolePage() {
               />
               )}
             </Stack>
-          ) : null}
+          </RetainedPanel>
 
-          {view === "users" ? (
+          <RetainedPanel active={view === "users"} mounted={mountedTabs.has("users")}>
             <Stack gap={3}>
               {connected ? (
-                <Input
-                  size="sm"
-                  maxW="260px"
-                  h={FILTER_CONTROL_HEIGHT}
-                  value={query}
-                  onChange={(e) => setQuery(e.target.value)}
-                  placeholder="Search users"
-                />
+                <Flex gap={2} wrap="wrap" align="center" justify="space-between">
+                  <Flex gap={2} wrap="wrap">
+                    {(
+                      [
+                        { id: "all", label: "All", count: userKindCounts.all, palette: "brand" },
+                        { id: "real", label: "Real", count: userKindCounts.real, palette: "teal" },
+                        { id: "test", label: "Test", count: userKindCounts.test, palette: "orange" },
+                      ] as const
+                    ).map((chip) => (
+                      <Button
+                        key={chip.id}
+                        size="sm"
+                        borderRadius="full"
+                        variant={userKindFilter === chip.id ? "solid" : "subtle"}
+                        colorPalette={userKindFilter === chip.id ? chip.palette : "gray"}
+                        onClick={() => setUserKindFilter(chip.id)}
+                      >
+                        {chip.label} ({chip.count})
+                      </Button>
+                    ))}
+                  </Flex>
+                  <Input
+                    size="sm"
+                    maxW="260px"
+                    h={FILTER_CONTROL_HEIGHT}
+                    value={userQuery}
+                    onChange={(e) => setUserQuery(e.target.value)}
+                    placeholder="Search users"
+                  />
+                </Flex>
               ) : null}
               {!connected ? (
                 <EmptyState>Sign in to Startlyx to list remote users.</EmptyState>
@@ -1068,7 +1221,13 @@ export function IptvConsolePage() {
                 <DataTableLoadingSkeleton rows={6} />
               ) : !filteredUsers.length ? (
                 <EmptyState>
-                  {users.length ? "No users match this search." : "No remote users yet. Create a test subscriber first."}
+                  {users.length
+                    ? userKindFilter === "real"
+                      ? "No real users match this search."
+                      : userKindFilter === "test"
+                        ? "No test users match this search."
+                        : "No users match this search."
+                    : "No remote users yet. Create a test subscriber first."}
                 </EmptyState>
               ) : (
               <ResponsiveListViews
@@ -1080,14 +1239,28 @@ export function IptvConsolePage() {
                       <MobileDataCard
                         title={user.username || "—"}
                         subtitle={user.email || undefined}
+                        onClick={
+                          canOperate && user.id ? () => openEditUser(user) : undefined
+                        }
                         trailing={
-                          canOperate ? (
-                          <Button size="sm" variant="ghost" onClick={() => applyUserToTest(user)}>
+                          canOperate && isIptvTestUser(user) ? (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              applyUserToTest(user);
+                            }}
+                          >
                             Use
                           </Button>
                           ) : undefined
                         }
                         fields={[
+                          {
+                            label: "Type",
+                            value: isIptvTestUser(user) ? "Test" : "Real",
+                          },
                           ...(user.status
                             ? [{ label: "Status", value: accessLabel(user.status) }]
                             : []),
@@ -1097,7 +1270,18 @@ export function IptvConsolePage() {
                         ]}
                         footer={
                           canOperate && user.id ? (
-                            <Flex gap={2}>
+                            <Flex
+                              gap={2}
+                              wrap="wrap"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <Button
+                                size="xs"
+                                variant="outline"
+                                onClick={() => openEditUser(user)}
+                              >
+                                Edit
+                              </Button>
                               <Button
                                 size="xs"
                                 variant="outline"
@@ -1137,6 +1321,7 @@ export function IptvConsolePage() {
                       <Table.Header>
                         <Table.Row>
                           <Table.ColumnHeader {...dataTableColumnHeaderProps}>Username</Table.ColumnHeader>
+                          <Table.ColumnHeader {...dataTableColumnHeaderProps}>Type</Table.ColumnHeader>
                           <Table.ColumnHeader {...dataTableColumnHeaderProps}>Email</Table.ColumnHeader>
                           <Table.ColumnHeader {...dataTableColumnHeaderProps}>Phone</Table.ColumnHeader>
                           <Table.ColumnHeader {...dataTableColumnHeaderProps}>Status</Table.ColumnHeader>
@@ -1147,21 +1332,55 @@ export function IptvConsolePage() {
                       </Table.Header>
                       <Table.Body>
                         {filteredUsers.slice(0, 80).map((user) => (
-                          <Table.Row key={user.id || user.username || user.email}>
+                          <Table.Row
+                            key={user.id || user.username || user.email}
+                            cursor={canOperate && user.id ? "pointer" : undefined}
+                            _hover={
+                              canOperate && user.id
+                                ? { bg: "bg.muted" }
+                                : undefined
+                            }
+                            onClick={
+                              canOperate && user.id
+                                ? () => openEditUser(user)
+                                : undefined
+                            }
+                          >
                             <Table.Cell {...dataTableCellProps}>{user.username || "—"}</Table.Cell>
+                            <Table.Cell {...dataTableCellProps}>
+                              <Badge
+                                size="sm"
+                                variant="subtle"
+                                colorPalette={isIptvTestUser(user) ? "orange" : "teal"}
+                              >
+                                {isIptvTestUser(user) ? "Test" : "Real"}
+                              </Badge>
+                            </Table.Cell>
                             <Table.Cell {...dataTableCellProps}>{user.email || "—"}</Table.Cell>
                             <Table.Cell {...dataTableCellProps}>{user.phoneNumber || "—"}</Table.Cell>
                             <Table.Cell {...dataTableCellProps}>
                               {user.status ? <TextStatus status={accessLabel(user.status)} /> : "—"}
                             </Table.Cell>
                             {canOperate ? (
-                            <Table.Cell {...dataTableCellProps}>
+                            <Table.Cell
+                              {...dataTableCellProps}
+                              onClick={(e) => e.stopPropagation()}
+                            >
                               <Flex gap={1} justify="flex-end" wrap="wrap">
-                                <Button size="xs" variant="ghost" onClick={() => applyUserToTest(user)}>
-                                  Use in test
-                                </Button>
+                                {isIptvTestUser(user) ? (
+                                  <Button size="xs" variant="ghost" onClick={() => applyUserToTest(user)}>
+                                    Use in test
+                                  </Button>
+                                ) : null}
                                 {user.id ? (
                                   <>
+                                    <Button
+                                      size="xs"
+                                      variant="outline"
+                                      onClick={() => openEditUser(user)}
+                                    >
+                                      Edit
+                                    </Button>
                                     <Button
                                       size="xs"
                                       variant="outline"
@@ -1202,16 +1421,13 @@ export function IptvConsolePage() {
               />
               )}
             </Stack>
-          ) : null}
+          </RetainedPanel>
 
-          {view === "settings" ? (
+          <RetainedPanel active={view === "settings"} mounted={mountedTabs.has("settings")}>
             <Box as="form" onSubmit={saveConnection} maxW="560px">
-              <Heading size="sm" mb={1}>
+              <Heading size="sm" mb={4}>
                 Startlyx login
               </Heading>
-              <Text fontSize="sm" color="fg.muted" mb={4}>
-                Stored in app settings. Staging and production can connect without updating the server .env file.
-              </Text>
               <Stack gap={3}>
                 <Field.Root required>
                   <Field.Label>Console URL</Field.Label>
@@ -1245,6 +1461,51 @@ export function IptvConsolePage() {
                     autoComplete="new-password"
                   />
                 </Field.Root>
+                <Field.Root>
+                  <Field.Label>Default package — Apartonet</Field.Label>
+                  <SelectField
+                    fieldProps={{
+                      value: defaultPackageId,
+                      onChange: (e) => setDefaultPackageId(e.target.value),
+                      "aria-label": "Default Startlyx package for Apartonet",
+                    }}
+                  >
+                    <option value="">Auto (single / Apartonet-named package)</option>
+                    {packages.map((pkg) =>
+                      pkg.id ? (
+                        <option key={String(pkg.id)} value={String(pkg.id)}>
+                          {packageLabel(pkg)}
+                        </option>
+                      ) : null
+                    )}
+                  </SelectField>
+                  <Text fontSize="xs" color="fg.muted" mt={1}>
+                    Used for Internet + Apartonet customers (signup, upgrade, downgrade).
+                  </Text>
+                </Field.Root>
+                <Field.Root>
+                  <Field.Label>Default package — Apartonet + DSTV</Field.Label>
+                  <SelectField
+                    fieldProps={{
+                      value: defaultPackageIdDstv,
+                      onChange: (e) => setDefaultPackageIdDstv(e.target.value),
+                      "aria-label": "Default Startlyx package for Apartonet + DSTV",
+                    }}
+                  >
+                    <option value="">Same as Apartonet package</option>
+                    {packages.map((pkg) =>
+                      pkg.id ? (
+                        <option key={`dstv-${String(pkg.id)}`} value={String(pkg.id)}>
+                          {packageLabel(pkg)}
+                        </option>
+                      ) : null
+                    )}
+                  </SelectField>
+                  <Text fontSize="xs" color="fg.muted" mt={1}>
+                    Optional. When a customer moves between Apartonet and Apartonet + DSTV,
+                    the media-server package is updated to match.
+                  </Text>
+                </Field.Root>
                 {setupHint ? (
                   <Text fontSize="sm" color="orange.700">
                     {setupHint}
@@ -1266,10 +1527,92 @@ export function IptvConsolePage() {
                 </Flex>
               </Stack>
             </Box>
-          ) : null}
+          </RetainedPanel>
+
           </Stack>
         </Box>
       </Box>
+
+      <AppDialog
+        open={Boolean(editUser)}
+        onOpenChange={(d) => {
+          if (!d.open && !savingUser) setEditUser(null);
+        }}
+        maxW="md"
+        draftScope={editUser?.id ? `iptv-user:${editUser.id}` : undefined}
+      >
+        <Dialog.Header px={5} pt={5} pb={3} pr={12} flexDirection="column" alignItems="flex-start" gap={0}>
+          <Dialog.Title fontSize="lg">Edit Startlyx user</Dialog.Title>
+          <Dialog.Description fontSize="sm" color="fg.muted" mt={1}>
+            Updates username, email, phone, and address on Startlyx.
+          </Dialog.Description>
+        </Dialog.Header>
+        <Dialog.Body px={5} py={4}>
+          <Stack
+            as="form"
+            gap={3}
+            onSubmit={(e) => {
+              e.preventDefault();
+              void saveEditUser();
+            }}
+          >
+            <Field.Root required>
+              <Field.Label>Username</Field.Label>
+              <Input
+                value={editUsername}
+                onChange={(e) => setEditUsername(e.target.value)}
+                autoComplete="off"
+              />
+            </Field.Root>
+            <Field.Root required>
+              <Field.Label>Email</Field.Label>
+              <Input
+                type="email"
+                value={editEmail}
+                onChange={(e) => setEditEmail(e.target.value)}
+                autoComplete="off"
+              />
+            </Field.Root>
+            <Field.Root>
+              <Field.Label>Phone</Field.Label>
+              <Input
+                value={editPhone}
+                onChange={(e) => setEditPhone(e.target.value)}
+                autoComplete="off"
+              />
+            </Field.Root>
+            <Field.Root>
+              <Field.Label>Address</Field.Label>
+              <Input
+                value={editAddress}
+                onChange={(e) => setEditAddress(e.target.value)}
+                autoComplete="off"
+              />
+            </Field.Root>
+          </Stack>
+        </Dialog.Body>
+        <Dialog.Footer px={5} py={4} borderTop="1px solid" borderColor="border.muted">
+          <Flex gap={2} justify="flex-end" w="full">
+            <Button
+              type="button"
+              variant="outline"
+              disabled={savingUser}
+              onClick={() => setEditUser(null)}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              colorPalette="brand"
+              loading={savingUser}
+              disabled={!editUsername.trim() || !editEmail.trim() || savingUser}
+              onClick={() => void saveEditUser()}
+            >
+              Save
+            </Button>
+          </Flex>
+        </Dialog.Footer>
+      </AppDialog>
 
       <AppDialog
         open={Boolean(reconnectPicker)}

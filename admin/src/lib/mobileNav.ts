@@ -35,15 +35,14 @@ export type MobileNavTab = {
 export const MOBILE_BOTTOM_NAV_H = "56px";
 
 /**
- * Float the pill this far above the visible bottom edge.
- * Do not add safe-area here — that is the dead strip under the pill.
- * The app shell is locked to the visual viewport, so 8px is enough.
+ * Float the pill this far above the shell content box.
+ * Safe-area lives on the shell padding, not on this gap.
  */
 export const MOBILE_BOTTOM_NAV_GAP = "8px";
 
 /**
- * Space to reserve above the fixed floating bottom nav so content can scroll clear.
- * Nav height + 8px float gap + shadow clearance. No safe-area (viewport lock).
+ * Space to reserve above the floating bottom nav so content can scroll clear.
+ * Nav height + 8px float gap + shadow clearance.
  */
 export const MOBILE_BOTTOM_NAV_OFFSET = `calc(${MOBILE_BOTTOM_NAV_H} + ${MOBILE_BOTTOM_NAV_GAP} + 16px)`;
 

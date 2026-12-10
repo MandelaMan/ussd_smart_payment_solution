@@ -4,21 +4,36 @@ const customerStore = require("../services/customerModuleStore");
 const { sendCustomerLifecycleEmail } = require("../services/customerWelcomeEmail");
 
 async function notifyInstallationCustomer(installation, templateKey, extraVars = {}) {
-  if (!installation?.customerId) return;
+  if (!installation?.customerId) {
+    return { ok: false, skipped: true, reason: "no_customer" };
+  }
   try {
     const customer = await customerStore.getCustomerById(installation.customerId);
-    if (!customer) return;
-    await sendCustomerLifecycleEmail(templateKey, customer, {
+    if (!customer) {
+      console.warn(
+        `${templateKey} email not sent for installation ${installation.id}: customer not found`
+      );
+      return { ok: false, skipped: true, reason: "no_customer" };
+    }
+    const email = await sendCustomerLifecycleEmail(templateKey, customer, {
       extraVars: {
         ...store.emailVarsFromInstallation(installation),
         ...extraVars,
       },
     });
+    if (!email?.ok) {
+      console.warn(
+        `${templateKey} email not sent for installation ${installation.id}:`,
+        email?.reason || email?.error || "not sent"
+      );
+    }
+    return email;
   } catch (e) {
     console.warn(
       `${templateKey} email failed for installation ${installation.id}:`,
       e.message
     );
+    return { ok: false, error: e.message };
   }
 }
 
@@ -118,16 +133,17 @@ async function updateInstallation(req, res, next) {
       },
     }).catch(() => {});
 
+    let email = null;
     if (nextStatus === "completed" && previous.status !== "completed") {
-      await notifyInstallationCustomer(installation, "installation_completed");
+      email = await notifyInstallationCustomer(installation, "installation_completed");
     }
     if (nextStatus === "cancelled" && previous.status !== "cancelled") {
-      await notifyInstallationCustomer(installation, "installation_cancelled", {
+      email = await notifyInstallationCustomer(installation, "installation_cancelled", {
         cancellationReason: installation.cancellationReason,
       });
     }
 
-    return res.json({ ok: true, installation });
+    return res.json({ ok: true, installation, email });
   } catch (err) {
     if (err.message) return res.status(400).json({ error: err.message });
     return next(err);

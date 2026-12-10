@@ -7,6 +7,8 @@ const { processInvoiceSyncJob } = require("./invoice.worker");
 const { processPaymentSyncJob } = require("./payment.worker");
 const { processReconciliationSyncJob } = require("./reconciliation.worker");
 const { processProductsSyncJob } = require("./products.worker");
+const { processOverdueTispJob } = require("./overdueTisp.worker");
+const { processAutoResumePauseJob } = require("./autoResumePause.worker");
 const { createZohoModuleProcessor } = require("./zohoModule.worker");
 const syncJobRepo = require("../repositories/syncJob.repository");
 const { emitSyncEvent } = require("../socket");
@@ -23,6 +25,8 @@ const HANDLERS = {
   "zoho-credit-notes": createZohoModuleProcessor("zoho-credit-notes"),
   reconciliation: processReconciliationSyncJob,
   products: processProductsSyncJob,
+  "overdue-tisp": processOverdueTispJob,
+  "auto-resume-pause": processAutoResumePauseJob,
 };
 
 const workers = [];

@@ -12,6 +12,7 @@ const {
 const {
   CUSTOMER_EMAIL_TEMPLATE_DEFS,
   CUSTOMER_EMAIL_TEMPLATE_KEYS,
+  customerEmailMustSend,
 } = require("../../api/services/appSettingsStore");
 const { allPermissionKeys, getPermission, GROUP_PRESETS } = require("../../api/rbac/permissionCatalog");
 
@@ -43,6 +44,9 @@ describe("action item reminders", () => {
       CUSTOMER_EMAIL_TEMPLATE_DEFS.installation_completed.defaultBodyHtml,
       /wecare@sulsolutions\.biz/
     );
+    assert.equal(customerEmailMustSend("installation_completed"), true);
+    assert.equal(customerEmailMustSend("installation_cancelled"), false);
+    assert.equal(CUSTOMER_EMAIL_TEMPLATE_DEFS.installation_completed.defaultEnabled, true);
   });
 
   it("notifies every tagged user on assign, including the person who created it", () => {

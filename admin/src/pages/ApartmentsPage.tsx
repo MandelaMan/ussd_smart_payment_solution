@@ -1,16 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link as RouterLink, useNavigate } from "react-router-dom";
-import { useDebouncedValue } from "../hooks/useDebouncedValue";
+import { useSearchQuery } from "../components/ui/DeferredSearchInput";
 import { mergeInfinitePage, useMobileViewport } from "../hooks/useMobileViewport";
 import { useTableSort } from "../hooks/useTableSort";
 import {
   Badge,
   Box,
   Button,
+  Flex,
   Stack,
   Table,
 } from "@chakra-ui/react";
 import { FiChevronRight } from "react-icons/fi";
+import { ModuleReportsButton } from "../components/module/ModuleReportsButton";
 import {
   api,
   formatDate,
@@ -69,12 +71,14 @@ export function ApartmentsPage() {
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState("");
-  const [searchInput, setSearchInput] = useState("");
-  const [search, setSearch] = useState("");
-  const debouncedSearchInput = useDebouncedValue(searchInput);
+  const { query: search, commit: commitSearch } = useSearchQuery();
   const [buildingId, setBuildingId] = useState("");
   const [occupancy, setOccupancy] = useState("");
   const [page, setPage] = useState(1);
+  const applySearch = (next: string) => {
+    if (!commitSearch(next)) return;
+    setPage(1);
+  };
   const { sorts, toggleSort, sortQuery } = useTableSort<ApartmentSortKey>({
     sortBy: "buildingName",
     sortDir: "asc",
@@ -158,13 +162,6 @@ export function ApartmentsPage() {
   }
 
   useEffect(() => {
-    const nextSearch = debouncedSearchInput.trim();
-    if (nextSearch === search) return;
-    setSearch(nextSearch);
-    setPage(1);
-  }, [debouncedSearchInput, search]);
-
-  useEffect(() => {
     void load();
   }, [load]);
 
@@ -177,8 +174,8 @@ export function ApartmentsPage() {
           <ListPageStickyChrome>
             <MobilePageChrome
         title="Apartments"
-        searchValue={searchInput}
-        onSearchChange={setSearchInput}
+        searchValue={search}
+        onSearchChange={applySearch}
         searchPlaceholder="Unit, building, IP…"
         filterTitle="Filters"
         activeFilterCount={activeFilterCount}
@@ -260,9 +257,12 @@ export function ApartmentsPage() {
           },
         ]}
         desktopActions={
-          <Button asChild size="sm" variant="outline">
-            <RouterLink to="/apartments/ledger">Occupancy ledger</RouterLink>
-          </Button>
+          <Flex gap={2} align="center" flexWrap="wrap">
+            <ModuleReportsButton moduleKey="apartments" />
+            <Button asChild size="sm" variant="outline">
+              <RouterLink to="/apartments/ledger">Occupancy ledger</RouterLink>
+            </Button>
+          </Flex>
         }
             />
 

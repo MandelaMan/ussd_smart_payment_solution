@@ -15,8 +15,12 @@ const {
   resolveTispPackageDescription,
   pickTispRouterPopName,
   buildTispCreateClientPayload,
+  buildTispUpdateClientDetailsPayload,
 } = require("../../api/controllers/tisp.controller");
-const { TISP_PPOE_PACKAGE_IP_POOL } = require("../../api/utils/tispConstants");
+const {
+  TISP_PPOE_PACKAGE_IP_POOL,
+  mapTispBillingCycle,
+} = require("../../api/utils/tispConstants");
 
 const BASE_PACKAGE = {
   packageLabel: "BASIC - INTERNET ONLY",
@@ -493,5 +497,70 @@ describe("syncProductToTisp skips DSTV-only", () => {
       payload.Package,
       "250_PREMIUM_PLUS_INT_DSTV_APT_YEARLY_12000"
     );
+  });
+});
+
+describe("TISP BillingCycle from payment frequency", () => {
+  it("maps dashboard frequencies to TISP wire values", () => {
+    assert.equal(mapTispBillingCycle("monthly"), "Monthly");
+    assert.equal(mapTispBillingCycle("daily"), "Daily");
+    assert.equal(mapTispBillingCycle("weekly"), "Weekly");
+    assert.equal(mapTispBillingCycle("quarterly"), "Quarterly");
+    assert.equal(mapTispBillingCycle("yearly"), "Annually");
+    assert.equal(mapTispBillingCycle("annually"), "Annually");
+    assert.equal(mapTispBillingCycle("custom"), "Monthly");
+    assert.equal(mapTispBillingCycle(""), "Monthly");
+  });
+
+  it("sends selected BillingCycle on create and update", () => {
+    const base = {
+      firstName: "Jane",
+      lastName: "Doe",
+      customerNumber: "ET-401A",
+      planName: "Basic",
+      categoryName: "Internet Only",
+      price: 4500,
+      mbps: 100,
+      apartmentNumber: "401A",
+      tispPassword: "Ab1!xyz",
+      popName: "Enaki",
+      ipSetup: "STATIC",
+      ipAddress: "10.10.10.25",
+    };
+    assert.equal(
+      buildTispCreateClientPayload({ ...base, paymentFrequency: "yearly" })
+        .BillingCycle,
+      "Annually"
+    );
+    assert.equal(
+      buildTispUpdateClientDetailsPayload({
+        ...base,
+        paymentFrequency: "quarterly",
+      }).BillingCycle,
+      "Quarterly"
+    );
+    assert.equal(
+      buildTispCreateClientPayload({ ...base, paymentFrequency: "monthly" })
+        .BillingCycle,
+      "Monthly"
+    );
+  });
+
+  it("defaults BillingCycle to Monthly when frequency is omitted", () => {
+    const payload = buildTispCreateClientPayload({
+      firstName: "Jane",
+      lastName: "Doe",
+      customerNumber: "ET-401A",
+      planName: "Basic",
+      categoryName: "Internet Only",
+      price: 4500,
+      mbps: 100,
+      apartmentNumber: "401A",
+      tispPassword: "Ab1!xyz",
+      popName: "Enaki",
+      ipSetup: "STATIC",
+      ipAddress: "10.10.10.25",
+    });
+    assert.equal(payload.BillingCycle, "Monthly");
   });
 });

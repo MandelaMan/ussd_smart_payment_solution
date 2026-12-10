@@ -4,9 +4,13 @@ const moment = require("moment");
 const LRU = require("lru-cache");
 const { logApiCall } = require("../utils/apiCallLogger");
 const {
-  pickDepositAccountId,
   mpesaDepositLookupOptions,
 } = require("../utils/zohoDepositAccount");
+const {
+  resolveDepositAccountId,
+  ensureDepositAccount,
+  repairPaystackMpesaDeposits,
+} = require("../utils/mpesaZohoDepositFlow");
 const {
   isZohoEmail,
   pickPrimaryZohoContactPerson,
@@ -262,9 +266,11 @@ const {
   normalizeCustomerRef,
   zohoContactMatchesDashboardCustomer,
   zohoContactMatchesCustomerIdentity,
+  preferLiveZohoContacts,
   filterZohoInvoicesForContact,
   filterZohoPaymentsForContact,
   isZohoDuplicateContactError,
+  isZohoContactInaccessibleError,
   zohoErrorText,
 } = require("../utils/zohoCustomerScope");
 const withTimeout = (promise, ms, label = "op") =>
@@ -381,7 +387,27 @@ function invalidateZohoContactLookupCache(companyName) {
   const raw = String(companyName || "").trim();
   if (!raw) return;
   cache.delete(`cust:company:${norm(raw)}`);
+  cache.delete(`cust:${norm(raw)}`);
   cache.delete(norm(raw));
+}
+
+function invalidateZohoContactIdCache(contactId) {
+  const raw = String(contactId || "").trim();
+  if (!raw) return;
+  cache.delete(`cust:${norm(raw)}`);
+  cache.delete(`cust:company:${norm(raw)}`);
+  cache.delete(norm(raw));
+}
+
+function zohoContactIdExcluded(contactId, excludeContactIds) {
+  if (contactId == null || excludeContactIds == null) return false;
+  const id = String(contactId);
+  if (!id) return false;
+  if (excludeContactIds instanceof Set) return excludeContactIds.has(id);
+  if (Array.isArray(excludeContactIds)) {
+    return excludeContactIds.some((item) => String(item) === id);
+  }
+  return false;
 }
 
 const ZOHO_INVOICE_LOCATION_NAME = String(
@@ -496,6 +522,7 @@ const getRecurringInvoices_JS = async (params = {}) => {
       "getRecurringInvoices_JS error:",
       error.response?.data || error.message,
     );
+    if (params.throwOnError) throw error;
     return [];
   }
 };
@@ -897,6 +924,12 @@ const createRecurringInvoice_JS = async ({
     repeat_every,
     line_items,
   };
+  // Copy billing window onto notes so generated invoice emails can show
+  // %Notes% as the billing period (Zoho expands %(d)% date tokens).
+  const billingNotes = billingPeriodNotesFromLineItems(line_items);
+  if (billingNotes) {
+    payload.notes = billingNotes;
+  }
   await mergeInvoiceEmailContactPersons(payload, customer_id, {
     contact_persons,
     contact,
@@ -1071,62 +1104,96 @@ const updateCustomerPayment_JS = async (paymentId, payload = {}) => {
 };
 
 const BANK_ACCOUNT_CACHE_MS = 60 * 60 * 1000;
+const MPESA_DEPOSIT_REPAIR_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+const MPESA_DEPOSIT_REPAIR_MAX_PAGES = 3;
+const MPESA_DEPOSIT_REPAIR_MAX_UPDATES = 40;
 let mpesaDepositAccountCache = { id: null, expiresAt: 0 };
+let mpesaDepositRepairCleanUntil = 0;
 
-async function listBankAccounts_JS() {
-  const data = await withTimeout(
-    callZoho("bankaccounts", "GET", null, { page: 1, per_page: 200 }),
+function callZohoForDeposit(endpoint, method, data, params) {
+  return withTimeout(
+    callZoho(endpoint, method, data, params),
     10_000,
-    "list-bank-accounts",
+    `deposit-${endpoint}`
   );
-  return data.bankaccounts || data.bank_accounts || [];
-}
-
-async function listChartOfAccounts_JS() {
-  const data = await withTimeout(
-    callZoho("chartofaccounts", "GET", null, { page: 1, per_page: 200 }),
-    10_000,
-    "list-chart-of-accounts",
-  );
-  return data.chartofaccounts || data.chart_of_accounts || [];
 }
 
 /**
  * Zoho Books "Deposited To" account_id for M-Pesa customer payments.
- * Prefers ZOHO_MPESA_ACCOUNT_ID; otherwise looks up MPESA PAYBILL NO 4185091.
+ * Resolves MPESA PAYBILL NO 4185091 from the deposit-to list Zoho shows
+ * on a customer payment. ZOHO_MPESA_ACCOUNT_ID is used only when that
+ * account cannot be found by name, and never when it points at Paystack Funds.
  */
 async function resolveMpesaDepositAccountId_JS() {
   const opts = mpesaDepositLookupOptions();
-  if (opts.accountId) return opts.accountId;
+  const resolved = await resolveDepositAccountId({
+    callZoho: callZohoForDeposit,
+    opts,
+    now: Date.now(),
+    cache: mpesaDepositAccountCache,
+    cacheMs: BANK_ACCOUNT_CACHE_MS,
+  });
+  mpesaDepositAccountCache = resolved.cache;
+  if (resolved.accountId) return resolved.accountId;
 
-  const now = Date.now();
-  if (mpesaDepositAccountCache.id && now < mpesaDepositAccountCache.expiresAt) {
-    return mpesaDepositAccountCache.id;
-  }
-
-  try {
-    let accountId = pickDepositAccountId(await listBankAccounts_JS(), opts);
-    if (!accountId) {
-      accountId = pickDepositAccountId(await listChartOfAccounts_JS(), opts);
-    }
-    if (accountId) {
-      mpesaDepositAccountCache = {
-        id: accountId,
-        expiresAt: now + BANK_ACCOUNT_CACHE_MS,
-      };
-      return accountId;
-    }
-    console.warn(
-      `[zoho] M-Pesa deposit account "${opts.accountName}" not found. ` +
-        "Set ZOHO_MPESA_ACCOUNT_ID so payments deposit to the paybill, not Paystack Funds."
-    );
-  } catch (error) {
-    console.error(
-      "resolveMpesaDepositAccountId_JS error:",
-      error.response?.data || error.message
-    );
-  }
+  const hints = (resolved.accounts || [])
+    .map((account) => account.account_name || account.account_name_formatted)
+    .filter((name) => /mpesa|paybill|paystack|4185091/i.test(String(name || "")))
+    .slice(0, 8);
+  console.warn(
+    `[zoho] M-Pesa deposit account "${opts.accountName}" not found. ` +
+      "Refusing to create the payment, so Zoho cannot deposit it to Paystack Funds.",
+    hints.length ? { seen: hints } : ""
+  );
   return null;
+}
+
+/**
+ * Move a customer payment onto the M-Pesa paybill account when Zoho
+ * stored it against a different deposit account.
+ */
+async function ensureCustomerPaymentDepositAccount_JS(payment, accountId) {
+  return ensureDepositAccount(
+    payment,
+    accountId,
+    updateCustomerPayment_JS,
+    ZOHO_PAYMENT_MODE
+  );
+}
+
+/**
+ * Reassign app-created M-Pesa receipts that Zoho deposited to Paystack Funds.
+ * A clean scan waits six hours before looking again.
+ */
+async function repairMpesaPaystackDeposits_JS() {
+  const result = await repairPaystackMpesaDeposits({
+    now: Date.now(),
+    cleanUntil: mpesaDepositRepairCleanUntil,
+    cooldownMs: MPESA_DEPOSIT_REPAIR_COOLDOWN_MS,
+    maxPages: MPESA_DEPOSIT_REPAIR_MAX_PAGES,
+    maxUpdates: MPESA_DEPOSIT_REPAIR_MAX_UPDATES,
+    resolveAccountId: resolveMpesaDepositAccountId_JS,
+    searchPage: (page) =>
+      withTimeout(
+        callZoho("customerpayments", "GET", null, {
+          search_text: "M-Pesa",
+          page,
+          per_page: 200,
+        }),
+        12_000,
+        "repair-mpesa-deposits"
+      ),
+    getPayment: getCustomerPayment_JS,
+    updatePayment: updateCustomerPayment_JS,
+    paymentMode: ZOHO_PAYMENT_MODE,
+  });
+  mpesaDepositRepairCleanUntil = result.cleanUntil;
+  if (result.updated > 0) {
+    console.log(
+      `[zoho] Moved ${result.updated} M-Pesa payment(s) from Paystack Funds to ${mpesaDepositLookupOptions().accountName}`
+    );
+  }
+  return result;
 }
 
 // Get customers (array, filtered by company prefixes)
@@ -1269,8 +1336,69 @@ const getSpecificCustomer_JS = async (idOrEmail) => {
   }
 };
 
+function zohoContactFieldsMatchName(contact, name) {
+  const target = normalizeCustomerRef(name);
+  if (!target) return false;
+  return [contact?.company_name, contact?.contact_name, contact?.customer_name]
+    .filter(Boolean)
+    .some((field) => normalizeCustomerRef(field) === target);
+}
+
+/**
+ * Customer numbers are stored in Zoho company_name (SKY-1450) while the
+ * display name is the person (Richard Zucaro). search_text matches the
+ * display name and misses the company name, so the live contact is skipped.
+ * Query company_name and contact_name first, then search_text.
+ */
+async function listZohoContactsByLookupName(name) {
+  const query = String(name || "").trim();
+  if (!query) return [];
+
+  const seen = new Set();
+  const merged = [];
+  const addRows = (rows) => {
+    for (const row of rows || []) {
+      const id = row?.contact_id ? String(row.contact_id) : "";
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      merged.push(row);
+    }
+  };
+
+  const paramNames = looksLikeCustomerNumber(query)
+    ? ["company_name", "contact_name", "search_text"]
+    : ["contact_name", "company_name", "search_text"];
+
+  for (const param of paramNames) {
+    const attempts = [
+      { [param]: query, per_page: 200, page: 1, ...ZOHO_CONTACT_LIST_FILTER },
+      { [param]: query, per_page: 200, page: 1 },
+    ];
+    for (const zohoParams of attempts) {
+      try {
+        const data = await withTimeout(
+          callZoho("contacts", "GET", null, zohoParams),
+          9000,
+          `lookup-${param}`
+        );
+        const rows = data.contacts || [];
+        addRows(rows);
+        if (rows.length) break;
+      } catch (e) {
+        console.warn(
+          `Zoho contact lookup by ${param} skipped:`,
+          e.response?.data?.message || e.message || e
+        );
+      }
+    }
+    if (merged.some((row) => zohoContactFieldsMatchName(row, query))) break;
+  }
+
+  return merged;
+}
+
 // Programmatic lookup by company name → contact or null/error string
-const getCustomerByCompanyName_JS = async (rawName) => {
+const getCustomerByCompanyName_JS = async (rawName, options = {}) => {
   try {
     if (!rawName || rawName.trim().length === 0)
       return "Missing or empty company name.";
@@ -1284,10 +1412,18 @@ const getCustomerByCompanyName_JS = async (rawName) => {
 
     const key = `cust:company:${norm(companyName)}`;
     const cachedVal = cache.get(key);
-    if (cachedVal) return cachedVal;
+    if (cachedVal) {
+      if (!zohoContactIdExcluded(cachedVal.contact_id, options.excludeContactIds)) {
+        return cachedVal;
+      }
+      cache.delete(key);
+    }
 
     // Numeric ID shortcut
     if (/^\d+$/.test(companyName)) {
+      if (zohoContactIdExcluded(companyName, options.excludeContactIds)) {
+        return "Customer not found with provided company name.";
+      }
       const data = await withTimeout(
         callZoho(`contacts/${companyName}`, "GET", null, { per_page: 1 }),
         8000,
@@ -1298,34 +1434,8 @@ const getCustomerByCompanyName_JS = async (rawName) => {
       return contact;
     }
 
-    // Search by company_name using search_text (include inactive contacts)
-    let result;
-    try {
-      result = await withTimeout(
-        callZoho("contacts", "GET", null, {
-          search_text: companyName,
-          per_page: 10,
-          page: 1,
-          ...ZOHO_CONTACT_LIST_FILTER,
-        }),
-        9000,
-        "search_company",
-      );
-    } catch (e) {
-      // quick fallback
-      result = await withTimeout(
-        callZoho("contacts", "GET", null, {
-          search_text: companyName,
-          per_page: 5,
-          page: 1,
-          ...ZOHO_CONTACT_LIST_FILTER,
-        }),
-        6000,
-        "search_company_fallback",
-      );
-    }
-
-    const list = result.contacts || [];
+    // company_name / contact_name filters, then search_text.
+    const list = await listZohoContactsByLookupName(companyName);
     if (list.length === 0)
       return "Customer not found with provided company name.";
 
@@ -1337,17 +1447,23 @@ const getCustomerByCompanyName_JS = async (rawName) => {
           .filter(Boolean)
           .some((field) => normalizeCustomerRef(field) === target)
       );
-      if (!exact.length) {
+      const usable = exact.filter(
+        (c) => !zohoContactIdExcluded(c.contact_id, options.excludeContactIds)
+      );
+      if (!usable.length) {
         return "Customer not found with provided company name.";
       }
-      const contact = pickLean(exact[0]);
+      // Status.All returns former tenants too. Billing must use the live contact.
+      const contact = pickLean(preferLiveZohoContacts(usable)[0]);
       cache.set(key, contact);
       return contact;
     }
 
     // Score using full contact object — reject zero-score fuzzy hits.
     // Prefer active over inactive when scores are otherwise equal.
-    const ranked = rankContactMatches(companyName, list);
+    const ranked = rankContactMatches(companyName, list).filter(
+      (row) => !zohoContactIdExcluded(row.c?.contact_id, options.excludeContactIds)
+    );
     if (!ranked.length)
       return "Customer not found with provided company name.";
 
@@ -1481,7 +1597,9 @@ const findContactByLookupKeys_JS = async (lookupKeys = [], options = {}) => {
     } else if (isPhoneKey) {
       result = await findContactByPhone_JS(key);
     } else {
-      result = await getCustomerByCompanyName_JS(key);
+      result = await getCustomerByCompanyName_JS(key, {
+        excludeContactIds: options.excludeContactIds,
+      });
     }
 
     if (
@@ -1490,6 +1608,9 @@ const findContactByLookupKeys_JS = async (lookupKeys = [], options = {}) => {
       !Array.isArray(result) &&
       result.contact_id
     ) {
+      if (zohoContactIdExcluded(result.contact_id, options.excludeContactIds)) {
+        continue;
+      }
       if (!customer) return result;
 
       if (zohoContactMatchesDashboardCustomer(result, customer)) {
@@ -1585,17 +1706,7 @@ async function listZohoContactsForQuery(query) {
       const hit = await findContactByPhone_JS(key);
       return hit?.contact_id ? [hit] : [];
     }
-    const result = await withTimeout(
-      callZoho("contacts", "GET", null, {
-        search_text: key,
-        per_page: 20,
-        page: 1,
-        ...ZOHO_CONTACT_LIST_FILTER,
-      }),
-      9000,
-      "thorough-search"
-    );
-    return result.contacts || [];
+    return listZohoContactsByLookupName(key);
   } catch {
     return [];
   }
@@ -1808,6 +1919,89 @@ const updateContact_JS = async (contactId, payload) => {
     return cacheContact(pickLean(data.contact));
   };
 
+  const payloadWithoutPersons = () => {
+    if (!payload?.contact_persons) return payload;
+    const { contact_persons, ...rest } = payload;
+    return rest;
+  };
+
+  // "The Contact is not accessible" (Zoho 1002) is raised when the contact was
+  // deleted, when it is inactive, and when a stale contact_person_id is sent.
+  // Strip persons and reactivate before the caller gives up on this contact id.
+  const retryInaccessibleContactUpdate = async (initialError, options = {}) => {
+    let lastError = initialError;
+
+    if (payload?.contact_persons && !options.skipPersonStrip) {
+      try {
+        console.warn(
+          "updateContact_JS: retrying without contact_persons after inaccessible contact"
+        );
+        return await putOnce(payloadWithoutPersons());
+      } catch (retryError) {
+        if (!isZohoContactInaccessibleError(retryError)) throw retryError;
+        lastError = retryError;
+      }
+    }
+
+    try {
+      console.warn(
+        `updateContact_JS: reactivating contact ${contactId} after inaccessible update`
+      );
+      await markContactActive_JS(contactId);
+    } catch (activeError) {
+      if (isZohoContactInaccessibleError(activeError)) {
+        lastError = activeError;
+      } else {
+        console.warn(
+          "updateContact_JS: reactivate failed:",
+          activeError.response?.data || activeError.message
+        );
+      }
+    }
+
+    try {
+      return await putOnce(payloadWithoutPersons());
+    } catch (retryError) {
+      if (!isZohoContactInaccessibleError(retryError)) throw retryError;
+      lastError = retryError;
+    }
+
+    // Address or contact-person fields can make Zoho reject an update of a
+    // contact that is otherwise open. Write the identity fields onto that
+    // same contact before treating the id as unusable.
+    const slim = {};
+    for (const field of [
+      "contact_name",
+      "company_name",
+      "contact_type",
+      "customer_sub_type",
+      "email",
+      "phone",
+      "mobile",
+    ]) {
+      if (payload?.[field]) slim[field] = payload[field];
+    }
+    if (Object.keys(slim).length) {
+      try {
+        console.warn(
+          "updateContact_JS: retrying with name, email, and phone only after inaccessible contact"
+        );
+        return await putOnce(slim);
+      } catch (retryError) {
+        if (!isZohoContactInaccessibleError(retryError)) throw retryError;
+        lastError = retryError;
+      }
+    }
+
+    const err = new Error(
+      zohoErrorText(lastError) || "The Contact is not accessible"
+    );
+    err.response = lastError.response;
+    err.zohoContactInaccessible = true;
+    err.contactId = String(contactId);
+    throw err;
+  };
+
   try {
     return await putOnce(payload);
   } catch (error) {
@@ -1824,25 +2018,35 @@ const updateContact_JS = async (contactId, payload) => {
     // Zoho sometimes rejects PUTs that include contact_persons when the contact
     // has recurring invoices (treats omitted persons as deletes). Retry without.
     // Also retry when Zoho rejects is_primary_contact on preserved persons.
+    let personsAlreadyRemoved = false;
     if (
       (looksLikePersonDelete || looksLikePrimaryContactInvalid) &&
       payload?.contact_persons
     ) {
       try {
-        const { contact_persons, ...withoutPersons } = payload;
         console.warn(
           looksLikePrimaryContactInvalid
             ? "updateContact_JS: retrying without contact_persons after is_primary_contact error"
             : "updateContact_JS: retrying without contact_persons after Zoho 3043"
         );
-        return await putOnce(withoutPersons);
+        return await putOnce(payloadWithoutPersons());
       } catch (retryError) {
-        console.error(
-          "updateContact_JS retry error:",
-          retryError.response?.data || retryError.message,
-        );
-        throw retryError;
+        if (!isZohoContactInaccessibleError(retryError)) {
+          console.error(
+            "updateContact_JS retry error:",
+            retryError.response?.data || retryError.message,
+          );
+          throw retryError;
+        }
+        personsAlreadyRemoved = true;
+        error = retryError;
       }
+    }
+
+    if (isZohoContactInaccessibleError(error)) {
+      return retryInaccessibleContactUpdate(error, {
+        skipPersonStrip: personsAlreadyRemoved,
+      });
     }
 
     console.error(
@@ -1852,6 +2056,16 @@ const updateContact_JS = async (contactId, payload) => {
     throw error;
   }
 };
+
+/** Billing window for Zoho email %Notes% (from package line description). */
+function billingPeriodNotesFromLineItems(lineItems) {
+  const description = String(
+    (lineItems || []).find((item) => String(item?.description || "").trim())
+      ?.description || ""
+  ).trim();
+  if (!description) return "";
+  return description.replace(/^Billing cycle:\s*/i, "").slice(0, 2000);
+}
 
 // Create invoice (object or null)
 const createInvoice_JS = async ({
@@ -1903,8 +2117,13 @@ const createInvoice_JS = async ({
     if (invoice_number) {
       invoiceData.invoice_number = String(invoice_number);
     }
-    if (notes) {
-      invoiceData.notes = String(notes).slice(0, 2000);
+    // Prefer explicit notes; otherwise use the package line billing window
+    // so Zoho email templates can show %Notes% as the billing period.
+    const derivedNotes = notes
+      ? String(notes)
+      : billingPeriodNotesFromLineItems(items);
+    if (derivedNotes) {
+      invoiceData.notes = derivedNotes.slice(0, 2000);
     }
     if (discount != null && Number(discount) > 0) {
       invoiceData.discount = Number(discount);
@@ -2073,8 +2292,9 @@ const emailInvoice_JS = async ({ invoice_id, to_mail_ids, cc_mail_ids, subject, 
 };
 
 /**
- * Email a customer payment / receipt from Zoho Books (when the org supports it).
- * Falls back gracefully — callers should also email the paid invoice.
+ * Email a customer payment receipt from Zoho Books (when the org supports it).
+ * Returns false when the endpoint is unavailable. Callers should email the
+ * paid invoice only in that case — never in addition to a successful receipt.
  */
 const emailCustomerPayment_JS = async ({
   payment_id,
@@ -2121,6 +2341,7 @@ const markInvoiceAsPaid_JS = async ({
   customer_id,
   amount,
   amount_applied,
+  invoices,
   reference_number,
   description,
   payment_mode,
@@ -2128,11 +2349,39 @@ const markInvoiceAsPaid_JS = async ({
 }) => {
   try {
     const paymentAmount = Number(amount);
-    const applied = Number(amount_applied ?? amount);
-    if (!invoice_id || !customer_id || !Number.isFinite(paymentAmount) || paymentAmount <= 0) {
+    const lineItems = Array.isArray(invoices)
+      ? invoices
+          .map((line) => ({
+            invoice_id: line?.invoice_id,
+            amount_applied: Number(line?.amount_applied),
+          }))
+          .filter(
+            (line) =>
+              line.invoice_id &&
+              Number.isFinite(line.amount_applied) &&
+              line.amount_applied > 0
+          )
+      : [];
+    const applied = lineItems.length
+      ? lineItems.reduce((sum, line) => sum + line.amount_applied, 0)
+      : Number(amount_applied ?? amount);
+    const primaryInvoiceId = lineItems[0]?.invoice_id || invoice_id;
+    if (
+      !primaryInvoiceId ||
+      !customer_id ||
+      !Number.isFinite(paymentAmount) ||
+      paymentAmount <= 0
+    ) {
       return null;
     }
     if (!Number.isFinite(applied) || applied <= 0) {
+      return null;
+    }
+    if (applied - paymentAmount > 0.01) {
+      console.error(
+        "markInvoiceAsPaid_JS refused: applied amount exceeds payment",
+        { paymentAmount, applied }
+      );
       return null;
     }
 
@@ -2141,7 +2390,9 @@ const markInvoiceAsPaid_JS = async ({
       payment_mode: String(payment_mode || ZOHO_PAYMENT_MODE).trim() || ZOHO_PAYMENT_MODE,
       amount: paymentAmount,
       date: moment().format("YYYY-MM-DD"),
-      invoices: [{ invoice_id, amount_applied: applied }],
+      invoices: lineItems.length
+        ? lineItems
+        : [{ invoice_id: primaryInvoiceId, amount_applied: applied }],
     };
     if (reference_number) paymentData.reference_number = String(reference_number);
     if (description) paymentData.description = String(description);
@@ -2437,6 +2688,8 @@ module.exports = {
   getCustomerPayment_JS,
   updateCustomerPayment_JS,
   resolveMpesaDepositAccountId_JS,
+  ensureCustomerPaymentDepositAccount_JS,
+  repairMpesaPaystackDeposits_JS,
   getZohoCustomers_JS,
   getSpecificCustomer_JS,
   getContactFull_JS,
@@ -2457,6 +2710,7 @@ module.exports = {
   markContactInactive_JS,
   markContactActive_JS,
   invalidateZohoContactLookupCache,
+  invalidateZohoContactIdCache,
   markInvoiceAsPaid_JS,
   resolveInvoiceEmailContactPersons,
   associateEmailContactPersonsOnOpenInvoices,

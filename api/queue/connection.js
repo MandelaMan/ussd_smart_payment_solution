@@ -1,5 +1,6 @@
 const { loadEnv } = require("../config/env");
 const { buildRedisOptions } = require("../config/redis");
+const { INTEGRATIONS } = require("./definitions");
 
 function getBullConnection() {
   const opts = buildRedisOptions();
@@ -14,8 +15,13 @@ function getBullConnection() {
 
 function defaultJobOptions(integration) {
   const env = loadEnv();
+  // A failed overdue check used to replay the whole job, and each replay
+  // sent the same IT notice again. One attempt; the daily catch-up may
+  // try the unfinished customers once later the same day.
+  const attempts =
+    integration === INTEGRATIONS.OVERDUE_TISP ? 1 : env.MAX_RETRIES + 1;
   return {
-    attempts: env.MAX_RETRIES + 1,
+    attempts,
     backoff: {
       type: "exponential",
       delay: env.RETRY_BASE_DELAY_MS,

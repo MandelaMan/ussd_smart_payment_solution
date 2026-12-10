@@ -9,6 +9,8 @@ const INTEGRATIONS = {
   ZOHO_CREDIT_NOTES: "zoho-credit-notes",
   RECONCILIATION: "reconciliation",
   PRODUCTS: "products",
+  OVERDUE_TISP: "overdue-tisp",
+  AUTO_RESUME_PAUSE: "auto-resume-pause",
 };
 
 const QUEUE_CONFIG = {
@@ -61,6 +63,16 @@ const QUEUE_CONFIG = {
     name: "products-sync",
     dlqName: "products-sync-dlq",
     defaultJobName: "sync-products",
+  },
+  [INTEGRATIONS.OVERDUE_TISP]: {
+    name: "overdue-tisp",
+    dlqName: "overdue-tisp-dlq",
+    defaultJobName: "enforce-overdue-tisp",
+  },
+  [INTEGRATIONS.AUTO_RESUME_PAUSE]: {
+    name: "auto-resume-pause",
+    dlqName: "auto-resume-pause-dlq",
+    defaultJobName: "auto-resume-expired-pauses",
   },
 };
 

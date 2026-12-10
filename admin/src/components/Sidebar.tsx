@@ -28,6 +28,7 @@ import {
   FiCheckSquare,
   FiMonitor,
   FiFileText,
+  FiPause,
 } from "react-icons/fi";
 import { BillingNavGroup } from "./billing/BillingNavGroup";
 import { NotificationBell } from "./notifications/NotificationBell";
@@ -41,9 +42,11 @@ import {
   canAccessReports,
   canAccessSettings,
   canAccessTransactions,
+  canUseCommunication,
   canViewCampaigns,
   hasPermission,
   isInvestorPartner,
+  isPartner,
   roleLabel,
 } from "../lib/rbac";
 
@@ -61,6 +64,7 @@ type Props = { open: boolean; onClose: () => void };
 export function Sidebar({ open, onClose }: Props) {
   const { user, logout } = useAuth();
   const investor = isInvestorPartner(user);
+  const partner = isPartner(user);
 
   const links: NavLinkDef[] = [
     { to: "/", label: "Dashboard", icon: FiGrid, end: true, visible: hasPermission(user, "dashboard.view") },
@@ -68,7 +72,7 @@ export function Sidebar({ open, onClose }: Props) {
       to: "/reports",
       label: "Reports",
       icon: FiBarChart2,
-      visible: investor && canAccessReports(user),
+      visible: (investor || partner) && canAccessReports(user),
     },
     {
       to: "/analytics",
@@ -78,7 +82,7 @@ export function Sidebar({ open, onClose }: Props) {
     },
     {
       to: "/customers",
-      label: "Customers",
+      label: partner ? "Accounts" : "Customers",
       icon: FiUser,
       visible: hasPermission(user, "customers.view"),
     },
@@ -86,7 +90,13 @@ export function Sidebar({ open, onClose }: Props) {
       to: "/notes",
       label: "Notes",
       icon: FiFileText,
-      visible: hasPermission(user, "customers.view"),
+      visible: hasPermission(user, "customers.view") && !partner,
+    },
+    {
+      to: "/pauses",
+      label: "Pauses",
+      icon: FiPause,
+      visible: hasPermission(user, "customers.view") && !partner,
     },
     {
       to: "/leads",
@@ -98,19 +108,24 @@ export function Sidebar({ open, onClose }: Props) {
       to: "/communication",
       label: "Communication",
       icon: FiSend,
-      visible: hasPermission(user, "communication.view"),
+      visible: canUseCommunication(user),
     },
     {
       to: "/products",
       label: "Packages",
       icon: FiPackage,
-      visible: hasPermission(user, "packages.view"),
+      // Partners may hold packages.view for category filters only.
+      visible: !partner && hasPermission(user, "packages.view"),
     },
     {
-      to: "/buildings",
+      to: hasPermission(user, "buildings.view") ? "/buildings" : "/buildings/pipeline",
       label: "Buildings",
       icon: FiHome,
-      visible: hasPermission(user, "buildings.view"),
+      // Partners get buildings.view only for account filters — not a Buildings workspace.
+      visible:
+        !partner &&
+        (hasPermission(user, "buildings.view") ||
+          hasPermission(user, "buildings.pipeline_view")),
     },
     {
       to: "/agencies",
@@ -177,7 +192,8 @@ export function Sidebar({ open, onClose }: Props) {
       to: "/reports",
       label: "Reports",
       icon: FiBarChart2,
-      visible: !investor && canAccessReports(user),
+      // Partners/investors already get Reports near the top.
+      visible: !partner && !investor && canAccessReports(user),
     },
     {
       to: "/settings",
@@ -239,7 +255,8 @@ export function Sidebar({ open, onClose }: Props) {
             align="center"
             gap={2.5}
             px={3}
-            py={3}
+            pt={{ base: "calc(0.75rem + var(--app-safe-top, 0px))", lg: 3 }}
+            pb={3}
             bg="brand.600"
             borderBottom="3px solid"
             borderColor="azure.500"
@@ -323,10 +340,7 @@ export function Sidebar({ open, onClose }: Props) {
           px={3}
           pt={3}
           bg="sidebar.bg"
-          pb={{
-            base: "max(1rem, env(safe-area-inset-bottom, 0px))",
-            lg: 3,
-          }}
+          pb={3}
         >
           <Flex align="center" justify="space-between" gap={2.5}>
             <Box minW={0} flex="1">

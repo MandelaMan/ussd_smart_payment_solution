@@ -33,6 +33,7 @@ export function TabStrip({ tabs, active, onChange, fitContent = false }: Props) 
         </Text>
         <SelectField
           size="sm"
+          persistDraft={false}
           fieldProps={{
             value: active,
             "aria-label": `Section: ${activeLabel}`,

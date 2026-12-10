@@ -1,4 +1,5 @@
 const { query } = require("../config/db");
+const { isShopSearchTerm, shopIdentityMatchSql } = require("../utils/customerSearch");
 const moment = require("moment-timezone");
 const { DEFAULT_TZ } = require("../utils/billingPeriod");
 
@@ -296,10 +297,10 @@ async function listInstallations({
   const search = String(q || "").trim();
   if (search) {
     clauses.push(
-      `(i.customer_number LIKE ? OR i.apartment_number LIKE ? OR c.first_name LIKE ? OR c.last_name LIKE ? OR b.name LIKE ?)`
+      `(i.customer_number LIKE ? OR i.apartment_number LIKE ? OR c.first_name LIKE ? OR c.last_name LIKE ? OR b.name LIKE ? OR c.business_name LIKE ? OR c.shop_location LIKE ?${isShopSearchTerm(search) ? ` OR ${shopIdentityMatchSql("c")}` : ""})`
     );
     const like = `%${search}%`;
-    params.push(like, like, like, like, like);
+    params.push(like, like, like, like, like, like, like);
   }
   const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
   const pageNum = Math.max(1, Number(page) || 1);

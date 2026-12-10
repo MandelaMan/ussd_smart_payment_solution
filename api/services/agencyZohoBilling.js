@@ -474,9 +474,10 @@ async function onboardAgencyZohoBilling(agency) {
 }
 
 /**
- * After a B2B managed house is added: invoice that house + refresh agency recurring total.
+ * After a B2B managed house is added: refresh the agency recurring total.
+ * A new house also gets a signup invoice unless skipSignupInvoice is set.
  */
-async function syncAgencyBillingAfterManagedHouseAdded(agencyId, customerId) {
+async function syncAgencyBillingAfterManagedHouseAdded(agencyId, customerId, options = {}) {
   const {
     ensureZohoContactForAgency,
   } = require("../controllers/agencies.controller");
@@ -492,7 +493,17 @@ async function syncAgencyBillingAfterManagedHouseAdded(agencyId, customerId) {
   }
 
   const contact = await ensureZohoContactForAgency(agency);
-  const invoice = await createManagedHouseSignupInvoice(agency, contact, customer);
+  // Existing-customer import: the house joins the agency recurring profile
+  // and is not sent a signup invoice or email.
+  const invoice =
+    options.skipSignupInvoice === true
+      ? {
+          created: false,
+          skipped: true,
+          reason: "existing_customer",
+          emailed: false,
+        }
+      : await createManagedHouseSignupInvoice(agency, contact, customer);
   const customers = await customerStore.listCustomersByAgency(agency.id);
   const recurring = await ensureAgencyRecurring(agency, contact, customers);
 

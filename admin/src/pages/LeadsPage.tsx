@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
-import { useDebouncedValue } from "../hooks/useDebouncedValue";
+import { DeferredSearchInput, useSearchQuery } from "../components/ui/DeferredSearchInput";
 import { useVisibilityRefresh } from "../hooks/useVisibilityRefresh";
 import { mergeInfinitePage, useMobileViewport } from "../hooks/useMobileViewport";
 import { useTableSort } from "../hooks/useTableSort";
@@ -11,7 +11,6 @@ import {
   Field,
   Flex,
   IconButton,
-  Input,
   Stack,
   Table,
   Text,
@@ -39,6 +38,7 @@ import { toaster } from "../components/ui/toaster";
 import { beginListLoad, endListLoad } from "../lib/listLoad";
 import { DataTableLoadingSkeleton, MobileCardListSkeleton } from "../components/PageSkeletons";
 import { FilterField } from "../components/module/FilterField";
+import { ModuleReportsButton } from "../components/module/ModuleReportsButton";
 import { FILTER_FLEX, FilterToolbar } from "../components/ui/FilterToolbar";
 import { EmptyState, ListPageStack, PageErrorBanner } from "../components/ui/pageLayout";
 import { MobileDataCard, MobileDataList, ResponsiveListViews } from "../components/ui/MobileDataList";
@@ -47,6 +47,7 @@ import { ListPageStickyChrome, ListPageTableSection } from "../components/ui/Lis
 import { DisplayText } from "../components/ui/DisplayText";
 import { SelectField } from "../components/ui/SelectField";
 import { TabStrip } from "../components/ui/TabStrip";
+import { RetainedPanel } from "../components/ui/RetainedPanel";
 import { ProspectWhatsAppInbox } from "../components/leads/ProspectWhatsAppInbox";
 import { ProspectEmailInbox } from "../components/leads/ProspectEmailInbox";
 import { CreateLeadDialog } from "../components/leads/CreateLeadDialog";
@@ -121,6 +122,17 @@ export function LeadsPage() {
     return Number.isFinite(n) && n > 0 ? n : null;
   })();
 
+  const [retained, setRetained] = useState<Set<LeadSection>>(() => new Set([section]));
+
+  useEffect(() => {
+    setRetained((prev) => {
+      if (prev.has(section)) return prev;
+      const next = new Set(prev);
+      next.add(section);
+      return next;
+    });
+  }, [section]);
+
   function setSection(next: string) {
     const id =
       next === "whatsapp" ? "whatsapp" : next === "email" ? "email" : "all";
@@ -176,13 +188,15 @@ export function LeadsPage() {
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState("");
-  const [searchInput, setSearchInput] = useState("");
-  const [search, setSearch] = useState("");
-  const debouncedSearchInput = useDebouncedValue(searchInput);
+  const { query: search, commit: commitSearch } = useSearchQuery();
   const [status, setStatus] = useState("");
   const [source, setSource] = useState("");
   const [page, setPage] = useState(1);
   const [expanded, setExpanded] = useState<number | null>(null);
+  const applySearch = (next: string) => {
+    if (!commitSearch(next)) return;
+    setPage(1);
+  };
   const [messages, setMessages] = useState<LeadMessage[]>([]);
   const [detailLoading, setDetailLoading] = useState(false);
   const [note, setNote] = useState("");
@@ -192,11 +206,6 @@ export function LeadsPage() {
     sortBy: "createdAt",
     sortDir: "desc",
   });
-
-  useEffect(() => {
-    setSearch(debouncedSearchInput);
-    setPage(1);
-  }, [debouncedSearchInput]);
 
   const load = useCallback(async (opts?: { silent?: boolean }) => {
     const append = isMobile && page > 1;
@@ -571,6 +580,7 @@ export function LeadsPage() {
         }
         titleActions={
           <>
+            <ModuleReportsButton moduleKey="leads" />
             {canCreateLead ? (
               <Button size="sm" colorPalette="brand" onClick={() => setAddOpen(true)}>
                 <FiPlus />
@@ -587,8 +597,8 @@ export function LeadsPage() {
             </Button>
           </>
         }
-        searchValue={section === "all" ? searchInput : undefined}
-        onSearchChange={section === "all" ? setSearchInput : undefined}
+        searchValue={section === "all" ? search : undefined}
+        onSearchChange={section === "all" ? applySearch : undefined}
         searchPlaceholder="Name, phone, email…"
         filterContent={
           section === "all" ? (
@@ -691,11 +701,11 @@ export function LeadsPage() {
             {section === "all" ? (
             <FilterToolbar embedded>
         <FilterField label="Search" flex={FILTER_FLEX.search} minW={0} hideOnMobile>
-          <Input
+          <DeferredSearchInput
             size="sm"
             placeholder="Name, phone, email…"
-            value={searchInput}
-            onChange={(e) => setSearchInput(e.target.value)}
+            value={search}
+            onChange={applySearch}
             borderRadius="md"
           />
         </FilterField>
@@ -743,15 +753,17 @@ export function LeadsPage() {
         }
       >
 
-      {section === "whatsapp" ? (
+      <RetainedPanel active={section === "whatsapp"} mounted={retained.has("whatsapp")}>
         <Box pt={{ base: 2, lg: 3 }}>
           <ProspectWhatsAppInbox initialLeadId={initialChannelLeadId} />
         </Box>
-      ) : section === "email" ? (
+      </RetainedPanel>
+      <RetainedPanel active={section === "email"} mounted={retained.has("email")}>
         <Box pt={{ base: 2, lg: 3 }}>
           <ProspectEmailInbox initialLeadId={initialChannelLeadId} />
         </Box>
-      ) : (
+      </RetainedPanel>
+      <RetainedPanel active={section === "all"} mounted={retained.has("all")}>
         <Stack gap={{ base: 4, lg: 5 }} pt={{ base: 2, lg: 3 }}>
       {error ? <PageErrorBanner>{error}</PageErrorBanner> : null}
 
@@ -917,7 +929,7 @@ export function LeadsPage() {
         )}
       </DataTableCard>
         </Stack>
-      )}
+      </RetainedPanel>
       </ListPageTableSection>
       {canCreateLead ? (
         <CreateLeadDialog

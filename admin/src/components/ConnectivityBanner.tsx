@@ -29,7 +29,7 @@ export function ConnectivityBanner() {
       role="status"
       aria-live="polite"
       position="fixed"
-      top={0}
+      top="var(--app-top, 0px)"
       left={0}
       right={0}
       zIndex={9999}
@@ -37,7 +37,7 @@ export function ConnectivityBanner() {
       color="gray.900"
       px={4}
       py={2.5}
-      pt="max(0.65rem, env(safe-area-inset-top, 0px))"
+      pt="max(0.65rem, calc(var(--app-safe-top, 0px) + 0.35rem))"
       boxShadow="md"
       borderBottomWidth="2px"
       borderBottomColor="orange.500"

@@ -405,6 +405,20 @@ function zohoErrorText(errorOrBody) {
     .join(" ");
 }
 
+/**
+ * Zoho Books code 1002 on a contact read/update.
+ * The stored contact_id was deleted, merged, or this token cannot open it.
+ * A stale contact_person_id on the same PUT can surface as this message too.
+ */
+function isZohoContactInaccessibleError(errorOrBody) {
+  const text = zohoErrorText(errorOrBody).toLowerCase();
+  if (text.includes("contact is not accessible")) return true;
+  return (
+    text.includes("may have been deleted") &&
+    text.includes("permission to access")
+  );
+}
+
 /** Zoho Books Display Name (contact_name) is unique org-wide. */
 function isZohoDuplicateContactError(errorOrBody) {
   const data = errorOrBody?.response?.data || errorOrBody;
@@ -468,6 +482,15 @@ function filterZohoInvoicesForContact(invoices, contactId, customer = null) {
   });
 }
 
+/** Active Zoho contacts first. Inactive-only lists are left unchanged. */
+function preferLiveZohoContacts(contacts) {
+  const list = Array.isArray(contacts) ? contacts.filter(Boolean) : [];
+  const live = list.filter(
+    (contact) => String(contact.status || "").trim().toLowerCase() !== "inactive"
+  );
+  return live.length ? live : list;
+}
+
 /** Keep only payments that belong to the resolved Zoho contact. */
 function filterZohoPaymentsForContact(payments, contactId) {
   const id = contactId != null ? String(contactId) : null;
@@ -489,6 +512,7 @@ module.exports = {
   zohoContactMatchesDashboardCustomer,
   zohoContactMatchesCustomerIdentity,
   scoreExistingZohoContact,
+  preferLiveZohoContacts,
   filterZohoInvoicesForContact,
   filterZohoPaymentsForContact,
   zohoRecordContactId,
@@ -498,6 +522,7 @@ module.exports = {
   zohoContactLooksReusedByFormerTenant,
   filterInvoicesForCurrentTenant,
   zohoErrorText,
+  isZohoContactInaccessibleError,
   isZohoDuplicateContactError,
   uniquifyZohoContactDisplayName,
 };

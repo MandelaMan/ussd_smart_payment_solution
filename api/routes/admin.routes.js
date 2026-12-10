@@ -55,21 +55,31 @@ const { listOnus, getOnuAbility, getCustomerOltStatus } = require("../controller
 const {
   listCustomers,
   listCustomerNotes,
+  listCustomerNoteItems,
+  createCustomerNoteItem,
+  updateCustomerNoteItem,
+  actionCustomerNoteItem,
+  deleteCustomerNoteItem,
   lookupCustomerByNumber,
   exportCustomers,
   getCustomer,
   previewShopCustomerNumber,
+  suggestCustomerIp,
+  checkCustomerIp,
+  confirmAdvancePayment,
   getCustomerTransactions,
   getCustomerInvoices,
   getCustomerPayments,
   refreshCustomerStatus,
   refreshCustomersBatch,
   retryBillingOnboarding,
+  dismissFormerTenantPrompt,
   getUpgradeQuote,
   getDowngradeQuote,
   createCustomer,
   updateCustomer,
   updateCustomerNotes,
+  listNoteTaggableUsers,
   getCustomerNoteFollowUp,
   updateCustomerTvCount,
   getCustomerIntegrations,
@@ -80,6 +90,8 @@ const {
   changePaymentFrequency,
   switchApartment,
   cancelSubscription,
+  previewReinstateBilling,
+  reinstateSubscription,
   disconnectCustomer,
   pauseCustomer,
   resumeCustomer,
@@ -93,7 +105,13 @@ const {
   bulkCancelSubscriptions,
   createOnTisp,
   bulkCreateOnTisp,
+  createOnMediaServer,
+  bulkCreateOnMediaServer,
 } = require("../controllers/customers.controller");
+const {
+  listCurrentPauses,
+  listPauseHistory,
+} = require("../controllers/pauses.controller");
 const {
   listLogs,
   getLog,
@@ -108,8 +126,15 @@ const {
   getMonthlyPaymentChurnSummaryHandler: getMonthlyPaymentChurnSummary,
   getInvoicesVsPaymentsSummaryHandler: getInvoicesVsPaymentsSummary,
 } = require("../controllers/reports.controller");
+const {
+  allModuleReportsViewKeys,
+  allModuleReportsExportKeys,
+} = require("../rbac/moduleReports");
+const anyReportViewPermission = ["reports.view", ...allModuleReportsViewKeys()];
+const anyReportExportPermission = ["reports.export", ...allModuleReportsExportKeys()];
 const { getDashboard: getBiDashboard, getForecast: getBiForecast, exportSection: exportBiSection } = require("../controllers/bi.controller");
 const {
+  listScheduleRecipients,
   listReportSchedules,
   createReportSchedule,
   updateReportScheduleActive,
@@ -139,6 +164,13 @@ const {
 } = require("../controllers/reconciliation.controller");
 const { getDashboard: getPartnerDashboard } = require("../controllers/partner.controller");
 const {
+  listCamCards,
+  listPopCamCards,
+  createCamCard,
+  updateCamCard,
+  deleteCamCard,
+} = require("../controllers/camCards.controller");
+const {
   listApartmentHistoryRecords,
   listApartments,
   getApartment,
@@ -161,16 +193,48 @@ const {
   sendLeadEmail,
 } = require("../controllers/leads.controller");
 const {
+  listBuildingPipeline,
+  listBuildingPipelineAssignees,
+  getBuildingPipelineLead,
+  createBuildingPipelineLead,
+  updateBuildingPipelineLead,
+  addBuildingPipelineNote,
+  onboardBuildingPipelineLead,
+} = require("../controllers/buildingPipeline.controller");
+const {
   getChannelStatus,
   listCustomerEmailConversation,
   sendCustomerEmail,
+  listEmailTemplates,
+  createEmailTemplate,
+  updateEmailTemplate,
+  sendEmailTemplateTest,
+  deleteEmailTemplate,
+  listEmailRecipients,
+  sendBulkTemplateEmail,
   updateCommunicationEmailSettings,
+  getCustomerEmailSettings,
   updateCustomerEmailSettings,
   updateCommunicationWhatsAppSettings,
+  uploadEmailImage,
 } = require("../controllers/communication.controller");
+
+const {
+  listApiKeys,
+  createApiKey,
+  revokeApiKey,
+  rotateApiKey,
+} = require("../controllers/apiKeys.controller");
 
 const { authenticate } = require("../middleware/auth");
 const { attachPermissions, requirePermission, requireAdministrator } = require("../middleware/permissions");
+
+/** Any one Communication grant is enough to use the whole module. */
+const COMMUNICATION_ACCESS = [
+  "communication.view",
+  "communication.send",
+  "communication.settings",
+];
 const {
   getIptvStatus,
   getIptvSettings,
@@ -179,6 +243,7 @@ const {
   listIptvPackages,
   listIptvUsers,
   simulateIptvCustomer,
+  updateIptvUser,
   disconnectIptvUser,
   reconnectIptvUser,
 } = require("../controllers/startlyx.controller");
@@ -211,30 +276,31 @@ router.get("/partner/dashboard", requirePermission("dashboard.partner"), getPart
 router.get("/revenue-chart", requirePermission("dashboard.finance"), getRevenueChart);
 router.get("/activity", requirePermission("dashboard.activity"), getActivityFeed);
 router.get("/activity/audit", requirePermission("activity_audit.view"), getActivityAudit);
-router.get("/reports", requirePermission("reports.view"), listReports);
+router.get("/reports", requirePermission(...anyReportViewPermission), listReports);
 router.get("/reports/analytics", requirePermission("analytics.view", "reports.view"), getAnalytics);
 router.get("/reports/kpis", requirePermission("analytics.view", "dashboard.finance"), getKpis);
 router.get(
   "/reports/monthly-payment-churn/summary",
-  requirePermission("reports.view"),
+  requirePermission(...anyReportViewPermission),
   getMonthlyPaymentChurnSummary
 );
 router.get(
   "/reports/invoices-vs-payments/summary",
-  requirePermission("reports.view"),
+  requirePermission(...anyReportViewPermission),
   getInvoicesVsPaymentsSummary
 );
 router.get("/bi/dashboard", requirePermission("analytics.view"), getBiDashboard);
 router.get("/bi/forecast", requirePermission("analytics.view"), getBiForecast);
 router.get("/bi/export", requirePermission("analytics.export"), exportBiSection);
+router.get("/reports/schedules/recipients", requirePermission("reports.schedule"), listScheduleRecipients);
 router.get("/reports/schedules", requirePermission("reports.schedule", "reports.view"), listReportSchedules);
 router.post("/reports/schedules", requirePermission("reports.schedule"), createReportSchedule);
 router.patch("/reports/schedules/:id", requirePermission("reports.schedule"), updateReportScheduleActive);
 router.delete("/reports/schedules/:id", requirePermission("reports.schedule"), deleteReportSchedule);
 router.post("/reports/schedules/:id/run", requirePermission("reports.schedule"), runReportSchedule);
 router.get("/reports/schedules/:id/runs", requirePermission("reports.schedule", "reports.view"), listReportScheduleRuns);
-router.get("/reports/:id/preview", requirePermission("reports.view"), previewReport);
-router.get("/reports/:id/download", requirePermission("reports.export"), downloadReport);
+router.get("/reports/:id/preview", requirePermission(...anyReportViewPermission), previewReport);
+router.get("/reports/:id/download", requirePermission(...anyReportExportPermission), downloadReport);
 router.get("/transactions", requirePermission("transactions.view"), listUnifiedTransactions);
 router.get("/transactions/export", requirePermission("transactions.export"), exportUnifiedTransactions);
 router.get("/transactions/integration/:id", requirePermission("transactions.view"), getIntegrationEvent);
@@ -276,21 +342,68 @@ router.get("/logs", requirePermission("system_logs.view"), listLogs);
 router.get("/logs/:id", requirePermission("system_logs.view"), getLog);
 router.post("/logs/:id/retry", requirePermission("system_logs.retry"), retryLog);
 
+const { listJobBoard, readIntegrationRuns, readJobRun, updateJobSettings } = require("../controllers/jobs.controller");
+router.get(
+  "/job-board",
+  requirePermission("settings.view", "settings.sync", "billing.sync"),
+  listJobBoard
+);
+router.get(
+  "/job-board/integrations/:integration",
+  requirePermission("settings.view", "settings.sync", "billing.sync"),
+  readIntegrationRuns
+);
+router.get(
+  "/job-board/runs/:id",
+  requirePermission("settings.view", "settings.sync", "billing.sync"),
+  readJobRun
+);
+router.put(
+  "/job-settings",
+  requirePermission("settings.edit", "settings.sync"),
+  updateJobSettings
+);
 router.get("/settings", requirePermission("settings.view", "users.view", "settings.sync"), getSettings);
 router.put(
   "/settings/communication/email",
   requirePermission("communication.settings", "settings.edit"),
   updateCommunicationEmailSettings
 );
+router.get(
+  "/settings/customer-email",
+  requirePermission(
+    ...COMMUNICATION_ACCESS,
+    "settings.view",
+    "settings.edit"
+  ),
+  getCustomerEmailSettings
+);
 router.put(
   "/settings/customer-email",
-  requirePermission("communication.settings", "settings.edit"),
+  requirePermission(...COMMUNICATION_ACCESS, "settings.edit"),
   updateCustomerEmailSettings
 );
 router.put(
   "/settings/communication/whatsapp",
   requirePermission("communication.settings", "settings.edit"),
   updateCommunicationWhatsAppSettings
+);
+
+router.get(
+  "/api-keys",
+  requirePermission("api_keys.view", "api_keys.manage"),
+  listApiKeys
+);
+router.post("/api-keys", requirePermission("api_keys.manage"), createApiKey);
+router.post(
+  "/api-keys/:id/rotate",
+  requirePermission("api_keys.manage"),
+  rotateApiKey
+);
+router.delete(
+  "/api-keys/:id",
+  requirePermission("api_keys.manage"),
+  revokeApiKey
 );
 
 router.get("/users", requirePermission("users.view"), listUsers);
@@ -328,15 +441,77 @@ router.get("/rbac/users/:id/permissions", requirePermission("users.manage_permis
 router.put("/rbac/users/:id/permissions", requirePermission("users.manage_permissions"), setUserPermissionOverrides);
 router.get("/rbac/audit", requirePermission("users.manage_permissions"), listPermissionAudit);
 
-router.get("/pops", requirePermission("pops.view"), listPops);
+// customers.view may list POPs for account filters (partners) without a POPs workspace.
+router.get("/pops", requirePermission("pops.view", "customers.view"), listPops);
 router.post("/pops", requirePermission("pops.create"), createPop);
 router.patch("/pops/:id", requirePermission("pops.edit"), updatePop);
 router.get("/pops/:id/olts", requirePermission("pops.view"), listPopOlts);
 router.post("/pops/:id/olts", requirePermission("pops.create"), createPopOlt);
 router.patch("/pops/:id/olts/:oltId", requirePermission("pops.edit"), updatePopOlt);
 router.delete("/pops/:id/olts/:oltId", requirePermission("pops.delete"), deletePopOlt);
+router.get(
+  "/cam-cards",
+  requirePermission("cam_cards.view", "pops.view"),
+  listCamCards
+);
+router.get(
+  "/pops/:id/cam-cards",
+  requirePermission("cam_cards.view", "pops.view"),
+  listPopCamCards
+);
+router.post(
+  "/pops/:id/cam-cards",
+  requirePermission("cam_cards.manage", "pops.edit"),
+  createCamCard
+);
+router.patch(
+  "/cam-cards/:id",
+  requirePermission("cam_cards.manage", "pops.edit"),
+  updateCamCard
+);
+router.delete(
+  "/cam-cards/:id",
+  requirePermission("cam_cards.manage", "pops.edit"),
+  deleteCamCard
+);
 
-router.get("/buildings", requirePermission("buildings.view"), listBuildings);
+router.get(
+  "/buildings/pipeline/assignees",
+  requirePermission("buildings.pipeline_edit"),
+  listBuildingPipelineAssignees
+);
+router.get(
+  "/buildings/pipeline",
+  requirePermission("buildings.pipeline_view"),
+  listBuildingPipeline
+);
+router.post(
+  "/buildings/pipeline",
+  requirePermission("buildings.pipeline_create"),
+  createBuildingPipelineLead
+);
+router.get(
+  "/buildings/pipeline/:id",
+  requirePermission("buildings.pipeline_view"),
+  getBuildingPipelineLead
+);
+router.patch(
+  "/buildings/pipeline/:id",
+  requirePermission("buildings.pipeline_edit"),
+  updateBuildingPipelineLead
+);
+router.post(
+  "/buildings/pipeline/:id/notes",
+  requirePermission("buildings.pipeline_edit"),
+  addBuildingPipelineNote
+);
+router.post(
+  "/buildings/pipeline/:id/onboard",
+  requirePermission("buildings.pipeline_edit"),
+  onboardBuildingPipelineLead
+);
+// customers.view may list buildings for account filters (partners) without a Buildings workspace.
+router.get("/buildings", requirePermission("buildings.view", "customers.view"), listBuildings);
 router.post("/buildings", requirePermission("buildings.create"), createBuilding);
 router.patch("/buildings/:id", requirePermission("buildings.edit"), updateBuilding);
 router.get("/buildings/:id/olts", requirePermission("buildings.view"), listBuildingOlts);
@@ -344,7 +519,8 @@ router.post("/buildings/:id/olts", requirePermission("buildings.create"), create
 router.patch("/buildings/:id/olts/:oltId", requirePermission("buildings.edit"), updateBuildingOlt);
 router.delete("/buildings/:id/olts/:oltId", requirePermission("buildings.delete"), deleteBuildingOlt);
 
-router.get("/package-catalog", requirePermission("packages.view"), getPackageCatalog);
+// customers.view may read the catalog for account package-category filters.
+router.get("/package-catalog", requirePermission("packages.view", "customers.view"), getPackageCatalog);
 router.get("/products", requirePermission("packages.view"), listProducts);
 router.post("/products", requirePermission("packages.create"), createProduct);
 router.patch("/products/:id", requirePermission("packages.edit"), updateProduct);
@@ -420,6 +596,7 @@ const {
   listTypes: listActionTypes,
   listAssignees: listActionAssignees,
   listActionItems,
+  listDueReminders,
   getActionItem,
   createActionItem,
   updateActionItem,
@@ -441,6 +618,7 @@ router.get(
   listActionAssignees
 );
 router.get("/action-items", requirePermission("action_items.view"), listActionItems);
+router.get("/action-items/due", listDueReminders);
 router.get("/action-items/:id", requirePermission("action_items.view"), getActionItem);
 router.post("/action-items", requirePermission("action_items.create"), createActionItem);
 router.patch("/action-items/:id", requirePermission("action_items.edit"), updateActionItem);
@@ -485,7 +663,14 @@ router.post(
   importCustomers
 );
 router.get("/customers", requirePermission("customers.view"), listCustomers);
+router.get("/pauses", requirePermission("customers.view"), listCurrentPauses);
+router.get("/pauses/history", requirePermission("customers.view"), listPauseHistory);
 router.get("/customers/notes", requirePermission("customers.view"), listCustomerNotes);
+router.get(
+  "/customers/notes/taggable-users",
+  requirePermission("customers.edit"),
+  listNoteTaggableUsers
+);
 router.get(
   "/customers/lookup",
   requirePermission("customers.view"),
@@ -497,10 +682,50 @@ router.get(
   requirePermission("customers.create"),
   previewShopCustomerNumber
 );
+router.get(
+  "/customers/ip-suggestions",
+  requirePermission("customers.create", "customers.edit"),
+  suggestCustomerIp
+);
+router.get(
+  "/customers/ip-check",
+  requirePermission("customers.create", "customers.edit"),
+  checkCustomerIp
+);
+router.post(
+  "/customers/confirm-advance-payment",
+  requirePermission("customers.create", "customers.edit"),
+  confirmAdvancePayment
+);
 router.post("/customers", requirePermission("customers.create"), createCustomer);
 router.post("/customers/refresh-batch", requirePermission("customers.view"), refreshCustomersBatch);
 router.patch("/customers/:id", requirePermission("customers.edit"), updateCustomer);
 router.patch("/customers/:id/notes", requirePermission("customers.edit"), updateCustomerNotes);
+router.get(
+  "/customers/:id/note-items",
+  requirePermission("customers.view"),
+  listCustomerNoteItems
+);
+router.post(
+  "/customers/:id/note-items",
+  requirePermission("customers.edit"),
+  createCustomerNoteItem
+);
+router.patch(
+  "/customers/:id/note-items/:noteId",
+  requirePermission("customers.edit"),
+  updateCustomerNoteItem
+);
+router.post(
+  "/customers/:id/note-items/:noteId/action",
+  requirePermission("customers.edit"),
+  actionCustomerNoteItem
+);
+router.delete(
+  "/customers/:id/note-items/:noteId",
+  requirePermission("customers.edit"),
+  deleteCustomerNoteItem
+);
 router.get(
   "/customers/:id/note-followup",
   requirePermission("customers.view"),
@@ -511,6 +736,16 @@ router.post("/customers/:id/convert-type", requirePermission("customers.edit"), 
 router.post("/customers/bulk-cancel", requirePermission("customers.cancel"), bulkCancelSubscriptions);
 router.post("/customers/bulk-create-on-tisp", requirePermission("customers.edit"), bulkCreateOnTisp);
 router.post("/customers/:id/create-on-tisp", requirePermission("customers.edit"), createOnTisp);
+router.post(
+  "/customers/bulk-create-on-media-server",
+  requirePermission("customers.edit"),
+  bulkCreateOnMediaServer
+);
+router.post(
+  "/customers/:id/create-on-media-server",
+  requirePermission("customers.edit"),
+  createOnMediaServer
+);
 router.get("/customers/:id/transactions", requirePermission("customers.financials"), getCustomerTransactions);
 router.get("/customers/:id/invoices", requirePermission("customers.financials"), getCustomerInvoices);
 router.get("/customers/:id/payments", requirePermission("customers.financials"), getCustomerPayments);
@@ -519,6 +754,11 @@ router.post(
   "/customers/:id/retry-billing-onboarding",
   requirePermission("customers.edit"),
   retryBillingOnboarding
+);
+router.post(
+  "/customers/:id/dismiss-former-tenant-prompt",
+  requirePermission("customers.edit"),
+  dismissFormerTenantPrompt
 );
 router.get("/customers/:id/upgrade-quote", requirePermission("customers.edit"), getUpgradeQuote);
 router.get("/customers/:id/downgrade-quote", requirePermission("customers.edit"), getDowngradeQuote);
@@ -534,6 +774,8 @@ router.post(
 );
 router.post("/customers/:id/switch-apartment", requirePermission("customers.edit"), switchApartment);
 router.post("/customers/:id/cancel", requirePermission("customers.cancel"), cancelSubscription);
+router.get("/customers/:id/reinstate-billing", requirePermission("customers.cancel"), previewReinstateBilling);
+router.post("/customers/:id/reinstate", requirePermission("customers.cancel"), reinstateSubscription);
 router.get("/olt/onu-list", requirePermission("customers.olt"), listOnus);
 router.get("/olt/onu-ability", requirePermission("customers.olt"), getOnuAbility);
 router.get("/customers/:id/olt-status", requirePermission("customers.olt"), getCustomerOltStatus);
@@ -559,27 +801,55 @@ router.get(
 );
 
 router.get("/leads/stats", requirePermission("leads.view"), getLeadStats);
-router.get("/leads/whatsapp-by-phone", requirePermission("leads.view"), getWhatsAppLeadByPhone);
+router.get(
+  "/leads/whatsapp-by-phone",
+  requirePermission("leads.view", ...COMMUNICATION_ACCESS),
+  getWhatsAppLeadByPhone
+);
 router.post("/leads", requirePermission("leads.create"), createManualLead);
 router.post("/leads/prospects", requirePermission("leads.create"), createProspect);
 router.post("/leads/email-prospects", requirePermission("leads.create"), createEmailProspect);
-router.post("/leads/whatsapp-send", requirePermission("leads.message"), sendWhatsAppToCustomer);
+router.post(
+  "/leads/whatsapp-send",
+  requirePermission("leads.message", ...COMMUNICATION_ACCESS),
+  sendWhatsAppToCustomer
+);
 router.post("/leads/email-send", requirePermission("leads.message"), sendLeadEmail);
 router.get("/leads", requirePermission("leads.view"), listLeads);
-router.get("/leads/:id", requirePermission("leads.view"), getLead);
+router.get(
+  "/leads/:id",
+  requirePermission("leads.view", ...COMMUNICATION_ACCESS),
+  getLead
+);
 router.patch("/leads/:id", requirePermission("leads.edit"), updateLead);
 router.post("/leads/:id/notes", requirePermission("leads.edit"), addLeadNote);
 router.post("/leads/:id/whatsapp-reply", requirePermission("leads.message"), sendWhatsAppReply);
 router.get("/leads/:id/email", requirePermission("leads.view"), listLeadEmailConversation);
 router.post("/leads/:id/email", requirePermission("leads.message"), sendLeadEmail);
 
-router.get("/communication/status", requirePermission("communication.view"), getChannelStatus);
+router.get("/communication/status", requirePermission(...COMMUNICATION_ACCESS), getChannelStatus);
 router.get(
   "/communication/email/:customerId",
-  requirePermission("communication.view"),
+  requirePermission(...COMMUNICATION_ACCESS),
   listCustomerEmailConversation
 );
-router.post("/communication/email", requirePermission("communication.send"), sendCustomerEmail);
+router.post("/communication/email", requirePermission(...COMMUNICATION_ACCESS), sendCustomerEmail);
+router.post(
+  "/communication/email-images",
+  requirePermission(...COMMUNICATION_ACCESS, "settings.edit", "leads.message"),
+  uploadEmailImage
+);
+router.get("/communication/email-templates", requirePermission(...COMMUNICATION_ACCESS), listEmailTemplates);
+router.post("/communication/email-templates", requirePermission(...COMMUNICATION_ACCESS), createEmailTemplate);
+router.put("/communication/email-templates/:id", requirePermission(...COMMUNICATION_ACCESS), updateEmailTemplate);
+router.post(
+  "/communication/email-templates/test",
+  requirePermission(...COMMUNICATION_ACCESS),
+  sendEmailTemplateTest
+);
+router.delete("/communication/email-templates/:id", requirePermission(...COMMUNICATION_ACCESS), deleteEmailTemplate);
+router.get("/communication/email-recipients", requirePermission(...COMMUNICATION_ACCESS), listEmailRecipients);
+router.post("/communication/email-bulk", requirePermission(...COMMUNICATION_ACCESS), sendBulkTemplateEmail);
 router.put(
   "/communication/email-settings",
   requirePermission("communication.settings"),
@@ -590,9 +860,14 @@ router.get("/iptv/status", requirePermission("iptv.view"), getIptvStatus);
 router.get("/iptv/settings", requirePermission("iptv.view", "iptv.settings"), getIptvSettings);
 router.put("/iptv/settings", requirePermission("iptv.settings"), updateIptvSettings);
 router.get("/iptv/channels", requirePermission("iptv.view"), listIptvChannels);
-router.get("/iptv/packages", requirePermission("iptv.view"), listIptvPackages);
+router.get(
+  "/iptv/packages",
+  requirePermission("iptv.view", "customers.edit"),
+  listIptvPackages
+);
 router.get("/iptv/users", requirePermission("iptv.view"), listIptvUsers);
 router.post("/iptv/simulate", requirePermission("iptv.operate"), simulateIptvCustomer);
+router.patch("/iptv/users/:id", requirePermission("iptv.operate"), updateIptvUser);
 router.post("/iptv/users/:id/disconnect", requirePermission("iptv.operate"), disconnectIptvUser);
 router.post("/iptv/users/:id/reconnect", requirePermission("iptv.operate"), reconnectIptvUser);
 

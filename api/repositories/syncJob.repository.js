@@ -109,15 +109,27 @@ async function getLatestSyncJob(integration) {
   return rows[0] || null;
 }
 
+const SYNC_JOB_LIST_COLUMNS = `id, integration, job_id, status, started_at, completed_at, duration_ms,
+  records_processed, records_created, records_updated, records_failed,
+  last_error, last_synced_at, correlation_id, created_at`;
+
 async function getRunningSyncJobs() {
   return query(
-    `SELECT * FROM sync_jobs WHERE status IN ('queued', 'running', 'retrying') ORDER BY started_at DESC`
+    `SELECT ${SYNC_JOB_LIST_COLUMNS}
+     FROM sync_jobs
+     WHERE status IN ('queued', 'running', 'retrying')
+     ORDER BY started_at DESC`
   );
 }
 
-async function listRecentSyncJobs({ integration = null, limit = 50 } = {}) {
+async function listRecentSyncJobs({
+  integration = null,
+  limit = 50,
+  includeMetadata = true,
+} = {}) {
   const params = [];
-  let sql = `SELECT * FROM sync_jobs`;
+  const columns = includeMetadata ? "*" : SYNC_JOB_LIST_COLUMNS;
+  let sql = `SELECT ${columns} FROM sync_jobs`;
   if (integration) {
     sql += ` WHERE integration = ?`;
     params.push(integration);
@@ -130,6 +142,60 @@ async function listRecentSyncJobs({ integration = null, limit = 50 } = {}) {
 async function getSyncJobById(id) {
   const rows = await query(`SELECT * FROM sync_jobs WHERE id = ? LIMIT 1`, [id]);
   return rows[0] || null;
+}
+
+function parseJobMetadata(value) {
+  if (value == null || value === "") return {};
+  if (typeof value === "object") return value;
+  try {
+    const parsed = JSON.parse(value);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+async function mergeSyncJobMetadata(id, patch = {}) {
+  const rows = await query(`SELECT metadata FROM sync_jobs WHERE id = ? LIMIT 1`, [id]);
+  const next = { ...parseJobMetadata(rows[0]?.metadata), ...patch };
+  await query(`UPDATE sync_jobs SET metadata = ? WHERE id = ?`, [JSON.stringify(next), id]);
+  return next;
+}
+
+async function listRecentSyncJobHeaders(limit = 400) {
+  return query(
+    `SELECT id, integration, status, started_at, completed_at, duration_ms,
+            records_processed, records_created, records_updated, records_failed,
+            last_error, created_at
+     FROM sync_jobs
+     ORDER BY id DESC
+     LIMIT ?`,
+    [Math.min(800, Math.max(1, limit))]
+  );
+}
+
+async function listSyncJobBoardMeta(ids) {
+  const unique = [...new Set(ids.map((id) => Number(id)).filter((id) => Number.isFinite(id)))];
+  if (!unique.length) return [];
+  const placeholders = unique.map(() => "?").join(",");
+  return query(
+    `SELECT id,
+            JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.runDate')) AS meta_run_date,
+            JSON_EXTRACT(metadata, '$.skipped') AS meta_skipped,
+            JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.triggeredBy')) AS meta_triggered_by,
+            JSON_EXTRACT(metadata, '$.catchUp') AS meta_catch_up,
+            JSON_EXTRACT(metadata, '$.linesOmitted') AS meta_lines_omitted,
+            JSON_EXTRACT(metadata, '$.outcomesOmitted') AS meta_outcomes_omitted,
+            JSON_EXTRACT(metadata, '$.scanned') AS meta_scanned,
+            JSON_EXTRACT(metadata, '$.aligned') AS meta_aligned,
+            JSON_EXTRACT(metadata, '$.disconnected') AS meta_disconnected,
+            JSON_EXTRACT(metadata, '$.skippedCount') AS meta_skipped_count,
+            JSON_EXTRACT(metadata, '$.skippedCustomers') AS meta_skipped_customers,
+            JSON_EXTRACT(metadata, '$.failed') AS meta_failed
+     FROM sync_jobs
+     WHERE id IN (${placeholders})`,
+    unique
+  );
 }
 
 function mapSyncJobRow(row) {
@@ -166,4 +232,8 @@ module.exports = {
   listRecentSyncJobs,
   getSyncJobById,
   mapSyncJobRow,
+  parseJobMetadata,
+  mergeSyncJobMetadata,
+  listRecentSyncJobHeaders,
+  listSyncJobBoardMeta,
 };

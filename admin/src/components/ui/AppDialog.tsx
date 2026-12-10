@@ -1,7 +1,9 @@
 import { Dialog, IconButton, Portal, type DialogRootProps } from "@chakra-ui/react";
 import type { ReactNode } from "react";
 import { FiX } from "react-icons/fi";
+import { useLocation } from "react-router-dom";
 import { MODAL_Z_INDEX } from "./ModalShell";
+import { useScreenActive } from "../../lib/screenActivity";
 
 export const APP_DIALOG_Z_INDEX = 1700;
 /** Stacked above ModalShell when a dialog opens inside another modal. */
@@ -16,6 +18,8 @@ type Props = {
   nearFullScreen?: boolean;
   zIndex?: number;
   showCloseButton?: boolean;
+  /** Stable id so a reload restores this record's fields, not another record's. */
+  draftScope?: string;
 } & Omit<
   DialogRootProps,
   "open" | "onOpenChange" | "children" | "closeOnInteractOutside"
@@ -29,19 +33,30 @@ export function AppDialog({
   nearFullScreen = false,
   zIndex = APP_DIALOG_Z_INDEX,
   showCloseButton = true,
+  draftScope,
   ...rootProps
 }: Props) {
+  const screenActive = useScreenActive();
+  const { pathname } = useLocation();
+  const visible = open && screenActive;
+
   function requestClose() {
+    if (!screenActive) return;
     onOpenChange?.({ open: false });
   }
 
   return (
     <Dialog.Root
-      open={open}
-      onOpenChange={onOpenChange}
+      {...rootProps}
+      open={visible}
+      onOpenChange={(details) => {
+        // Hiding a dialog while its screen is in the background is not a cancel.
+        if (!screenActive) return;
+        onOpenChange?.(details);
+      }}
       closeOnInteractOutside={false}
       lazyMount={false}
-      {...rootProps}
+      unmountOnExit={!open}
     >
       <Portal>
         <Dialog.Backdrop
@@ -65,6 +80,8 @@ export function AppDialog({
           overflow="hidden"
         >
           <Dialog.Content
+            data-draft-page={pathname}
+            data-draft-scope={draftScope}
             borderRadius={nearFullScreen ? "xl" : { base: 0, sm: "xl" }}
             m={0}
             w="full"

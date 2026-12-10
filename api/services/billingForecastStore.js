@@ -1,6 +1,11 @@
 const { query } = require("../config/db");
 const { computeRecurringStartDate } = require("../utils/zohoRecurrence");
 const { unitWeight } = require("../utils/b2bDocumentAttribution");
+const {
+  dstvCustomerSql,
+  currentPartnerCustomerScope,
+} = require("../rbac/partnerAccess");
+const { buildingDstvPartnerAmount } = require("../utils/dstvPartnerAmount");
 
 const MONTH_NAMES = [
   "January",
@@ -40,9 +45,27 @@ function dateOnly(value) {
 }
 
 function addDaysIso(dateStr, days) {
-  const d = new Date(`${dateStr}T12:00:00`);
-  d.setDate(d.getDate() + days);
-  return d.toISOString().slice(0, 10);
+  const [y, m, d] = String(dateStr).slice(0, 10).split("-").map(Number);
+  const dt = new Date(Date.UTC(y, (m || 1) - 1, d || 1));
+  dt.setUTCDate(dt.getUTCDate() + (Number(days) || 0));
+  return dt.toISOString().slice(0, 10);
+}
+
+function isB2bForecastItem(item) {
+  const type = String(item?.customerType || item?.customer_type || "")
+    .trim()
+    .toUpperCase();
+  if (type === "B2B") return true;
+  const source = String(item?.source || "").trim().toLowerCase();
+  return source === "b2b" || source.startsWith("b2b_") || source.includes("b2b");
+}
+
+function forecastSourceLabel(source) {
+  const s = String(source || "").toLowerCase();
+  if (s === "trial") return "Trial first invoice";
+  if (s === "b2b_recurring" || s === "b2b") return "B2B agency recurring";
+  if (s === "b2b_cadence") return "B2B last-invoice cadence";
+  return "Recurring";
 }
 
 function monthYearLabel(isoDate) {
@@ -99,13 +122,21 @@ function firstOccurrenceInWindow(
   return null;
 }
 
+function useDstvPartnerForecastAmounts() {
+  return currentPartnerCustomerScope() === "dstv";
+}
+
 function mapForecastRow(row, extras = {}) {
   const scheduledDate = dateOnly(row.scheduled_date);
   const customerType = String(row.customer_type || extras.customerType || "C2B").toUpperCase();
-  const expectedAmount =
-    extras.expectedAmount != null
-      ? roundMoney(extras.expectedAmount)
-      : roundMoney(row.package_price);
+  let expectedAmount;
+  if (useDstvPartnerForecastAmounts()) {
+    expectedAmount = roundMoney(buildingDstvPartnerAmount(row));
+  } else if (extras.expectedAmount != null) {
+    expectedAmount = roundMoney(extras.expectedAmount);
+  } else {
+    expectedAmount = roundMoney(row.package_price);
+  }
   return {
     customerId: Number(row.customer_id),
     customerNumber: row.customer_number,
@@ -122,6 +153,8 @@ function mapForecastRow(row, extras = {}) {
 }
 
 async function loadB2bForecastItems(windowStart, windowEnd) {
+  const dstvCustomers = dstvCustomerSql("c");
+  const partnerRates = useDstvPartnerForecastAmounts();
   const [houses, agencyRecurring, lastInvoices] = await Promise.all([
     query(
       `SELECT
@@ -129,6 +162,7 @@ async function loadB2bForecastItems(windowStart, windowEnd) {
          c.customer_number,
          CONCAT(c.first_name, ' ', c.last_name) AS customer_name,
          b.name AS building_name,
+         b.dstv_partner_amount,
          a.name AS agency_name,
          c.agency_id,
          c.package_price,
@@ -143,7 +177,10 @@ async function loadB2bForecastItems(windowStart, windowEnd) {
        LEFT JOIN agencies a ON a.id = c.agency_id
        WHERE c.status = 'active'
          AND c.customer_type = 'B2B'
-         AND COALESCE(c.package_price, 0) > 0
+         AND (
+           ${partnerRates ? "1=1" : "COALESCE(c.package_price, 0) > 0"}
+         )
+         ${dstvCustomers}
        ORDER BY c.customer_number ASC
        LIMIT 15000`
     ),
@@ -209,10 +246,12 @@ async function loadB2bForecastItems(windowStart, windowEnd) {
     const agencyId = Number(house.agency_id);
     const freq = house.payment_frequency || "monthly";
     const customDays = house.custom_period_days;
-    const amount = unitWeight({
-      package_price: house.package_price,
-      discount_percent: house.discount_percent,
-    });
+    const amount = partnerRates
+      ? buildingDstvPartnerAmount(house)
+      : unitWeight({
+          package_price: house.package_price,
+          discount_percent: house.discount_percent,
+        });
     if (!(amount > 0)) continue;
 
     let scheduled = null;
@@ -276,9 +315,19 @@ async function loadB2bForecastItems(windowStart, windowEnd) {
  * Invoices expected to go out in the next N days (Zoho recurring + trial first invoices + B2B houses).
  * Uses DB snapshots — scales with customer count via indexed date filters.
  */
-async function getUpcomingInvoiceForecast({ days = 7, startDate } = {}) {
+async function getUpcomingInvoiceForecast({
+  days = 7,
+  startDate,
+  endDate,
+  includeB2b = true,
+} = {}) {
   const windowStart = startDate || ymdLocal();
-  const windowEnd = addDaysIso(windowStart, days);
+  let windowEnd = String(endDate || "").trim().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(windowEnd)) {
+    windowEnd = addDaysIso(windowStart, days);
+  }
+  if (windowEnd < windowStart) windowEnd = windowStart;
+  const dstvCustomers = dstvCustomerSql("c");
 
   const [recurringRows, trialRows, b2bItems] = await Promise.all([
     query(
@@ -287,6 +336,7 @@ async function getUpcomingInvoiceForecast({ days = 7, startDate } = {}) {
          c.customer_number,
          CONCAT(c.first_name, ' ', c.last_name) AS customer_name,
          b.name AS building_name,
+         b.dstv_partner_amount,
          c.package_price,
          c.payment_frequency,
          c.customer_type,
@@ -300,6 +350,7 @@ async function getUpcomingInvoiceForecast({ days = 7, startDate } = {}) {
          AND LOWER(COALESCE(zri.status, '')) IN ('active', 'live')
          AND zri.next_invoice_date >= ?
          AND zri.next_invoice_date <= ?
+         ${dstvCustomers}
        ORDER BY zri.next_invoice_date ASC, c.customer_number ASC`,
       [windowStart, windowEnd]
     ),
@@ -309,6 +360,7 @@ async function getUpcomingInvoiceForecast({ days = 7, startDate } = {}) {
          c.customer_number,
          CONCAT(c.first_name, ' ', c.last_name) AS customer_name,
          b.name AS building_name,
+         b.dstv_partner_amount,
          c.package_price,
          c.payment_frequency,
          c.customer_type,
@@ -322,6 +374,7 @@ async function getUpcomingInvoiceForecast({ days = 7, startDate } = {}) {
          AND c.trial_ends_at IS NOT NULL
          AND c.trial_ends_at >= ?
          AND c.trial_ends_at <= ?
+         ${dstvCustomers}
          AND NOT EXISTS (
            SELECT 1 FROM zoho_recurring_invoices zri
            WHERE zri.customer_id = c.id
@@ -332,14 +385,16 @@ async function getUpcomingInvoiceForecast({ days = 7, startDate } = {}) {
        ORDER BY c.trial_ends_at ASC, c.customer_number ASC`,
       [windowStart, windowEnd, windowStart, windowEnd]
     ),
-    loadB2bForecastItems(windowStart, windowEnd),
+    includeB2b ? loadB2bForecastItems(windowStart, windowEnd) : Promise.resolve([]),
   ]);
 
   const items = [
     ...recurringRows.map((row) => mapForecastRow(row, { customerType: "C2B" })),
     ...trialRows.map((row) => mapForecastRow(row, { customerType: "C2B" })),
-    ...b2bItems,
-  ].sort((a, b) => {
+    ...(includeB2b ? b2bItems : []),
+  ]
+    .filter((item) => includeB2b || !isB2bForecastItem(item))
+    .sort((a, b) => {
     const byDate = String(a.scheduledDate).localeCompare(String(b.scheduledDate));
     if (byDate) return byDate;
     return String(a.customerNumber).localeCompare(String(b.customerNumber));
@@ -365,4 +420,6 @@ module.exports = {
   windowMonthLabel,
   monthYearLabel,
   firstOccurrenceInWindow,
+  isB2bForecastItem,
+  forecastSourceLabel,
 };

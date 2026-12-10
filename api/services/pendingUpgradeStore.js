@@ -174,6 +174,7 @@ async function completePendingUpgrade(pendingId) {
     );
   }
 
+  const beforeCategoryCode = customer.category_code || null;
   await store.changeCustomerProduct(
     pending.customerId,
     pending.targetProductId,
@@ -183,10 +184,12 @@ async function completePendingUpgrade(pendingId) {
   const ctx = await store.getCustomerContext(pending.customerId);
   let tispError = null;
   let zohoError = null;
+  let iptvError = null;
   try {
     const {
       pushCustomerToTisp,
       runZohoSyncForCustomer,
+      syncCustomerMediaServerForPackageChange,
     } = require("../controllers/customers.controller");
     try {
       await pushCustomerToTisp(ctx, { skipCooldown: true });
@@ -200,8 +203,32 @@ async function completePendingUpgrade(pendingId) {
       if (zoho && zoho.ok === false) {
         zohoError = zoho.error || "Zoho sync failed";
       }
+      // B2B customers skip personal Zoho sync — refresh the agency recurring
+      // profile so the new package price is on the next invoice.
+      if (ctx.customer_type === "B2B" && ctx.agency_id) {
+        try {
+          const { refreshAgencyRecurring } = require("./agencyZohoBilling");
+          const agencyZoho = await refreshAgencyRecurring(ctx.agency_id);
+          if (agencyZoho && agencyZoho.ok === false) {
+            zohoError = agencyZoho.error || "Agency recurring refresh failed";
+          }
+        } catch (agencyErr) {
+          zohoError = agencyErr.message || "Agency recurring refresh failed";
+        }
+      }
     } catch (e) {
       zohoError = e.message;
+    }
+    try {
+      const iptv = await syncCustomerMediaServerForPackageChange(
+        pending.customerId,
+        { beforeCategoryCode }
+      );
+      if (iptv && iptv.ok === false && !iptv.skipped) {
+        iptvError = iptv.error || "Media server sync failed";
+      }
+    } catch (e) {
+      iptvError = e.message;
     }
   } catch (e) {
     tispError = e.message;
@@ -221,9 +248,9 @@ async function completePendingUpgrade(pendingId) {
       title: "Upgrade completed after payment",
       message: `${customerRow?.customerNumber}: ${currentMbps} → ${pending.targetProductMbps} Mbps${
         zohoError ? ` · Zoho: ${zohoError}` : ""
-      }`,
+      }${iptvError ? ` · IPTV: ${iptvError}` : ""}`,
       source: "tisp",
-      status: tispError || zohoError ? "failed" : "success",
+      status: tispError || zohoError || iptvError ? "failed" : "success",
       customerRef: customerRow?.customerNumber,
       amount: pending.topUpAmount,
       referenceId: pending.zohoInvoiceId || pending.mpesaCheckoutRequestId,

@@ -1,5 +1,5 @@
 import { Box, Button, Flex, Text } from "@chakra-ui/react";
-import { FiEdit2, FiPackage, FiTrash2 } from "react-icons/fi";
+import { FiEdit2, FiPackage, FiTrash2, FiUsers } from "react-icons/fi";
 import { formatCurrency, splitVatInclusive, type Product } from "../../lib/api";
 import { formatTitleCase } from "../../lib/formatText";
 import { EntityExpandShell, StatusPill } from "../module/EntityExpandShell";
@@ -10,6 +10,7 @@ type Props = {
   onDelete?: (product: Product) => void;
   canEdit?: boolean;
   deleting?: boolean;
+  onViewCustomers?: (product: Product) => void;
 };
 
 function periodPriceLabel(frequency: Product["paymentFrequency"]) {
@@ -29,6 +30,7 @@ export function ProductExpandPanel({
   onDelete,
   canEdit = true,
   deleting = false,
+  onViewCustomers,
 }: Props) {
   const { exclVat, vat } = splitVatInclusive(product.price);
   const extraBandwidth = Number(product.extraBandwidth || 0);
@@ -72,13 +74,21 @@ export function ProductExpandPanel({
           : ""
       } · ${formatTitleCase(product.paymentFrequency)}`}
       value={
-        canEdit ? (
+        canEdit || onViewCustomers ? (
           <Flex gap={2} flexWrap="wrap">
-            <Button size="sm" variant="outline" onClick={() => onEdit(product)}>
-              <FiEdit2 />
-              Edit
-            </Button>
-            {onDelete ? (
+            {onViewCustomers ? (
+              <Button size="sm" variant="outline" onClick={() => onViewCustomers(product)}>
+                <FiUsers />
+                Customers
+              </Button>
+            ) : null}
+            {canEdit ? (
+              <Button size="sm" variant="outline" onClick={() => onEdit(product)}>
+                <FiEdit2 />
+                Edit
+              </Button>
+            ) : null}
+            {canEdit && onDelete ? (
               <Button
                 size="sm"
                 variant="outline"

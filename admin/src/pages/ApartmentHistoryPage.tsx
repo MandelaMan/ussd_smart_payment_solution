@@ -1,5 +1,6 @@
 import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import { useDebouncedValue } from "../hooks/useDebouncedValue";
+import { DeferredSearchInput, useSearchQuery } from "../components/ui/DeferredSearchInput";
 import { mergeInfinitePage, useMobileViewport } from "../hooks/useMobileViewport";
 import { useTableSort } from "../hooks/useTableSort";
 import {
@@ -107,9 +108,7 @@ export function ApartmentHistoryPage() {
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState("");
-  const [searchInput, setSearchInput] = useState("");
-  const [search, setSearch] = useState("");
-  const debouncedSearchInput = useDebouncedValue(searchInput);
+  const { query: search, commit: commitSearch } = useSearchQuery();
   const [buildingId, setBuildingId] = useState("");
   const [apartmentInput, setApartmentInput] = useState("");
   const [apartmentNumber, setApartmentNumber] = useState("");
@@ -117,6 +116,11 @@ export function ApartmentHistoryPage() {
   const [currentOnly, setCurrentOnly] = useState("");
   const [page, setPage] = useState(1);
   const [expanded, setExpanded] = useState<number | null>(null);
+  const applySearch = (next: string) => {
+    if (!commitSearch(next)) return;
+    setPage(1);
+    setExpanded(null);
+  };
   const [unitTimeline, setUnitTimeline] = useState<ApartmentHistoryEntry[]>([]);
   const [unitTimelineLoading, setUnitTimelineLoading] = useState(false);
   const [exporting, setExporting] = useState(false);
@@ -189,14 +193,12 @@ export function ApartmentHistoryPage() {
   }
 
   useEffect(() => {
-    const nextSearch = debouncedSearchInput.trim();
     const nextApartment = debouncedApartmentInput.trim().toUpperCase();
-    if (nextSearch === search && nextApartment === apartmentNumber) return;
-    setSearch(nextSearch);
+    if (nextApartment === apartmentNumber) return;
     setApartmentNumber(nextApartment);
     setPage(1);
     setExpanded(null);
-  }, [debouncedSearchInput, debouncedApartmentInput, search, apartmentNumber]);
+  }, [debouncedApartmentInput, apartmentNumber]);
 
   useEffect(() => {
     load();
@@ -373,8 +375,8 @@ export function ApartmentHistoryPage() {
             </Button>
           </>
         }
-        searchValue={searchInput}
-        onSearchChange={setSearchInput}
+        searchValue={search}
+        onSearchChange={applySearch}
         searchPlaceholder="Tenant, customer #, apartment…"
         chips={[
           { key: "all", label: "All", active: currentOnly === "", onClick: () => { setCurrentOnly(""); setPage(1); setExpanded(null); } },
@@ -416,11 +418,11 @@ export function ApartmentHistoryPage() {
 
             <FilterToolbar embedded>
           <FilterField label="Search" flex={FILTER_FLEX.search} minW={0} hideOnMobile>
-            <Input
+            <DeferredSearchInput
               size="sm"
               placeholder="Tenant, customer #, apartment…"
-              value={searchInput}
-              onChange={(e) => setSearchInput(e.target.value)}
+              value={search}
+              onChange={applySearch}
               borderRadius="md"
             />
           </FilterField>

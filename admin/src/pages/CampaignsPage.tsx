@@ -28,6 +28,7 @@ import { DateField } from "../components/ui/DateField";
 import { SelectField } from "../components/ui/SelectField";
 import { PAGE_STACK_GAP, PageErrorBanner, PageHeader } from "../components/ui/pageLayout";
 import { SettingsPanelSkeleton } from "../components/PageSkeletons";
+import { ModuleReportsButton } from "../components/module/ModuleReportsButton";
 import { MetricCard } from "../components/MetricCard";
 import { BRAND } from "../theme";
 import {
@@ -436,6 +437,7 @@ export function CampaignsPage() {
         title="Campaigns"
         actions={
           <Flex gap={2}>
+            <ModuleReportsButton moduleKey="campaigns" />
             <Button
               size="sm"
               variant="outline"
@@ -609,6 +611,7 @@ export function CampaignsPage() {
         open={dialogOpen}
         onOpenChange={(d) => setDialogOpen(d.open)}
         maxW="lg"
+        draftScope={draft.id ? `campaign:${draft.id}` : "new-campaign"}
       >
         <Dialog.Header pr={12}>
           <Dialog.Title>

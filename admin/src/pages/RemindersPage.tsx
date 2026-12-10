@@ -22,6 +22,7 @@ import { PaginationBar } from "../components/ui/PaginationBar";
 import { PAGE_STACK_GAP, PageErrorBanner, PageHeader } from "../components/ui/pageLayout";
 import { SettingsPanelSkeleton } from "../components/PageSkeletons";
 import { FilterField } from "../components/module/FilterField";
+import { ModuleReportsButton } from "../components/module/ModuleReportsButton";
 import { FILTER_FLEX, FilterToolbar } from "../components/ui/FilterToolbar";
 import { FILTER_CONTROL_HEIGHT } from "../theme";
 import { CreateActionDialog } from "../components/reminders/CreateActionDialog";
@@ -142,9 +143,9 @@ export function RemindersPage() {
     <Stack gap={PAGE_STACK_GAP}>
       <PageHeader
         title="Reminders"
-        description="Action items for move-outs, collections, faults, and other follow-ups. Tagged users get a notification bubble."
         actions={
           <Flex gap={2} wrap="wrap">
+            <ModuleReportsButton moduleKey="action_items" />
             <Button size="sm" variant="outline" onClick={() => void load(pagination.page)}>
               <FiRefreshCw />
               Refresh

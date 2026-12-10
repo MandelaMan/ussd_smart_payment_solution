@@ -39,15 +39,15 @@ export function validateIpForBuilding(
   }
 
   if (!rules.prefixes.length) {
-    return { ok: false, error: `${building.name} has no IP prefixes configured` };
+    return { ok: false, error: `${building.name} has no IP range set up` };
   }
 
   if (!prefix || !rules.prefixes.includes(prefix)) {
-    return { ok: false, error: "Select a valid IP prefix for this building" };
+    return { ok: false, error: "Choose an address range for this building" };
   }
 
   if (!isValidLastOctet(lastOctet)) {
-    return { ok: false, error: "Enter the last octet (1–254)" };
+    return { ok: false, error: "Enter the last number of the address (1–254)" };
   }
 
   return { ok: true, ip: buildIpAddress(prefix, lastOctet) };
@@ -59,4 +59,15 @@ export function ipRulesHint(building: Building | undefined) {
   if (rules.ipSetup === "PPOE") return "PPOE building — no static IP needed";
   if (!rules.prefixes.length) return "No IP prefixes configured";
   return rules.prefixes.map((p) => `${p}x`).join(" or ");
+}
+
+/** Table/detail IP cell: show PPOE for PPOE POPs with no static IP (not an empty dash). */
+export function formatCustomerIpDisplay(
+  ipAddress: string | null | undefined,
+  ipSetup: string | null | undefined
+): string {
+  const ip = String(ipAddress || "").trim();
+  if (ip) return ip;
+  if (String(ipSetup || "").toUpperCase() === "PPOE") return "PPOE";
+  return "";
 }

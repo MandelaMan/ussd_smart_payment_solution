@@ -89,11 +89,6 @@ function resolveAlertLevel(used, env) {
 
 async function getZohoApiUsageReport() {
   const env = loadEnv();
-  const used = await getUsedCount();
-  const hourly = await getHourlyUsage();
-  const remaining = Math.max(0, env.ZOHO_DAILY_API_LIMIT - used);
-  const alert = resolveAlertLevel(used, env);
-
   const modules = [
     "zoho-contacts",
     "invoices",
@@ -106,18 +101,17 @@ async function getZohoApiUsageReport() {
     "webhook",
     "interactive",
   ];
-
-  const byModule = {};
-  for (const mod of modules) {
-    byModule[mod] = await getModuleUsageDay(mod);
-  }
-
-  const bySource = {
-    scheduled: await getSourceUsageDay("scheduled"),
-    webhook: await getSourceUsageDay("webhook"),
-    manual: await getSourceUsageDay("manual"),
-    interactive: await getSourceUsageDay("interactive"),
-  };
+  const sources = ["scheduled", "webhook", "manual", "interactive"];
+  const [used, hourly, moduleCounts, sourceCounts] = await Promise.all([
+    getUsedCount(),
+    getHourlyUsage(),
+    Promise.all(modules.map((mod) => getModuleUsageDay(mod))),
+    Promise.all(sources.map((source) => getSourceUsageDay(source))),
+  ]);
+  const remaining = Math.max(0, env.ZOHO_DAILY_API_LIMIT - used);
+  const alert = resolveAlertLevel(used, env);
+  const byModule = Object.fromEntries(modules.map((mod, index) => [mod, moduleCounts[index]]));
+  const bySource = Object.fromEntries(sources.map((source, index) => [source, sourceCounts[index]]));
 
   return {
     day: todayKey(),

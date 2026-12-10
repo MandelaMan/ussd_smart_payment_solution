@@ -83,7 +83,7 @@ export function AppUpdateBanner() {
   return (
     <Box
       position="fixed"
-      top={0}
+      top="calc(var(--app-top, 0px) + var(--app-safe-top, 0px))"
       left={0}
       right={0}
       zIndex={10000}

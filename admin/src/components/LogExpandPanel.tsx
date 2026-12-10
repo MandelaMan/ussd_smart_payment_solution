@@ -1,6 +1,7 @@
+import { useEffect, useState } from "react";
 import { Box, Grid, Text } from "@chakra-ui/react";
 import type { ReactNode } from "react";
-import { formatDateTime, type ApiCallLog } from "../lib/api";
+import { api, formatDateTime, type ApiCallLog } from "../lib/api";
 
 function JsonBlock({ value, compact = false }: { value: unknown; compact?: boolean }) {
   let text = "—";
@@ -48,6 +49,41 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
 }
 
 export function LogExpandPanel({ log }: { log: ApiCallLog }) {
+  const payloadsIncluded = log.requestPayload !== undefined || log.responsePayload !== undefined;
+  const [payloads, setPayloads] = useState<Pick<ApiCallLog, "requestPayload" | "responsePayload"> | null>(
+    payloadsIncluded
+      ? { requestPayload: log.requestPayload, responsePayload: log.responsePayload }
+      : null
+  );
+  const [payloadError, setPayloadError] = useState("");
+
+  useEffect(() => {
+    if (log.requestPayload !== undefined || log.responsePayload !== undefined) {
+      setPayloads({ requestPayload: log.requestPayload, responsePayload: log.responsePayload });
+      setPayloadError("");
+      return;
+    }
+    let alive = true;
+    setPayloads(null);
+    setPayloadError("");
+    void api
+      .getLog(log.id)
+      .then((res) => {
+        if (!alive) return;
+        setPayloads({
+          requestPayload: res.log.requestPayload,
+          responsePayload: res.log.responsePayload,
+        });
+      })
+      .catch((err) => {
+        if (!alive) return;
+        setPayloadError(err instanceof Error ? err.message : "Could not load this log");
+      });
+    return () => {
+      alive = false;
+    };
+  }, [log]);
+
   return (
     <Box bg="bg.subtle" borderRadius="md" p={{ base: 2, md: 4 }} w="full">
       <Grid
@@ -80,19 +116,35 @@ export function LogExpandPanel({ log }: { log: ApiCallLog }) {
           <Text fontSize="xs" fontWeight="semibold" color="fg.muted" mb={1}>
             Request payload
           </Text>
-          <JsonBlock
-            value={log.requestPayload}
-            compact={log.service === "tisp"}
-          />
+          {payloadError ? (
+            <Text fontSize="sm" color="red.600">
+              {payloadError}
+            </Text>
+          ) : payloads ? (
+            <JsonBlock
+              value={payloads.requestPayload}
+              compact={log.service === "tisp"}
+            />
+          ) : (
+            <Text fontSize="sm" color="fg.muted">
+              Loading request…
+            </Text>
+          )}
         </Box>
         <Box minW={0}>
           <Text fontSize="xs" fontWeight="semibold" color="fg.muted" mb={1}>
             Response
           </Text>
-          <JsonBlock
-            value={log.responsePayload}
-            compact={log.service === "tisp"}
-          />
+          {payloads ? (
+            <JsonBlock
+              value={payloads.responsePayload}
+              compact={log.service === "tisp"}
+            />
+          ) : payloadError ? null : (
+            <Text fontSize="sm" color="fg.muted">
+              Loading response…
+            </Text>
+          )}
         </Box>
       </Grid>
     </Box>

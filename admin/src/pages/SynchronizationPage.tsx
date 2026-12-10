@@ -31,7 +31,14 @@ const ZOHO_MODULE_KEYS = new Set([
   "zoho-credit-notes",
 ]);
 
-const OTHER_MODULE_ORDER = ["customers", "payments", "reconciliation", "products"];
+const OTHER_MODULE_ORDER = [
+  "customers",
+  "payments",
+  "reconciliation",
+  "products",
+  "overdue-tisp",
+  "auto-resume-pause",
+];
 
 function formatDuration(ms: number | null | undefined) {
   if (ms == null) return "—";

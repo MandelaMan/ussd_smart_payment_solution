@@ -1,3 +1,7 @@
+const moment = require("moment-timezone");
+const { DEFAULT_TZ } = require("./billingPeriod");
+const { toCalendarDate } = require("./overdueTispDueDate");
+
 const SUBSCRIPTION_STATUSES = [
   "Active",
   "Suspended",
@@ -126,12 +130,41 @@ function isIndefinitePauseStatus(value) {
  * moves the due date, so TISP often still reports Active. A dated or indefinite
  * pause must survive that refresh until someone resumes or restarts.
  */
-function subscriptionStatusAfterTispRefresh(localStatus, tispStatus) {
+function subscriptionStatusAfterTispRefresh(localStatus, tispStatus, options = {}) {
   const local = normalizeSubscriptionStatus(localStatus);
   if (local === INDEFINITE_PAUSE_STATUS || local === "Paused") return local;
+
+  // TISP often keeps reporting Active after DueDate has passed. A due date
+  // on or before today means the customer is no longer connected.
+  const due = toCalendarDate(options.dueDate);
+  const today =
+    toCalendarDate(options.today) || moment.tz(DEFAULT_TZ).format("YYYY-MM-DD");
+  if (due && today && due <= today) return "Suspended";
+
   const raw = String(tispStatus ?? "").trim();
   if (!raw) return "Active";
   return normalizeSubscriptionStatus(raw);
+}
+
+/**
+ * Status to show and store for a customer already in our database.
+ * A past due date cuts an Active service. A blank stored status stays
+ * Suspended — it must not be promoted to Active just because TISP is quiet.
+ */
+function subscriptionStatusForDisplay(storedStatus, dueDate, options = {}) {
+  const local = normalizeSubscriptionStatus(storedStatus);
+  if (
+    local === "Cancelled" ||
+    local === "Paused" ||
+    local === INDEFINITE_PAUSE_STATUS
+  ) {
+    return local;
+  }
+  const reported = String(storedStatus ?? "").trim() ? storedStatus : local;
+  return subscriptionStatusAfterTispRefresh(local, reported, {
+    dueDate,
+    today: options.today,
+  });
 }
 
 module.exports = {
@@ -140,5 +173,6 @@ module.exports = {
   normalizeSubscriptionStatus,
   isIndefinitePauseStatus,
   subscriptionStatusAfterTispRefresh,
+  subscriptionStatusForDisplay,
   subscriptionStatusFilterClause,
 };

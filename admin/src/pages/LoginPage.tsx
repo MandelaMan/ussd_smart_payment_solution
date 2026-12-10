@@ -44,24 +44,29 @@ type LoginHeroStats = {
   customerBars: number[];
 };
 
-const EMPTY_HERO_STATS: LoginHeroStats = {
-  transactions: "—",
-  successRate: "—",
-  returning: "—",
-  activeCustomers: "—",
-  returningPayers: "—",
-  transactionBars: [],
-  customerBars: [],
-};
-
 function formatCount(n: number) {
   return n.toLocaleString("en-KE");
 }
 
-function toBarPercents(values: number[]): number[] {
-  if (!values.length) return [];
-  const max = Math.max(...values, 1);
-  return values.map((v) => Math.max(12, Math.round((v / max) * 100)));
+function randInt(min: number, max: number) {
+  return min + Math.floor(Math.random() * (max - min + 1));
+}
+
+/** Decorative login figures. They are not live counts. */
+function buildShowcaseStats(): LoginHeroStats {
+  const transactions = randInt(48620, 428750);
+  const customers = randInt(12480, 96840);
+  const returning = randInt(Math.round(customers * 0.28), Math.round(customers * 0.67));
+  const success = randInt(91, 99);
+  return {
+    transactions: formatCount(transactions),
+    successRate: `${success}%`,
+    returning: formatCount(returning),
+    activeCustomers: formatCount(customers),
+    returningPayers: formatCount(returning),
+    transactionBars: Array.from({ length: 12 }, () => randInt(22, 96)),
+    customerBars: Array.from({ length: 12 }, () => randInt(18, 94)),
+  };
 }
 
 const loginInputProps = {
@@ -577,6 +582,21 @@ function DesktopCustomerCard({
   );
 }
 
+function TextWithLink({ text, url }: { text: string; url: string }) {
+  const target = url || text.match(/https?:\/\/\S+/)?.[0] || "";
+  if (!target || !text.includes(target)) return <>{text}</>;
+  const start = text.indexOf(target);
+  return (
+    <>
+      {text.slice(0, start)}
+      <a href={target} style={{ color: "inherit", fontWeight: 600, textDecoration: "underline" }}>
+        {target}
+      </a>
+      {text.slice(start + target.length)}
+    </>
+  );
+}
+
 export function LoginPage() {
   const { user, loading, login } = useAuth();
   const location = useLocation();
@@ -593,7 +613,9 @@ export function LoginPage() {
   const [submitting, setSubmitting] = useState(false);
   const [mode, setMode] = useState<"login" | "recover">("login");
   const [recoverSent, setRecoverSent] = useState(false);
-  const [heroStats, setHeroStats] = useState<LoginHeroStats>(EMPTY_HERO_STATS);
+  const [heroStats] = useState<LoginHeroStats>(() => buildShowcaseStats());
+  const [loginNotice, setLoginNotice] = useState("");
+  const [productionLoginUrl, setProductionLoginUrl] = useState("");
 
   useEffect(() => {
     const params = new URLSearchParams(location.search);
@@ -605,21 +627,14 @@ export function LoginPage() {
   useEffect(() => {
     let cancelled = false;
     api
-      .getLoginStats()
-      .then((res) => {
-        if (cancelled) return;
-        setHeroStats({
-          transactions: formatCount(res.totalTransactions),
-          successRate: `${res.successRate}%`,
-          returning: formatCount(res.returningCustomers),
-          activeCustomers: formatCount(res.activeCustomers),
-          returningPayers: formatCount(res.returningCustomers),
-          transactionBars: toBarPercents(res.transactionTrend || []),
-          customerBars: toBarPercents(res.customerTrend || []),
-        });
+      .loginNotice()
+      .then((notice) => {
+        if (cancelled || !notice.restricted) return;
+        setLoginNotice(notice.message || "");
+        setProductionLoginUrl(notice.appUrl || "");
       })
       .catch(() => {
-        if (!cancelled) setHeroStats(EMPTY_HERO_STATS);
+        /* login still works if the notice cannot be loaded */
       });
     return () => {
       cancelled = true;
@@ -672,16 +687,24 @@ export function LoginPage() {
     }
   }
 
+  const noticeAlreadyShowsError =
+    Boolean(loginNotice) && Boolean(productionLoginUrl) && error.includes(productionLoginUrl);
+
   const statusBanner = (
     <>
+      {loginNotice && mode === "login" ? (
+        <Box bg="red.50" color="red.700" px={3} py={2.5} borderRadius="lg" fontSize="sm">
+          <TextWithLink text={loginNotice} url={productionLoginUrl} />
+        </Box>
+      ) : null}
       {sessionExpired && mode === "login" ? (
         <Box bg="orange.50" color="orange.800" px={3} py={2.5} borderRadius="lg" fontSize="sm">
           Your session has expired. Please sign in again.
         </Box>
       ) : null}
-      {error ? (
+      {error && !noticeAlreadyShowsError ? (
         <Box bg="red.50" color="red.700" px={3} py={2.5} borderRadius="lg" fontSize="sm">
-          {error}
+          <TextWithLink text={error} url={productionLoginUrl} />
         </Box>
       ) : null}
     </>
@@ -743,6 +766,7 @@ export function LoginPage() {
             }
           >
             <Input
+              data-no-draft=""
               type={showPassword ? "text" : "password"}
               autoComplete="current-password"
               placeholder="Enter your password"

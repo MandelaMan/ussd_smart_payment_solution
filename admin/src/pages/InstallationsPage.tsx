@@ -31,6 +31,7 @@ import { PaginationBar } from "../components/ui/PaginationBar";
 import { PAGE_STACK_GAP, PageErrorBanner, PageHeader } from "../components/ui/pageLayout";
 import { SettingsPanelSkeleton } from "../components/PageSkeletons";
 import { FilterField } from "../components/module/FilterField";
+import { ModuleReportsButton } from "../components/module/ModuleReportsButton";
 import { FILTER_FLEX, FilterToolbar } from "../components/ui/FilterToolbar";
 import { FILTER_CONTROL_HEIGHT } from "../theme";
 
@@ -129,7 +130,18 @@ export function InstallationsPage() {
     try {
       const res = await api.updateInstallation(row.id, { status: next });
       setRows((prev) => prev.map((r) => (r.id === row.id ? res.installation : r)));
-      toaster.create({ title: `Marked ${statusLabel(next)}`, type: "success" });
+      if (next === "completed" && res.email && res.email.ok !== true) {
+        const reason =
+          res.email.reason === "no_email"
+            ? "This customer has no email address."
+            : res.email.error || "The completion email was not sent.";
+        toaster.create({
+          title: `Marked complete. ${reason}`,
+          type: "warning",
+        });
+      } else {
+        toaster.create({ title: `Marked ${statusLabel(next)}`, type: "success" });
+      }
     } catch (e) {
       toaster.create({
         title: e instanceof Error ? e.message : "Update failed",
@@ -232,16 +244,18 @@ export function InstallationsPage() {
     <Stack gap={PAGE_STACK_GAP}>
       <PageHeader
         title="Installations"
-        description="Field jobs created when a customer is onboarded or moves apartment."
         actions={
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => void load(pagination.page)}
-          >
-            <FiRefreshCw />
-            Refresh
-          </Button>
+          <Flex gap={2} wrap="wrap">
+            <ModuleReportsButton moduleKey="installations" />
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => void load(pagination.page)}
+            >
+              <FiRefreshCw />
+              Refresh
+            </Button>
+          </Flex>
         }
       />
 

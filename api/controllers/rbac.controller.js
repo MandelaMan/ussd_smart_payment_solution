@@ -7,7 +7,10 @@ const {
   clientMeta,
   isAdministrator,
 } = require("../rbac/permissionService");
-const { getPermission: lookupPerm } = require("../rbac/permissionCatalog");
+const {
+  getPermission: lookupPerm,
+  permissionsForGroup,
+} = require("../rbac/permissionCatalog");
 const {
   snapshotEffectivePermissionKeys,
   snapshotUsersForPermissionNotify,
@@ -45,7 +48,7 @@ async function listGroups(_req, res, next) {
         isSystem: Boolean(g.is_system),
         isActive: Boolean(g.is_active),
         memberCount: Number(g.member_count) || 0,
-        permissions: (byGroup.get(g.id) || []).sort(),
+        permissions: permissionsForGroup(g.slug, byGroup.get(g.id) || []),
       })),
     });
   } catch (err) {
@@ -74,7 +77,10 @@ async function getGroup(req, res, next) {
         description: group.description,
         isSystem: Boolean(group.is_system),
         isActive: Boolean(group.is_active),
-        permissions: perms.map((p) => p.perm_key).sort(),
+        permissions: permissionsForGroup(
+          group.slug,
+          perms.map((p) => p.perm_key)
+        ),
       },
     });
   } catch (err) {
@@ -107,7 +113,7 @@ async function createGroup(req, res, next) {
     const groupId = result.insertId;
 
     const validPerms = [];
-    for (const key of permissions) {
+    for (const key of permissionsForGroup(slug, permissions)) {
       if (!lookupPerm(key)) continue;
       await query(
         `INSERT IGNORE INTO rbac_group_permissions (group_id, perm_key) VALUES (?, ?)`,
@@ -192,7 +198,7 @@ async function updateGroup(req, res, next) {
     if (Array.isArray(permissions)) {
       await query(`DELETE FROM rbac_group_permissions WHERE group_id = ?`, [groupId]);
       nextPerms = [];
-      for (const key of permissions) {
+      for (const key of permissionsForGroup(group.slug, permissions)) {
         if (!lookupPerm(key)) continue;
         await query(
           `INSERT IGNORE INTO rbac_group_permissions (group_id, perm_key) VALUES (?, ?)`,

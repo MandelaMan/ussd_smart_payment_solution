@@ -9,7 +9,7 @@ import {
   type ReactNode,
 } from "react";
 import { io, type Socket } from "socket.io-client";
-import { api, type UserNotification } from "../../lib/api";
+import { api, type ActionItem, type UserNotification } from "../../lib/api";
 import { useAuth } from "../../lib/authContext";
 import { subscribeToPushNotifications } from "../../lib/pushNotifications";
 
@@ -17,6 +17,8 @@ type NotificationState = {
   unreadCount: number;
   notifications: UserNotification[];
   loading: boolean;
+  dueReminders: ActionItem[];
+  dueAsOf: string;
   refresh: () => Promise<void>;
   markRead: (ids?: number[]) => Promise<void>;
   markAllRead: () => Promise<void>;
@@ -31,6 +33,8 @@ export function useNotifications() {
       unreadCount: 0,
       notifications: [],
       loading: false,
+      dueReminders: [],
+      dueAsOf: "",
       refresh: async () => {},
       markRead: async () => {},
       markAllRead: async () => {},
@@ -42,9 +46,22 @@ export function NotificationProvider({ children }: { children: ReactNode }) {
   const { user } = useAuth();
   const [unreadCount, setUnreadCount] = useState(0);
   const [notifications, setNotifications] = useState<UserNotification[]>([]);
+  const [dueReminders, setDueReminders] = useState<ActionItem[]>([]);
+  const [dueAsOf, setDueAsOf] = useState("");
   const [loading, setLoading] = useState(false);
   const userId = user?.id;
   const loadedRef = useRef(false);
+
+  const refreshDue = useCallback(async () => {
+    if (!userId) return;
+    try {
+      const res = await api.listDueReminders();
+      setDueReminders(res.reminders || []);
+      setDueAsOf(res.asOf || "");
+    } catch {
+      /* keep last snapshot */
+    }
+  }, [userId]);
 
   const refresh = useCallback(async () => {
     if (!userId) return;
@@ -60,7 +77,8 @@ export function NotificationProvider({ children }: { children: ReactNode }) {
     } finally {
       if (firstLoad) setLoading(false);
     }
-  }, [userId]);
+    void refreshDue();
+  }, [userId, refreshDue]);
 
   const markRead = useCallback(async (ids?: number[]) => {
     const res = await api.markNotificationsRead({ ids });
@@ -101,6 +119,8 @@ export function NotificationProvider({ children }: { children: ReactNode }) {
     if (!userId) {
       setUnreadCount(0);
       setNotifications([]);
+      setDueReminders([]);
+      setDueAsOf("");
       loadedRef.current = false;
       return;
     }
@@ -153,11 +173,13 @@ export function NotificationProvider({ children }: { children: ReactNode }) {
       unreadCount,
       notifications,
       loading,
+      dueReminders,
+      dueAsOf,
       refresh,
       markRead,
       markAllRead,
     }),
-    [unreadCount, notifications, loading, refresh, markRead, markAllRead]
+    [unreadCount, notifications, loading, dueReminders, dueAsOf, refresh, markRead, markAllRead]
   );
 
   return (

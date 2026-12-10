@@ -12,6 +12,7 @@ import {
   SUBSCRIPTION_STATUS_FILTER_OPTIONS,
   type SubscriptionStatusLabel,
 } from "../../lib/customerStatus";
+import { commitDraft, draftProxyStyle } from "../../lib/formDrafts";
 import { fieldControlStyles, FILTER_CONTROL_HEIGHT } from "../../theme";
 import {
   FLOATING_MENU_Z_INDEX,
@@ -26,6 +27,8 @@ type Props = {
   isLoading?: boolean;
   size?: InputProps["size"];
   placeholder?: string;
+  /** Status labels to omit from the menu (e.g. Cancelled for DSTV partners). */
+  excludeValues?: SubscriptionStatusLabel[];
 };
 
 export function StatusMultiSelect({
@@ -35,12 +38,14 @@ export function StatusMultiSelect({
   isLoading = false,
   size = "sm",
   placeholder = "All statuses",
+  excludeValues,
 }: Props) {
   const isDisabled = disabled || isLoading;
   const resolvedPlaceholder = isLoading ? "Loading…" : placeholder;
   const rootRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
+  const draftRef = useRef<HTMLInputElement>(null);
   const menuId = useId();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -49,6 +54,10 @@ export function StatusMultiSelect({
   const shellHeight = size === "sm" ? FILTER_CONTROL_HEIGHT : "40px";
   /** More than two chips → wrap and grow the filter row (pushes table down). */
   const allowWrap = value.length > 2;
+  const excluded = new Set(excludeValues || []);
+  const statusOptions = SUBSCRIPTION_STATUS_FILTER_OPTIONS.filter(
+    (option) => !excluded.has(option.value)
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -69,31 +78,51 @@ export function StatusMultiSelect({
     return () => window.clearTimeout(t);
   }, [open]);
 
-  const filtered = SUBSCRIPTION_STATUS_FILTER_OPTIONS.filter((option) =>
+  const filtered = statusOptions.filter((option) =>
     option.label.toLowerCase().includes(query.trim().toLowerCase())
   );
+
+  function publish(next: SubscriptionStatusLabel[]) {
+    onChange(next);
+    commitDraft(draftRef.current, next.join("|"));
+  }
 
   function toggleOption(option: SubscriptionStatusLabel) {
     if (isDisabled) return;
     const next = value.includes(option)
       ? value.filter((v) => v !== option)
       : [...value, option];
-    onChange(next);
+    publish(next);
   }
 
   function removeOption(option: SubscriptionStatusLabel) {
     if (isDisabled) return;
-    onChange(value.filter((v) => v !== option));
+    publish(value.filter((v) => v !== option));
   }
 
   function clearAll() {
     if (isDisabled) return;
-    onChange([]);
+    publish([]);
     setQuery("");
   }
 
   return (
     <Box ref={rootRef} position="relative" w="full">
+      <input
+        ref={draftRef}
+        data-draft-proxy=""
+        tabIndex={-1}
+        aria-hidden="true"
+        autoComplete="off"
+        value={value.join("|")}
+        onChange={(event) => {
+          const next = event.target.value
+            ? (event.target.value.split("|").filter(Boolean) as SubscriptionStatusLabel[])
+            : [];
+          onChange(next);
+        }}
+        style={draftProxyStyle}
+      />
       <Flex
         align={allowWrap ? "flex-start" : "center"}
         gap={1}
@@ -249,6 +278,7 @@ export function StatusMultiSelect({
                 data-lpignore="true"
                 data-bwignore="true"
                 data-form-type="other"
+                data-no-draft=""
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 onFocus={(e) => {

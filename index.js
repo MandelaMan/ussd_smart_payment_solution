@@ -56,6 +56,16 @@ const allowedOrigins = [
 app.use(
   cors((req, callback) => {
     const reqPath = req.path || "";
+    // Agent API authenticates with Authorization, never cookies.
+    if (reqPath.startsWith("/api/v1")) {
+      return callback(null, {
+        origin: true,
+        credentials: false,
+        methods: ["GET", "POST", "OPTIONS"],
+        allowedHeaders: ["Authorization", "Content-Type", "X-Requested-With"],
+      });
+    }
+
     const isPublicLead =
       reqPath.startsWith("/api/public/leads") ||
       reqPath === "/api/public/whatsapp/status";
@@ -142,6 +152,12 @@ app.get("/api/health", healthCheckHandler);
 
 app.use("/api", routes);
 
+app.get("/form-drafts.js", (_req, res) => {
+  res.setHeader("Cache-Control", "no-cache");
+  res.type("application/javascript");
+  res.sendFile(path.join(__dirname, "public", "form-drafts.js"));
+});
+
 const publicLeadsDir = path.join(__dirname, "public", "leads");
 app.use(
   "/leads",
@@ -158,6 +174,17 @@ app.use(
 app.get("/leads/embed", (_req, res) => {
   res.sendFile(path.join(publicLeadsDir, "embed.html"));
 });
+
+const publicEmailImagesDir = path.join(__dirname, "public", "email-images");
+app.use(
+  "/email-images",
+  express.static(publicEmailImagesDir, {
+    index: false,
+    maxAge: "365d",
+    immutable: true,
+    fallthrough: false,
+  })
+);
 
 const publicSignupDir = path.join(__dirname, "public", "signup");
 app.use(
@@ -255,6 +282,15 @@ async function bootstrapSync() {
       const { registerRepeatableJobs, triggerInitialSync } = require("./api/queue/schedulers");
       await registerRepeatableJobs();
       await triggerInitialSync();
+      try {
+        const { enqueueOverdueTispRemediationIfNeeded } = require("./api/services/dailyJobGuard");
+        const remediation = await enqueueOverdueTispRemediationIfNeeded();
+        syncLog.info("overdue_tisp_deploy_remediation", remediation);
+      } catch (err) {
+        syncLog.warn("overdue_tisp_deploy_remediation_failed", {
+          error: err?.message || String(err),
+        });
+      }
       syncLog.info("inline_workers_and_schedulers_started");
       return;
     }
@@ -279,12 +315,27 @@ server.listen(env.PORT, () => {
   bootstrapSync().catch((e) => {
     console.warn("[sync] bootstrap error:", e.message);
   });
+  if (env.NODE_ENV !== "test") {
+    require("./api/services/noteFollowUpReminderEmails").startNoteFollowUpReminderScheduler();
+    require("./api/services/reportScheduleStore").startReportScheduleRunner();
+    require("./api/services/logArchive").startLogArchiveScheduler();
+  }
   // Sync permission catalog + map legacy roles → groups (idempotent).
   Promise.resolve()
     .then(() => require("./api/rbac/permissionService").initializeRbac())
     .then(() => syncLog.info("rbac_initialized"))
     .catch((e) => {
       console.warn("[rbac] initialize error:", e.message);
+    });
+  Promise.resolve()
+    .then(() => require("./api/utils/stagingStaffGate").revokeStagingStaffSessions())
+    .then((result) => {
+      if (result?.revoked || result?.bumped) {
+        syncLog.info("staging_staff_sessions_revoked", result);
+      }
+    })
+    .catch((e) => {
+      console.warn("[auth] staging staff session revoke error:", e.message);
     });
   Promise.resolve()
     .then(() =>

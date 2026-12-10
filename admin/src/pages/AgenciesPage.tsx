@@ -1,5 +1,5 @@
 import { Fragment, type FormEvent, useCallback, useEffect, useRef, useState } from "react";
-import { useDebouncedValue } from "../hooks/useDebouncedValue";
+import { DeferredSearchInput, useSearchQuery } from "../components/ui/DeferredSearchInput";
 import { mergeInfinitePage, useMobileViewport } from "../hooks/useMobileViewport";
 import { useTableSort } from "../hooks/useTableSort";
 import {
@@ -37,7 +37,7 @@ import { MobilePageChrome } from "../components/ui/MobilePageChrome";
 import { ListPageStickyChrome, ListPageTableSection } from "../components/ui/ListPageStickyChrome";
 import { AgencyExpandPanel } from "../components/agencies/AgencyExpandPanel";
 import { DisplayText } from "../components/ui/DisplayText";
-import { DataTableExportButton } from "../components/ui/DataTableExportButton";
+import { ModuleReportsButton } from "../components/module/ModuleReportsButton";
 import { agencyExportColumns } from "../lib/dataTableExportColumns";
 import {
   exportTableData,
@@ -85,11 +85,14 @@ export function AgenciesPage() {
   const agenciesRef = useRef(agencies);
   agenciesRef.current = agencies;
   const [error, setError] = useState("");
-  const [searchInput, setSearchInput] = useState("");
-  const [search, setSearch] = useState("");
-  const debouncedSearchInput = useDebouncedValue(searchInput);
+  const { query: search, commit: commitSearch } = useSearchQuery();
   const [page, setPage] = useState(1);
   const [expanded, setExpanded] = useState<number | null>(null);
+  const applySearch = (next: string) => {
+    if (!commitSearch(next)) return;
+    setPage(1);
+    setExpanded(null);
+  };
   const [showForm, setShowForm] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [editing, setEditing] = useState<Agency | null>(null);
@@ -152,14 +155,6 @@ export function AgenciesPage() {
     setPage(1);
     setExpanded(null);
   }
-
-  useEffect(() => {
-    const next = debouncedSearchInput.trim();
-    if (next === search) return;
-    setSearch(next);
-    setPage(1);
-    setExpanded(null);
-  }, [debouncedSearchInput, search]);
 
   useEffect(() => {
     void load();
@@ -299,8 +294,8 @@ export function AgenciesPage() {
           <ListPageStickyChrome>
             <MobilePageChrome
         title="Agencies"
-        searchValue={searchInput}
-        onSearchChange={setSearchInput}
+        searchValue={search}
+        onSearchChange={applySearch}
         searchPlaceholder="Name, email, phone…"
         sortOptions={[
           {
@@ -327,12 +322,15 @@ export function AgenciesPage() {
         ]}
         desktopActions={
           <Flex gap={2} align="center" flexWrap="wrap">
-            <DataTableExportButton
-              entityLabel="agencies"
-              viewCount={agencies.length}
-              totalCount={pagination.total}
-              loading={exporting}
-              onExport={handleExport}
+            <ModuleReportsButton
+              moduleKey="agencies"
+              tableExport={{
+                entityLabel: "agencies",
+                viewCount: agencies.length,
+                totalCount: pagination.total,
+                loading: exporting,
+                onExport: handleExport,
+              }}
             />
             {canMutate ? (
               <Button colorPalette="brand" onClick={() => { setShowForm(!showForm); resetForm(); }}>
@@ -346,7 +344,7 @@ export function AgenciesPage() {
 
             <FilterToolbar embedded>
           <FilterField label="Search" flex={FILTER_FLEX.search} minW={0} hideOnMobile>
-            <Input size="sm" placeholder="Name, email, phone…" value={searchInput} onChange={(e) => setSearchInput(e.target.value)} borderRadius="md" />
+            <DeferredSearchInput size="sm" placeholder="Name, email, phone…" value={search} onChange={applySearch} borderRadius="md" />
           </FilterField>
             </FilterToolbar>
           </ListPageStickyChrome>
@@ -464,7 +462,12 @@ export function AgenciesPage() {
       </DataTableCard>
       </ListPageTableSection>
 
-      <AppDialog open={!!editing} onOpenChange={(d) => !d.open && closeEdit()} maxW="lg">
+      <AppDialog
+        open={!!editing}
+        onOpenChange={(d) => !d.open && closeEdit()}
+        maxW="lg"
+        draftScope={editing ? `agency:${editing.id}` : undefined}
+      >
         <Dialog.Header pr={12}>
           <Dialog.Title>Edit agency</Dialog.Title>
         </Dialog.Header>

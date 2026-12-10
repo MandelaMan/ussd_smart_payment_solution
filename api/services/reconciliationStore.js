@@ -1,5 +1,6 @@
 const { query } = require("../config/db");
 const customerStore = require("./customerModuleStore");
+const { isLiveDashboardAccount } = require("../utils/customerNumber");
 const { logActivity } = require("./activityLogStore");
 const { mapWithConcurrency } = require("../utils/mapWithConcurrency");
 const {
@@ -23,7 +24,6 @@ const {
   getInvoices_JS,
   getCustomerPayments_JS,
   getRecurringInvoices_JS,
-  resumeRecurringInvoice_JS,
   markInvoiceAsPaid_JS,
 } = require("../controllers/zoho.controller");
 const { getTISPCustomer, summarizeTispFaultMessage } = require("../controllers/tisp.controller");
@@ -31,6 +31,7 @@ const { processUnallocatedMpesaPayment, applyZohoPaymentForMpesa, logZohoMpesaPa
 const { normalizeSubscriptionStatus } = require("../utils/subscriptionStatus");
 const integrationSnapshot = require("../repositories/integrationSnapshot.repository");
 const { mayCallZohoForCustomer } = require("../lib/zohoSyncPolicy");
+const { pickUnmatchedMpesaId } = require("../utils/billingGapFixes");
 
 const SYNC_INTERVAL_MS = Number(process.env.RECONCILIATION_SYNC_INTERVAL_MS || 5 * 60 * 1000);
 const ZOHO_CONCURRENCY = Number(process.env.RECONCILIATION_ZOHO_CONCURRENCY || 3);
@@ -321,7 +322,7 @@ async function hydrateSnapshotFromCustomerCache() {
     snapshot.records = new Map();
     for (const row of rows) {
       const record = parseJson(row.record_json);
-      if (record?.customerId) {
+      if (record?.customerId && isLiveDashboardAccount(record)) {
         snapshot.records.set(record.customerId, record);
       }
     }
@@ -342,7 +343,11 @@ async function mergeSnapshotFromCustomerCache() {
     );
     for (const row of rows) {
       const record = parseJson(row.record_json);
-      if (record?.customerId && !snapshot.records.has(record.customerId)) {
+      if (
+        record?.customerId &&
+        isLiveDashboardAccount(record) &&
+        !snapshot.records.has(record.customerId)
+      ) {
         snapshot.records.set(record.customerId, record);
       }
     }
@@ -378,7 +383,8 @@ async function syncCustomersIncremental(
   customers,
   { fullZoho, onProgress, maxCustomers, replaceCache = true } = {}
 ) {
-  const toProcess = maxCustomers ? customers.slice(0, maxCustomers) : customers;
+  const liveCustomers = customers.filter(isLiveDashboardAccount);
+  const toProcess = maxCustomers ? liveCustomers.slice(0, maxCustomers) : liveCustomers;
   const total = toProcess.length;
 
   if (replaceCache) {
@@ -458,9 +464,13 @@ async function ensureSnapshotLoaded({ fullZoho = false } = {}) {
 }
 
 async function findZohoContact(customer) {
-  return findContactByLookupKeys_JS(getZohoContactLookupKeys(customer), {
+  const contact = await findContactByLookupKeys_JS(getZohoContactLookupKeys(customer), {
     customer,
   });
+  if (!contact?.contact_id) return null;
+  // Inactive Zoho contacts are former tenants. Billing gaps only handles the live account.
+  if (String(contact.status || "").trim().toLowerCase() === "inactive") return null;
+  return contact;
 }
 
 function mapInvoice(inv) {
@@ -490,6 +500,7 @@ async function loadMpesaForCustomer(customerNumber) {
      FROM payment_transactions
      WHERE status = 'SUCCESS'
        AND (account_reference = ? OR account_reference LIKE ?)
+       AND UPPER(account_reference) NOT LIKE '%-CXL-%'
      ORDER BY COALESCE(transaction_date, created_at) DESC
      LIMIT 50`,
     [customerNumber, `%${customerNumber}%`]
@@ -502,7 +513,10 @@ async function loadZohoPaidRefs(customerNumber) {
     `SELECT reference_id, raw_payload
      FROM integration_events
      WHERE source = 'zoho' AND status = 'paid'
-       AND (customer_no = ? OR customer_no LIKE ?)
+       AND (
+         customer_no = ?
+         OR (customer_no LIKE ? AND UPPER(customer_no) NOT LIKE '%-CXL-%')
+       )
      ORDER BY created_at DESC
      LIMIT 100`,
     [customerNumber, `%${customerNumber}%`]
@@ -558,7 +572,9 @@ async function buildCustomerRecord(customer, options = {}) {
   if (!refreshZoho) {
     try {
       storedSnapshot = await integrationSnapshot.loadCustomerBillingSnapshot(customer.id);
-      if (storedSnapshot.hasData) {
+      const storedContactInactive =
+        String(storedSnapshot.zohoContactStatus || "").trim().toLowerCase() === "inactive";
+      if (storedSnapshot.hasData && !storedContactInactive) {
         loadedZohoFromDb = true;
         zohoContactId = storedSnapshot.zohoContactId;
         creditBalance = roundMoney(storedSnapshot.creditBalance || 0);
@@ -738,7 +754,7 @@ async function buildCustomerRecord(customer, options = {}) {
 }
 
 async function loadAllCustomersForReconciliation() {
-  /** Dashboard customers are the source of truth — each is looked up on Zoho Books, never imported from Zoho. */
+  /** Live dashboard accounts only — cancelled and -CXL- archives are not billing-gap customers. */
   const batchSize = 500;
   let page = 1;
   const all = [];
@@ -746,6 +762,7 @@ async function loadAllCustomersForReconciliation() {
     const result = await customerStore.listCustomers({
       page,
       limit: batchSize,
+      liveAccounts: true,
     });
     all.push(...result.data);
     if (page >= result.pagination.pages) break;
@@ -1196,7 +1213,7 @@ function isFullZohoStale() {
 }
 
 function buildSummaryPayload() {
-  const records = Array.from(snapshot.records.values());
+  const records = Array.from(snapshot.records.values()).filter(isLiveDashboardAccount);
   const summary = aggregateSummary(records);
   summary.unmatchedMpesaPayments = Math.max(
     summary.unmatchedMpesaPayments,
@@ -1319,7 +1336,7 @@ async function loadCachedRecordsMatchingStatus(statuses) {
     const records = [];
     for (const row of rows) {
       const record = parseJson(row.record_json);
-      if (record?.customerId) records.push(record);
+      if (record?.customerId && isLiveDashboardAccount(record)) records.push(record);
     }
     return records;
   } catch (e) {
@@ -1329,7 +1346,7 @@ async function loadCachedRecordsMatchingStatus(statuses) {
 }
 
 function applyRecordFilters(records, filters = {}) {
-  let filtered = records;
+  let filtered = records.filter(isLiveDashboardAccount);
 
   if (filters.status) {
     filtered = filtered.filter((r) => recordMatchesStatusFilter(r, filters.status));
@@ -1429,7 +1446,7 @@ async function listCustomersBySearch(filters = {}) {
     limit,
     search,
     searchMode: "exact",
-    accountStatus: "active",
+    liveAccounts: true,
     buildingId: filters.buildingId,
   });
 
@@ -1662,15 +1679,22 @@ async function executeAction(customerId, action, payload, user) {
     }
 
     case "resume_recurring_invoice": {
-      const recurringId = payload?.recurringInvoiceId || detail.recurringInvoices?.[0]?.id;
-      if (!recurringId) throw new Error("No recurring invoice to resume");
-      await resumeRecurringInvoice_JS(recurringId);
-      result.message = "Recurring invoice resumed";
+      const { resumeRecurringBilling } = require("./billingGapActions");
+      const resumed = await resumeRecurringBilling(
+        customer,
+        payload?.recurringInvoiceId || detail.recurringInvoices?.[0]?.id
+      );
+      result.message = resumed.message;
       break;
     }
 
     case "allocate_payment": {
-      const { mpesaPaymentId, invoiceId } = payload || {};
+      const invoiceId = payload?.invoiceId;
+      const mpesaPaymentId =
+        payload?.mpesaPaymentId || pickUnmatchedMpesaId(detail.mpesaPayments);
+      if (!mpesaPaymentId && !invoiceId) {
+        throw new Error("No unallocated M-Pesa payment found for this customer");
+      }
       if (mpesaPaymentId && !invoiceId) {
         const alloc = await allocateUnmatchedMpesa(Number(mpesaPaymentId), user);
         result.message = alloc.message;
@@ -1727,13 +1751,19 @@ async function executeAction(customerId, action, payload, user) {
       break;
     }
 
-    case "refresh_status": {
-      result.message = "Customer status refreshed";
+    case "refresh_status":
+    case "refresh_tisp_status": {
+      result.message = "Service status refreshed from TISP";
       break;
     }
 
-    default:
-      throw new Error(`Unknown action: ${action}`);
+    default: {
+      const { applyBillingGapAction } = require("./billingGapActions");
+      const handled = await applyBillingGapAction({ customer, action, user });
+      if (!handled) throw new Error(`Unknown action: ${action}`);
+      result = { ok: handled.ok !== false, message: handled.message || result.message };
+      break;
+    }
   }
 
   await logReconciliationAction({

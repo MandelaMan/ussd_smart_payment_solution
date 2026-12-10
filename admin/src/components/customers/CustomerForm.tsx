@@ -8,6 +8,7 @@ import {
   Flex,
   Heading,
   Input,
+  Spinner,
   Stack,
   Text,
 } from "@chakra-ui/react";
@@ -28,6 +29,8 @@ import {
 import { toaster } from "../ui/toaster";
 import { SelectField } from "../ui/SelectField";
 import { SearchableSelect } from "../ui/SearchableSelect";
+import { FreeIpSelect } from "./FreeIpSelect";
+import { useCustomerIpSuggestions } from "../../hooks/useCustomerIpSuggestions";
 import { startSyncCooldown } from "../../hooks/useSyncCooldown";
 import { useDebouncedValue } from "../../hooks/useDebouncedValue";
 import {
@@ -52,7 +55,6 @@ import { isShopPremise, type PremiseType } from "../../lib/premise";
 import {
   extraTvCount,
   extraTvFee,
-  EXTRA_TV_UNIT_FEE,
   MAX_TV_COUNT,
   normalizeTvCount,
   packageIncludesTv,
@@ -62,7 +64,7 @@ import {
   extraDecoderFee,
   MAX_EXTRA_DECODER_COUNT,
   normalizeExtraDecoderCount,
-  EXTRA_DECODER_UNIT_FEE,
+  resizeExtraDecoderSerials,
 } from "../../lib/extraDecoder";
 import { shouldUseAgencyContactForSkynestPlaceholder } from "../../lib/b2bAgencyContact";
 import { embeddedFieldInputStyles } from "../../theme";
@@ -72,8 +74,13 @@ import { AppDialog, NESTED_APP_DIALOG_Z_INDEX } from "../ui/AppDialog";
 import { FormSubmitSummary, type FormSummaryItem } from "../ui/FormSubmitSummary";
 import { formatCustomerPackageLabel } from "../../lib/formatText";
 import { useAuth } from "../../lib/authContext";
-import { canCorrectCustomerPackageLocally, canEditCustomerPackage } from "../../lib/rbac";
+import {
+  canCorrectCustomerPackageLocally,
+  canEditCustomerPackage,
+  canViewDstvSerial,
+} from "../../lib/rbac";
 import { DateField } from "../ui/DateField";
+import { dueDateFromPaymentDate, todayYmd } from "../../lib/advanceDueDate";
 import type { LeadSignupPrefill } from "../../lib/leadSignup";
 import { TextStatus } from "../ui/TextStatus";
 import { TISP_STANDARD_DUE_DATE } from "../../lib/tispConstants";
@@ -125,13 +132,6 @@ function formatLocalYmd(d: Date): string {
 
 function addLocalDays(days: number, from = new Date()): string {
   const d = new Date(from.getFullYear(), from.getMonth(), from.getDate() + days);
-  return formatLocalYmd(d);
-}
-
-function subtractLocalDays(days: number, fromYmd: string): string | null {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(fromYmd)) return null;
-  const [year, month, day] = fromYmd.split("-").map(Number);
-  const d = new Date(year, month - 1, day - days);
   return formatLocalYmd(d);
 }
 
@@ -218,7 +218,7 @@ type Props = {
   customer?: Customer | null;
   embedded?: boolean;
   leadPrefill?: LeadSignupPrefill | null;
-  /** Customer already exists outside BIX: link Zoho, skip onboarding invoice. */
+  /** Customer already exists outside BIX: TISP + Zoho, no email or first invoice. */
   existingCustomer?: boolean;
   onCreated?: (customer: Customer) => void;
   onUpdated?: (
@@ -240,6 +240,7 @@ export function CustomerForm({
   const { user } = useAuth();
   const canEditPackage = canEditCustomerPackage(user);
   const canCorrectPackageLocally = canCorrectCustomerPackageLocally(user);
+  const allowViewDstvSerial = canViewDstvSerial(user);
   const isEdit = Boolean(customer);
   const isLeadConvert = Boolean(leadPrefill);
   const isExistingIntake = existingCustomer && !isEdit && !isLeadConvert;
@@ -283,6 +284,7 @@ export function CustomerForm({
   const [productId, setProductId] = useState("");
   const [agencyId, setAgencyId] = useState("");
   const [dstvDecoderSerial, setDstvDecoderSerial] = useState("");
+  const [extraDecoderSerials, setExtraDecoderSerials] = useState<string[]>([]);
   const [ppoeUsername, setPpoeUsername] = useState("");
   const [ppoePassword, setPpoePassword] = useState("");
   const [ppoeUsernameTouched, setPpoeUsernameTouched] = useState(false);
@@ -311,7 +313,13 @@ export function CustomerForm({
   const [bankReference, setBankReference] = useState("");
   const [paymentCoversInternet, setPaymentCoversInternet] = useState(true);
   const [paymentCoversDecoder, setPaymentCoversDecoder] = useState(true);
+  const [paymentDate, setPaymentDate] = useState("");
   const [paymentStatusOpen, setPaymentStatusOpen] = useState(false);
+  const [confirmingPayment, setConfirmingPayment] = useState(false);
+  const [paymentLookupMiss, setPaymentLookupMiss] = useState(false);
+  // Cancel closes the dialog. Ignore the click that falls through and would open it again.
+  const paymentStatusDismissedRef = useRef(false);
+  const paymentConfirmTicket = useRef(0);
   const [paymentStatusDraft, setPaymentStatusDraft] = useState<{
     method: "" | "mpesa" | "paystack" | "bank";
     mpesaCode: string;
@@ -319,6 +327,7 @@ export function CustomerForm({
     bankReference: string;
     coversInternet: boolean;
     coversDecoder: boolean;
+    paymentDate: string;
   } | null>(null);
   const [createInitialInvoice, setCreateInitialInvoice] = useState(false);
   const [createRecurringInvoice, setCreateRecurringInvoice] = useState(false);
@@ -331,8 +340,10 @@ export function CustomerForm({
   const [installationTechnicianId, setInstallationTechnicianId] = useState<
     number | null
   >(null);
+  const [nextPaymentDueDate, setNextPaymentDueDate] = useState("");
   const [tispDueDate, setTispDueDate] = useState(TISP_STANDARD_DUE_DATE);
   const [loadedTispDueDate, setLoadedTispDueDate] = useState(TISP_STANDARD_DUE_DATE);
+  const [tispDueDateTouched, setTispDueDateTouched] = useState(false);
   const [onTisp, setOnTisp] = useState(false);
   const [onZoho, setOnZoho] = useState(false);
   const [zohoInactive, setZohoInactive] = useState(false);
@@ -480,6 +491,7 @@ export function CustomerForm({
       toDateInputValue(customer.tispDueDate) || TISP_STANDARD_DUE_DATE;
     setTispDueDate(knownDue);
     setLoadedTispDueDate(knownDue);
+    setTispDueDateTouched(false);
     setDashboardLastPaymentDate(customer.lastPaymentDate || null);
     setCreateInitialInvoice(false);
     setCreateRecurringInvoice(false);
@@ -532,11 +544,12 @@ export function CustomerForm({
     };
   }, [customer]);
 
+  // The due date drives the recurring schedule, never the reverse: a date the
+  // user entered is never overwritten, and recurring options leave it alone.
+  // Only a signup invoice prefills its payment-terms due date.
   useEffect(() => {
-    if (!isEdit || !isActive || integrationsLoading) return;
-    const billingReset =
-      createInitialInvoice || createRecurringInvoice || updateZohoRecurring;
-    if (!billingReset) {
+    if (!isEdit || !isActive || integrationsLoading || tispDueDateTouched) return;
+    if (!createInitialInvoice) {
       setTispDueDate(loadedTispDueDate);
       return;
     }
@@ -552,9 +565,8 @@ export function CustomerForm({
     isEdit,
     isActive,
     integrationsLoading,
+    tispDueDateTouched,
     createInitialInvoice,
-    createRecurringInvoice,
-    updateZohoRecurring,
     customerType,
     paymentFrequency,
     customPeriodDays,
@@ -565,10 +577,10 @@ export function CustomerForm({
     if (!customer || !buildings.length) return;
 
     setInitializingEdit(true);
-    setFirstName(customer.firstName);
+    setFirstName(customer.firstName || "");
     setMiddleName(customer.middleName || "");
-    setLastName(customer.lastName);
-    setPhone(customer.phone);
+    setLastName(customer.lastName || "");
+    setPhone(customer.phone || "");
     setEmail(customer.email || "");
     setBillingAttention(customer.billingAttention || "");
     setBillingAddress(customer.billingAddress || "");
@@ -589,7 +601,11 @@ export function CustomerForm({
       customer.customPeriodDays != null ? String(customer.customPeriodDays) : ""
     );
     setTvCount(normalizeTvCount(customer.tvCount || 1));
-    setExtraDecoderCount(normalizeExtraDecoderCount(customer.extraDecoderCount || 0));
+    const loadedExtraDecoders = normalizeExtraDecoderCount(customer.extraDecoderCount || 0);
+    setExtraDecoderCount(loadedExtraDecoders);
+    setExtraDecoderSerials(
+      resizeExtraDecoderSerials(customer.dstvExtraDecoderSerials || [], loadedExtraDecoders)
+    );
     setBuildingId(String(customer.buildingId));
     setAgencyId(customer.agencyId ? String(customer.agencyId) : "");
     setDstvDecoderSerial(customer.dstvDecoderSerial || "");
@@ -832,6 +848,18 @@ export function CustomerForm({
     [selectedBuilding, unitCodeForPreview, customerType, premiseType]
   );
 
+  const apartmentChangedInForm =
+    Boolean(isEdit && isActive && customer) &&
+    premiseType === "apartment" &&
+    apartmentNumber.trim().toUpperCase() !==
+      String(customer?.apartmentNumber || "")
+        .trim()
+        .toUpperCase();
+
+  const editCustomerNumberDisplay = apartmentChangedInForm
+    ? previewCustomerNumber || customer?.customerNumber || ""
+    : customer?.customerNumber || "";
+
   useEffect(() => {
     if (!selectedBuilding) {
       setIpPrefix("");
@@ -890,6 +918,7 @@ export function CustomerForm({
       (Boolean(selectedPackage?.hasDstv) && Number(selectedPackage?.mbps || 0) <= 0) ||
       (isEdit && customer && isDstvOnlyCustomer(customer))
   );
+
   const buildingRequiresDecoderSerial = selectedBuilding
     ? selectedBuilding.dstvSetup === "decoder"
     : false;
@@ -900,7 +929,9 @@ export function CustomerForm({
   );
   /** Show IUC/serial only for DSTV packages in decoder buildings (hidden for headend). */
   const showDstvSerialField = Boolean(packageHasDstv && buildingRequiresDecoderSerial);
-  const requiresDstvSerial = showDstvSerialField;
+  /** Create always collects IUC; edit requires customers.dstv_serial to view/change. */
+  const canEditDstvSerialFields = !isEdit || allowViewDstvSerial;
+  const requiresDstvSerial = showDstvSerialField && canEditDstvSerialFields;
   /** One-off decoder fee only for DSTV plans in decoder buildings, never headend. */
   const asksDecoderFee = Boolean(
     packageHasDstv &&
@@ -954,7 +985,7 @@ export function CustomerForm({
   const displayPrice =
     packageAmount == null
       ? undefined
-      : !isEdit
+      : !isEdit && !isExistingIntake
         ? (packageAfterCampaign ?? Number(packageAmount)) +
           extraTvFeeAmount +
           decoderFeeTotal
@@ -968,6 +999,7 @@ export function CustomerForm({
   useEffect(() => {
     if (!showExtraDecoderField && extraDecoderCount !== 0) {
       setExtraDecoderCount(0);
+      setExtraDecoderSerials([]);
     }
   }, [showExtraDecoderField, extraDecoderCount]);
 
@@ -980,6 +1012,23 @@ export function CustomerForm({
 
   const previewIpResult = validateIpForBuilding(selectedBuilding, ipPrefix, ipLastOctet);
   const previewIp = previewIpResult.ok ? previewIpResult.ip : null;
+  const {
+    plan: ipSuggestPlan,
+    loading: ipSuggestLoading,
+    error: ipSuggestError,
+    freeIpChoices,
+    typedIpReserved,
+    typedIpTaken,
+    typedIpReleasable,
+    isOwnAddress,
+  } = useCustomerIpSuggestions({
+    enabled: !isDstvOnly && needsIp && Boolean(buildingId) && Boolean(ipPrefix),
+    buildingId: buildingId ? Number(buildingId) : null,
+    prefix: ipPrefix,
+    lastOctet: ipLastOctet,
+    previewIp,
+    ownIp: isEdit ? customer?.ipAddress : null,
+  });
 
   const fieldsDisabled =
     submitting ||
@@ -1000,15 +1049,77 @@ export function CustomerForm({
         onChange={(e) => {
           const next = normalizeExtraDecoderCount(e.target.value);
           setExtraDecoderCount(next);
+          setExtraDecoderSerials((prev) => resizeExtraDecoderSerials(prev, next));
           e.target.value = String(next);
         }}
         disabled={fieldsDisabled || !isActive}
       />
-      <Field.HelperText>
-        {extraDecoderCount > 0
-          ? `Total first ${formatCurrency(decoderFeeTotal)}, recurring ${formatCurrency(extraDecoderRecurringAmount)}.`
-          : `1 included · ${formatCurrency(decoderFee || 2900)} each first · ${formatCurrency(EXTRA_DECODER_UNIT_FEE)}/extra after.`}
-      </Field.HelperText>
+      {extraDecoderCount > 0 ? (
+        <Field.HelperText>
+          {isExistingIntake
+            ? `Recurring ${formatCurrency(extraDecoderRecurringAmount)}`
+            : `Total first ${formatCurrency(decoderFeeTotal)}, recurring ${formatCurrency(extraDecoderRecurringAmount)}.`}
+        </Field.HelperText>
+      ) : null}
+    </Field.Root>
+  ) : null;
+
+  const visibleExtraSerials = showDstvSerialField
+    ? resizeExtraDecoderSerials(extraDecoderSerials, extraDecoderCount)
+    : [];
+
+  const dstvSerialFields = showDstvSerialField && canEditDstvSerialFields ? (
+    <>
+      <Field.Root required={requiresDstvSerial} gridColumn={{ md: "span 2" }}>
+        <Field.Label>
+          {visibleExtraSerials.length > 0
+            ? "Decoder 1 IUC/Serial (included)"
+            : "DSTV decoder IUC/Serial number"}
+        </Field.Label>
+        <Input
+          value={dstvDecoderSerial}
+          onChange={(e) => setDstvDecoderSerial(e.target.value.toUpperCase())}
+          placeholder="e.g. H7G4K2M9P1"
+          fontFamily="mono"
+          readOnly={!isActive}
+          disabled={fieldsDisabled}
+          bg={!isActive ? "gray.50" : undefined}
+        />
+      </Field.Root>
+      {visibleExtraSerials.map((serial, index) => (
+        <Field.Root key={`extra-decoder-serial-${index}`} gridColumn={{ md: "span 2" }}>
+          <Field.Label>Decoder {index + 2} IUC/Serial</Field.Label>
+          <Input
+            value={serial}
+            onChange={(e) => {
+              const value = e.target.value.toUpperCase();
+              setExtraDecoderSerials((prev) => {
+                const next = resizeExtraDecoderSerials(prev, extraDecoderCount);
+                next[index] = value;
+                return next;
+              });
+            }}
+            placeholder="e.g. H7G4K2M9P1"
+            fontFamily="mono"
+            readOnly={!isActive}
+            disabled={fieldsDisabled}
+            bg={!isActive ? "gray.50" : undefined}
+          />
+        </Field.Root>
+      ))}
+    </>
+  ) : showDstvSerialField && isEdit ? (
+    <Field.Root gridColumn={{ md: "span 2" }}>
+      <Field.Label>DSTV decoder IUC/Serial number</Field.Label>
+      <Input
+        value={
+          customer?.dstvSerialMissing
+            ? "Missing on file"
+            : "On file (hidden — needs View DSTV IUC/Serial)"
+        }
+        readOnly
+        bg="gray.50"
+      />
     </Field.Root>
   ) : null;
 
@@ -1028,11 +1139,9 @@ export function CustomerForm({
         }}
         disabled={fieldsDisabled || !isActive}
       />
-      <Field.HelperText>
-        {extraTvs > 0
-          ? `Total ${formatCurrency(extraTvFeeAmount)}.`
-          : `1 included · ${formatCurrency(EXTRA_TV_UNIT_FEE)} each extra.`}
-      </Field.HelperText>
+      {extraTvs > 0 ? (
+        <Field.HelperText>Total {formatCurrency(extraTvFeeAmount)}.</Field.HelperText>
+      ) : null}
     </Field.Root>
   ) : null;
 
@@ -1043,6 +1152,7 @@ export function CustomerForm({
     setBankReference("");
     setPaymentCoversInternet(true);
     setPaymentCoversDecoder(true);
+    setPaymentDate("");
   }
 
   function applyBuildingBillingAddress(building: Building | undefined) {
@@ -1068,27 +1178,42 @@ export function CustomerForm({
     applyBuildingBillingAddress(nextBuilding);
   }
 
+  const advanceServiceDueDate =
+    !isEdit &&
+    paymentAlreadyMade &&
+    paymentCoversInternet &&
+    paymentDate
+      ? dueDateFromPaymentDate(paymentDate, paymentFrequency, customPeriodDays)
+      : "";
+
   function paymentStatusSummaryLabel(): string {
     if (!paymentAlreadyMade) return "No payment";
     const covers: string[] = [];
     if (paymentCoversInternet) covers.push("Internet");
     if (asksDecoderFee && paymentCoversDecoder) covers.push("decoder");
     const coverSuffix = covers.length ? ` · ${covers.join(" + ")}` : "";
+    const when = paymentDate ? ` on ${formatDateOnly(paymentDate)}` : "";
+    const dueSuffix = advanceServiceDueDate
+      ? ` · due ${formatDateOnly(advanceServiceDueDate)}`
+      : "";
     if (advancePaymentMethod === "mpesa") {
-      return `Paid · M-Pesa ${mpesaCode.trim().toUpperCase() || "—"}${coverSuffix}`;
+      return `Paid${when} · M-Pesa ${mpesaCode.trim().toUpperCase() || "—"}${coverSuffix}${dueSuffix}`;
     }
     if (advancePaymentMethod === "paystack") {
-      return `Paid · Paystack ${paystackReference.trim() || "—"}${coverSuffix}`;
+      return `Paid${when} · Paystack ${paystackReference.trim() || "—"}${coverSuffix}${dueSuffix}`;
     }
     if (advancePaymentMethod === "bank") {
       return bankReference.trim()
-        ? `Paid · Bank transfer (${bankReference.trim()})${coverSuffix}`
-        : `Paid · Bank transfer${coverSuffix}`;
+        ? `Paid${when} · Bank transfer (${bankReference.trim()})${coverSuffix}${dueSuffix}`
+        : `Paid${when} · Bank transfer${coverSuffix}${dueSuffix}`;
     }
-    return `Paid${coverSuffix}`;
+    return `Paid${when}${coverSuffix}${dueSuffix}`;
   }
 
   function openPaymentStatusModal() {
+    if (paymentStatusDismissedRef.current) return;
+    setConfirmingPayment(false);
+    setPaymentLookupMiss(false);
     setPaymentStatusDraft({
       method: advancePaymentMethod,
       mpesaCode,
@@ -1096,68 +1221,182 @@ export function CustomerForm({
       bankReference,
       coversInternet: paymentCoversInternet,
       coversDecoder: asksDecoderFee ? paymentCoversDecoder : false,
+      paymentDate,
     });
     setPaymentStatusOpen(true);
   }
 
-  function closePaymentStatusModal(commit: boolean) {
-    if (commit && paymentStatusDraft) {
-      const {
-        method,
-        mpesaCode: code,
-        paystackReference: paystack,
-        bankReference: bank,
-        coversInternet,
-        coversDecoder,
-      } = paymentStatusDraft;
-      if (!method) {
-        toaster.create({
-          title: "Payment method required",
-          description: "Select M-Pesa, Paystack, or Direct Bank.",
-          type: "error",
-        });
-        return;
-      }
-      if (method === "mpesa" && !/^[A-Z0-9]{8,15}$/i.test(code.trim())) {
-        toaster.create({
-          title: "M-Pesa receipt code required",
-          description: "Enter the M-Pesa confirmation code (8–15 letters/numbers).",
-          type: "error",
-        });
-        return;
-      }
-      if (method === "paystack" && !paystack.trim()) {
-        toaster.create({
-          title: "Paystack reference required",
-          type: "error",
-        });
-        return;
-      }
-      if (!coversInternet && !(asksDecoderFee && coversDecoder)) {
-        toaster.create({
-          title: "What did the payment cover?",
-          description: asksDecoderFee
-            ? "Check Internet/package and/or DSTV decoder for this plan."
-            : "Check Internet/package — payment must cover the selected plan.",
-          type: "error",
-        });
-        return;
-      }
-      setPaymentAlreadyMade(true);
-      setAdvancePaymentMethod(method);
-      setMpesaCode(method === "mpesa" ? code.trim().toUpperCase() : "");
-      setPaystackReference(method === "paystack" ? paystack.trim() : "");
-      setBankReference(method === "bank" ? bank.trim() : "");
-      setPaymentCoversInternet(coversInternet);
-      setPaymentCoversDecoder(asksDecoderFee ? coversDecoder : false);
-      setTrialPeriod(false);
-    } else if (!paymentAlreadyMade) {
-      // Cancelled before completing — stay on No payment
-      clearAdvancePaymentFields();
-    }
+  function advancePaymentReference(draft: NonNullable<typeof paymentStatusDraft>) {
+    if (draft.method === "mpesa") return draft.mpesaCode.trim().toUpperCase();
+    if (draft.method === "paystack") return draft.paystackReference.trim();
+    return draft.bankReference.trim();
+  }
+
+  function applyAdvancePaymentDraft(draft: NonNullable<typeof paymentStatusDraft>) {
+    const {
+      method,
+      mpesaCode: code,
+      paystackReference: paystack,
+      bankReference: bank,
+      coversInternet,
+      coversDecoder,
+      paymentDate: paidOn,
+    } = draft;
+    setPaymentAlreadyMade(true);
+    setAdvancePaymentMethod(method);
+    setMpesaCode(method === "mpesa" ? code.trim().toUpperCase() : "");
+    setPaystackReference(method === "paystack" ? paystack.trim() : "");
+    setBankReference(method === "bank" ? bank.trim() : "");
+    setPaymentCoversInternet(coversInternet);
+    setPaymentCoversDecoder(asksDecoderFee ? coversDecoder : false);
+    setPaymentDate(paidOn);
+    setTrialPeriod(false);
+    setPaymentLookupMiss(false);
+    setConfirmingPayment(false);
     setPaymentStatusOpen(false);
     setPaymentStatusDraft(null);
   }
+
+  function proceedWithoutAdvancePayment() {
+    paymentConfirmTicket.current += 1;
+    setPaymentAlreadyMade(false);
+    clearAdvancePaymentFields();
+    setPaymentLookupMiss(false);
+    setConfirmingPayment(false);
+    paymentStatusDismissedRef.current = true;
+    window.setTimeout(() => {
+      paymentStatusDismissedRef.current = false;
+    }, 400);
+    setPaymentStatusOpen(false);
+    setPaymentStatusDraft(null);
+  }
+
+  function closePaymentStatusModal(commit: boolean) {
+    if (commit) return;
+    paymentConfirmTicket.current += 1;
+    if (!paymentAlreadyMade) {
+      // Cancelled before completing — stay on No payment
+      clearAdvancePaymentFields();
+    }
+    setPaymentLookupMiss(false);
+    setConfirmingPayment(false);
+    paymentStatusDismissedRef.current = true;
+    window.setTimeout(() => {
+      paymentStatusDismissedRef.current = false;
+    }, 400);
+    setPaymentStatusOpen(false);
+    setPaymentStatusDraft(null);
+  }
+
+  async function saveAdvancePayment() {
+    if (!paymentStatusDraft || confirmingPayment) return;
+    const draft = paymentStatusDraft;
+    const {
+      method,
+      mpesaCode: code,
+      paystackReference: paystack,
+      coversInternet,
+      coversDecoder,
+      paymentDate: paidOn,
+    } = draft;
+    if (!method) {
+      toaster.create({
+        title: "Payment method required",
+        description: "Select M-Pesa, Paystack, or Direct Bank.",
+        type: "error",
+      });
+      return;
+    }
+    if (method === "mpesa" && !/^[A-Z0-9]{8,15}$/i.test(code.trim())) {
+      toaster.create({
+        title: "M-Pesa receipt code required",
+        description: "Enter the M-Pesa confirmation code (8–15 letters/numbers).",
+        type: "error",
+      });
+      return;
+    }
+    if (method === "paystack" && !paystack.trim()) {
+      toaster.create({
+        title: "Paystack reference required",
+        type: "error",
+      });
+      return;
+    }
+    if (!coversInternet && !(asksDecoderFee && coversDecoder)) {
+      toaster.create({
+        title: "What did the payment cover?",
+        description: asksDecoderFee
+          ? "Check Internet/package and/or DSTV decoder for this plan."
+          : "Check Internet/package — payment must cover the selected plan.",
+        type: "error",
+      });
+      return;
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(paidOn) || paidOn > todayYmd()) {
+      toaster.create({
+        title: "When was the payment made?",
+        description: "Enter the payment date. It cannot be in the future.",
+        type: "error",
+      });
+      return;
+    }
+    if (
+      coversInternet &&
+      !dueDateFromPaymentDate(paidOn, paymentFrequency, customPeriodDays)
+    ) {
+      toaster.create({
+        title: "Could not set the due date",
+        description: "Check the package billing frequency and the payment date.",
+        type: "error",
+      });
+      return;
+    }
+
+    const ticket = ++paymentConfirmTicket.current;
+    setConfirmingPayment(true);
+    setPaymentLookupMiss(false);
+    try {
+      const result = await api.confirmAdvancePayment({
+        method,
+        reference: advancePaymentReference(draft),
+      });
+      if (ticket !== paymentConfirmTicket.current) return;
+      if (result.found) {
+        const where = [
+          result.mpesa.found ? "M-Pesa logs" : "",
+          result.zoho.found ? "Zoho" : "",
+        ].filter(Boolean);
+        toaster.create({
+          title: "Payment confirmed",
+          description: where.length
+            ? `Found in ${where.join(" and ")}.`
+            : "The payment reference was found.",
+          type: "success",
+        });
+        applyAdvancePaymentDraft(draft);
+        return;
+      }
+      setPaymentLookupMiss(true);
+    } catch {
+      if (ticket !== paymentConfirmTicket.current) return;
+      toaster.create({
+        title: "Could not confirm payment",
+        description: "M-Pesa logs and Zoho could not be checked. Try again.",
+        type: "error",
+      });
+    } finally {
+      if (ticket === paymentConfirmTicket.current) setConfirmingPayment(false);
+    }
+  }
+
+  useEffect(() => {
+    setPaymentLookupMiss(false);
+  }, [
+    paymentStatusDraft?.method,
+    paymentStatusDraft?.mpesaCode,
+    paymentStatusDraft?.paystackReference,
+    paymentStatusDraft?.bankReference,
+  ]);
 
   const summaryItems = useMemo((): FormSummaryItem[] => {
     const agency = agencies.find((a) => String(a.id) === agencyId);
@@ -1268,7 +1507,9 @@ export function CustomerForm({
         label: "Extra decoders",
         value:
           extraDecoderCount > 0
-            ? `${extraDecoderCount} extra · first invoice ${formatCurrency(decoderFeeTotal)} (${extraDecoderCount + 1} × ${formatCurrency(decoderFee || 2900)}) · recurring ${formatCurrency(extraDecoderRecurringAmount)}`
+            ? isExistingIntake
+              ? `${extraDecoderCount} extra · recurring ${formatCurrency(extraDecoderRecurringAmount)}`
+              : `${extraDecoderCount} extra · first invoice ${formatCurrency(decoderFeeTotal)} (${extraDecoderCount + 1} × ${formatCurrency(decoderFee || 2900)}) · recurring ${formatCurrency(extraDecoderRecurringAmount)}`
             : "None (1 decoder included)",
       });
     }
@@ -1278,13 +1519,18 @@ export function CustomerForm({
           ? ` + extra TV ${formatCurrency(extraTvFeeAmount)}`
           : "";
       items.push({
-        label: !isEdit && decoderFeeTotal > 0 ? "First invoice" : "Package price",
+        label:
+          !isEdit && !isExistingIntake && decoderFeeTotal > 0
+            ? "First invoice"
+            : "Package price",
         value:
           !isEdit && campaignDiscountPercent > 0
             ? decoderFeeTotal > 0
               ? `${formatCurrency(displayPrice)} (pkg ${formatCurrency(packageAfterCampaign)} after ${campaignDiscountPercent}% off · list ${formatCurrency(packageAmount)}${extraTvNote} + decoder ${formatCurrency(decoderFeeTotal)})`
               : `${formatCurrency(displayPrice)} (${campaignDiscountPercent}% campaign off · list ${formatCurrency(packageAmount)}${extraTvNote})`
-            : !isEdit && (decoderFeeTotal > 0 || extraTvFeeAmount > 0)
+            : !isEdit &&
+                !isExistingIntake &&
+                (decoderFeeTotal > 0 || extraTvFeeAmount > 0)
               ? `${formatCurrency(displayPrice)} (pkg ${formatCurrency(packageAmount)}${extraTvNote}${
                   decoderFeeTotal > 0 ? ` + decoder ${formatCurrency(decoderFeeTotal)}` : ""
                 })`
@@ -1305,11 +1551,23 @@ export function CustomerForm({
         value: "30 days — first invoice after trial",
       });
     }
-    if (!isEdit && customerType === "C2B" && !trialPeriod) {
+    if (!isEdit && !isExistingIntake && customerType === "C2B" && !trialPeriod) {
       items.push({
         label: "Advance payment",
         value: paymentStatusSummaryLabel(),
       });
+      if (paymentAlreadyMade && paymentDate) {
+        items.push({
+          label: "Paid on",
+          value: formatDateOnly(paymentDate),
+        });
+      }
+      if (advanceServiceDueDate) {
+        items.push({
+          label: "Next due date",
+          value: `${formatDateOnly(advanceServiceDueDate)} (${freqLabel} from payment date)`,
+        });
+      }
       if (
         paymentAlreadyMade &&
         asksDecoderFee &&
@@ -1355,11 +1613,30 @@ export function CustomerForm({
     if (!isDstvOnly && isPpoe && ppoePassword.trim()) {
       items.push({ label: "PPPoE password", value: ppoePassword.trim() });
     }
-    if (showDstvSerialField && dstvDecoderSerial.trim()) {
-      items.push({ label: "DSTV IUC/Serial", value: dstvDecoderSerial.trim().toUpperCase() });
+    if (showDstvSerialField) {
+      const serials = [
+        dstvDecoderSerial,
+        ...resizeExtraDecoderSerials(extraDecoderSerials, extraDecoderCount),
+      ]
+        .map((serial) => serial.trim().toUpperCase())
+        .filter(Boolean);
+      if (serials.length > 1) {
+        serials.forEach((serial, index) => {
+          items.push({ label: `Decoder ${index + 1} IUC/Serial`, value: serial });
+        });
+      } else if (serials[0]) {
+        items.push({ label: "DSTV IUC/Serial", value: serials[0] });
+      }
     }
 
-    if (!isEdit && isDstvOnly) {
+    if (!isEdit && isExistingIntake) {
+      items.push({
+        label: "Next payment due",
+        value: nextPaymentDueDate ? formatDateOnly(nextPaymentDueDate) : "—",
+      });
+    }
+
+    if (!isEdit && isDstvOnly && !isExistingIntake) {
       items.push({
         label: "TISP",
         value: "Not applicable (DSTV Only — billed in Zoho)",
@@ -1453,6 +1730,7 @@ export function CustomerForm({
     tvCount,
     displayPrice,
     dstvDecoderSerial,
+    extraDecoderSerials,
     email,
     firstName,
     isEdit,
@@ -1480,6 +1758,8 @@ export function CustomerForm({
     shopLocation,
     trialPeriod,
     paymentAlreadyMade,
+    paymentDate,
+    advanceServiceDueDate,
     paymentCoversInternet,
     paymentCoversDecoder,
     packageHasDstv,
@@ -1505,6 +1785,8 @@ export function CustomerForm({
     installationTime,
     installationAssignmentMode,
     installationTechnicianId,
+    isExistingIntake,
+    nextPaymentDueDate,
   ]);
 
   function validateForm() {
@@ -1512,6 +1794,20 @@ export function CustomerForm({
       const ipResult = validateIpForBuilding(selectedBuilding, ipPrefix, ipLastOctet);
       if (!ipResult.ok) {
         toaster.create({ title: ipResult.error, type: "error" });
+        return false;
+      }
+      if (previewIp && typedIpReserved) {
+        toaster.create({
+          title: `${previewIp} is reserved. Choose another address.`,
+          type: "error",
+        });
+        return false;
+      }
+      if (previewIp && typedIpTaken) {
+        toaster.create({
+          title: `${previewIp} is already used.`,
+          type: "error",
+        });
         return false;
       }
     }
@@ -1523,8 +1819,8 @@ export function CustomerForm({
       return false;
     }
     if (
-      !isEdit &&
       isActive &&
+      (!isEdit || apartmentChangedInForm) &&
       occupancy &&
       !occupancy.available &&
       occupancy.tenant
@@ -1559,13 +1855,17 @@ export function CustomerForm({
         return false;
       }
     }
-    if (!isEdit && premiseType === "apartment" && !apartmentNumber.trim()) {
+    if (
+      premiseType === "apartment" &&
+      (!isEdit || isActive) &&
+      !apartmentNumber.trim()
+    ) {
       toaster.create({ title: "Enter the apartment number", type: "error" });
       return false;
     }
     if (
-      !isEdit &&
       premiseType === "apartment" &&
+      (!isEdit || apartmentChangedInForm) &&
       apartmentUnitLooksCompound(apartmentNumber, selectedBuilding)
     ) {
       toaster.create({
@@ -1642,6 +1942,32 @@ export function CustomerForm({
       });
       return false;
     }
+    if (requiresDstvSerial && extraDecoderCount > 0) {
+      const serials = [
+        dstvDecoderSerial,
+        ...resizeExtraDecoderSerials(extraDecoderSerials, extraDecoderCount),
+      ].map((serial) => serial.trim().toUpperCase());
+      const invalidIndex = serials.findIndex(
+        (serial, index) => index > 0 && serial.length > 0 && (serial.length < 4 || serial.length > 50)
+      );
+      if (invalidIndex >= 0) {
+        toaster.create({
+          title: `Decoder ${invalidIndex + 1} IUC/Serial is invalid`,
+          description: "Each decoder serial must be between 4 and 50 characters.",
+          type: "error",
+        });
+        return false;
+      }
+      const filled = serials.filter(Boolean);
+      if (new Set(filled).size !== filled.length) {
+        toaster.create({
+          title: "Decoder serials must be different",
+          description: "Each DSTV decoder needs its own IUC/serial number.",
+          type: "error",
+        });
+        return false;
+      }
+    }
     if (isPpoe && !isDstvOnly) {
       if (!ppoeUsername.trim()) {
         toaster.create({ title: "PPPoE username is required", type: "error" });
@@ -1662,6 +1988,20 @@ export function CustomerForm({
         return false;
       }
     }
+    if (isExistingIntake) {
+      if (
+        !/^\d{4}-\d{2}-\d{2}$/.test(nextPaymentDueDate) ||
+        nextPaymentDueDate < todayYmd()
+      ) {
+        toaster.create({
+          title: "Next payment due date required",
+          description:
+            "Enter the date they next need to pay. It cannot be in the past.",
+          type: "error",
+        });
+        return false;
+      }
+    }
     if (isEdit && isActive && !isDstvOnly && !onTisp && !tispDueDate.trim()) {
       toaster.create({
         title: "TISP due date required",
@@ -1670,7 +2010,7 @@ export function CustomerForm({
       });
       return false;
     }
-    if (!isEdit && customerType === "C2B" && !trialPeriod) {
+    if (!isEdit && !isExistingIntake && customerType === "C2B" && !trialPeriod) {
       if (paymentAlreadyMade) {
         if (!advancePaymentMethod) {
           toaster.create({
@@ -1713,6 +2053,24 @@ export function CustomerForm({
             description: asksDecoderFee
               ? "Check Internet/package and/or DSTV decoder for this plan."
               : "Check Internet/package — payment must cover the selected plan.",
+            type: "error",
+          });
+          openPaymentStatusModal();
+          return false;
+        }
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(paymentDate) || paymentDate > todayYmd()) {
+          toaster.create({
+            title: "When was the payment made?",
+            description: "Enter the payment date. It cannot be in the future.",
+            type: "error",
+          });
+          openPaymentStatusModal();
+          return false;
+        }
+        if (paymentCoversInternet && !advanceServiceDueDate) {
+          toaster.create({
+            title: "Could not set the due date",
+            description: "Check the package billing frequency and the payment date.",
             type: "error",
           });
           openPaymentStatusModal();
@@ -1778,14 +2136,26 @@ export function CustomerForm({
             premiseType === "shop" ? businessName.trim() : undefined,
           shopLocation:
             premiseType === "shop" ? shopLocation.trim() : undefined,
-          // Explicitly clear serial when building is not decoder.
-          dstvDecoderSerial: !buildingRequiresDecoderSerial
-            ? null
-            : requiresDstvSerial
-              ? dstvDecoderSerial.trim().toUpperCase()
-              : dstvDecoderSerial.trim()
-                ? dstvDecoderSerial.trim().toUpperCase()
-                : undefined,
+          // Explicitly clear serials when the building is not decoder.
+          // Without View DSTV IUC/Serial, omit so the API keeps the on-file value.
+          ...(canEditDstvSerialFields
+            ? {
+                dstvDecoderSerial: !buildingRequiresDecoderSerial
+                  ? null
+                  : requiresDstvSerial
+                    ? dstvDecoderSerial.trim().toUpperCase()
+                    : dstvDecoderSerial.trim()
+                      ? dstvDecoderSerial.trim().toUpperCase()
+                      : undefined,
+                dstvExtraDecoderSerials:
+                  buildingRequiresDecoderSerial && requiresDstvSerial
+                    ? resizeExtraDecoderSerials(
+                        extraDecoderSerials,
+                        extraDecoderCount
+                      ).map((serial) => serial.trim().toUpperCase())
+                    : [],
+              }
+            : {}),
           ...(isPpoe && !isDstvOnly
             ? {
                 ppoeUsername: ppoeUsername.trim().toUpperCase(),
@@ -1825,16 +2195,32 @@ export function CustomerForm({
                       )) ||
                   undefined,
                 tispDueDate: tispDueDate.trim() || undefined,
+                tispDueDateEdited:
+                  (tispDueDateTouched &&
+                    tispDueDate.trim() !== loadedTispDueDate.trim()) ||
+                  undefined,
+                recurringFromDueDate:
+                  createRecurringInvoice || updateZohoRecurring || undefined,
               }
             : isActive
               ? { tispDueDate: tispDueDate.trim() || undefined }
               : {}),
         });
 
+        const recurringResult = res.zoho?.ok ? res.zoho.recurring : null;
+        const recurringNote = recurringResult?.created
+          ? "Zoho recurring created."
+          : recurringResult?.updated && recurringResult.startDate
+            ? `Next Zoho invoice: ${recurringResult.startDate}.`
+            : recurringResult?.reason === "no_active_recurring"
+              ? "No active Zoho recurring profile to reschedule."
+              : "";
         if (res.tisp && !res.tisp.ok) {
           toaster.create({
             title: "Customer updated",
-            description: `TISP sync failed: ${res.tisp.error}`,
+            description: `TISP sync failed: ${res.tisp.error}${
+              recurringNote ? ` ${recurringNote}` : ""
+            }`,
             type: "warning",
             duration: 10000,
           });
@@ -1845,12 +2231,35 @@ export function CustomerForm({
             type: "warning",
             duration: 10000,
           });
+        } else if (recurringResult?.startDateWarning) {
+          toaster.create({
+            title: "Customer updated",
+            description: `Zoho recurring: ${recurringResult.startDateWarning}`,
+            type: "warning",
+            duration: 10000,
+          });
         } else {
           const dueHint =
             res.customer?.tispDueDate ||
             (typeof res.tisp?.dueDate === "string" ? res.tisp.dueDate : null);
           const zohoParts: string[] = [];
-          if (res.zoho?.created) zohoParts.push("Zoho contact created");
+          if (res.apartmentChanged && res.previousCustomerNumber) {
+            zohoParts.push(
+              `Customer # ${res.previousCustomerNumber} → ${
+                res.customer?.customerNumber || ""
+              }`
+            );
+            zohoParts.push("synced to TISP & Zoho (no customer email)");
+          }
+          if (res.zoho?.replacedInaccessibleContact && res.zoho?.created) {
+            zohoParts.push(
+              "Zoho contact recreated (the previous contact was inaccessible)"
+            );
+          } else if (res.zoho?.replacedInaccessibleContact) {
+            zohoParts.push(
+              "Zoho contact relinked (the previous contact was inaccessible)"
+            );
+          } else if (res.zoho?.created) zohoParts.push("Zoho contact created");
           else if (res.zoho?.updated || res.zoho?.contactUpdated) {
             zohoParts.push("Zoho contact updated");
           }
@@ -1864,9 +2273,13 @@ export function CustomerForm({
                 ? `recurring send ${res.zoho.recurring.startDate}`
                 : "recurring updated"
             );
+          } else if (res.zoho?.recurring?.reason === "no_active_recurring") {
+            zohoParts.push("no active Zoho recurring to reschedule");
           }
           toaster.create({
-            title: "Customer updated",
+            title: res.apartmentChanged
+              ? "Apartment updated"
+              : "Customer updated",
             description:
               zohoParts.length > 0
                 ? `${zohoParts.join(" · ")}${
@@ -1884,7 +2297,7 @@ export function CustomerForm({
             type: "success",
           });
         }
-        if (res.customer?.tispDueDate || res.tisp?.dueDate) {
+        if (res.tisp?.ok !== false && (res.customer?.tispDueDate || res.tisp?.dueDate)) {
           setTispDueDate(
             toDateInputValue(res.customer?.tispDueDate) ||
               toDateInputValue(
@@ -1955,18 +2368,25 @@ export function CustomerForm({
         dstvDecoderSerial: requiresDstvSerial
           ? dstvDecoderSerial.trim().toUpperCase()
           : undefined,
+        dstvExtraDecoderSerials: requiresDstvSerial
+          ? resizeExtraDecoderSerials(extraDecoderSerials, extraDecoderCount).map((serial) =>
+              serial.trim().toUpperCase()
+            )
+          : undefined,
         ...(isPpoe && !isDstvOnly
           ? {
               ppoeUsername: ppoeUsername.trim().toUpperCase(),
               ppoePassword: ppoePassword.trim(),
             }
           : {}),
-        trialPeriod: trialPeriod || undefined,
+        trialPeriod: isExistingIntake ? undefined : trialPeriod || undefined,
+        nextPaymentDueDate: isExistingIntake ? nextPaymentDueDate : undefined,
         installationDate: installationDate || undefined,
         installationTime: installationTime || undefined,
         installationAssignmentMode,
         installationTechnicianId: installationTechnicianId || undefined,
         campaignId:
+          !isExistingIntake &&
           customerType === "C2B" &&
           !trialPeriod &&
           activeCampaign?.id
@@ -1989,7 +2409,15 @@ export function CustomerForm({
             ? referredByCustomerNumber.trim().toUpperCase()
             : undefined,
         paymentAlreadyMade:
-          customerType === "C2B" && paymentAlreadyMade === true ? true : undefined,
+          !isExistingIntake &&
+          customerType === "C2B" &&
+          paymentAlreadyMade === true
+            ? true
+            : undefined,
+        paymentDate:
+          customerType === "C2B" && paymentAlreadyMade === true
+            ? paymentDate
+            : undefined,
         paymentMethod:
           customerType === "C2B" &&
           paymentAlreadyMade === true &&
@@ -2032,43 +2460,84 @@ export function CustomerForm({
         isDstvOnly || res.tisp?.skipped
           ? " · billed in Zoho (not TISP)"
           : "";
+      const iptvNote =
+        res.iptv && !res.iptv.skipped
+          ? res.iptv.ok
+            ? res.iptv.created
+              ? " · created on media server"
+              : " · linked on media server"
+            : ` · media server failed: ${res.iptv.error || "unknown error"}`
+          : res.iptv?.reason === "no_default_package"
+            ? " · media server skipped (set default package in IPTV settings)"
+            : "";
+      const iptvFailed = Boolean(
+        res.iptv && res.iptv.ok === false && !res.iptv.skipped
+      );
 
       if (!res.tisp.ok && !isExistingIntake) {
         toaster.create({
           title: `Customer ${res.customer.customerNumber} saved locally`,
-          description: `TISP registration failed: ${res.tisp.error}`,
+          description: `TISP registration failed: ${res.tisp.error}${iptvNote}`,
           type: "warning",
           duration: 12000,
         });
-      } else if (res.zoho && res.zoho.ok === false) {
+      } else if (res.zoho && res.zoho.ok === false && !isExistingIntake) {
         toaster.create({
           title: `Customer ${res.customer.customerNumber} created`,
-          description: `Zoho billing setup failed: ${res.zoho.error}`,
+          description: `Zoho billing setup failed: ${res.zoho.error}${iptvNote}`,
+          type: "warning",
+          duration: 12000,
+        });
+      } else if (iptvFailed && !isExistingIntake) {
+        toaster.create({
+          title: `Customer ${res.customer.customerNumber} created`,
+          description: `Media server provisioning failed: ${
+            res.iptv?.error || "unknown error"
+          }. You can retry from bulk Create on media server.`,
           type: "warning",
           duration: 12000,
         });
       } else if (isExistingIntake) {
+        const recurring = res.zoho?.recurring;
+        const recurringReady = Boolean(recurring?.created || recurring?.updated);
+        const recurringProblem = recurring?.error || recurring?.reason;
         const zohoNote = !res.zoho?.ok
-          ? `Zoho link failed: ${res.zoho?.error || "unknown error"}`
-          : res.zoho.contactCreated
-            ? "No Zoho match — a new contact was created. Onboarding invoice was not sent."
-            : "Linked the existing Zoho contact. Onboarding invoice was not sent.";
-        const tispNote = !res.tisp.ok
+          ? `Zoho setup failed: ${res.zoho?.error || "unknown error"}`
+          : customerType === "B2B"
+            ? recurringReady
+              ? "On the agency in Zoho. Added to the recurring invoice. No email or onboarding invoice."
+              : `On the agency in Zoho, but the recurring invoice was not updated${
+                  recurringProblem ? `: ${recurringProblem}` : ""
+                }. No email or onboarding invoice.`
+            : recurringReady
+              ? `On Zoho. Recurring invoice starts ${
+                  recurring?.startDate || "on the next cycle"
+                }. No email or onboarding invoice.`
+              : `On Zoho, but the recurring invoice was not created${
+                  recurringProblem ? `: ${recurringProblem}` : ""
+                }. No email or onboarding invoice.`;
+        const tispFailed = !isDstvOnly && !res.tisp?.skipped && !res.tisp.ok;
+        const tispNote = tispFailed
           ? ` TISP registration failed: ${res.tisp.error}`
           : isDstvOnly || res.tisp?.skipped
             ? " DSTV Only was not created on TISP."
-            : " Created on TISP.";
+            : ` Created on TISP${
+                res.tisp.dueDate ? ` (due ${String(res.tisp.dueDate).slice(0, 10)})` : ""
+              }.`;
         toaster.create({
           title: `Customer ${res.customer.customerNumber} saved`,
-          description: `${zohoNote}${tispNote}`,
-          type: res.zoho?.ok ? "success" : "warning",
+          description: `${zohoNote}${tispNote}${iptvNote}`,
+          type:
+            res.zoho?.ok && !tispFailed && recurringReady && !iptvFailed
+              ? "success"
+              : "warning",
           duration: 12000,
         });
       } else if (res.zoho?.billingSkipped) {
         toaster.create({
           title: "Customer created",
-          description: `${res.customer.customerNumber} — linked existing Zoho contact. Signup invoice and recurring were skipped; enable them when editing the customer if needed.`,
-          type: "success",
+          description: `${res.customer.customerNumber} — linked existing Zoho contact. Signup invoice and recurring were skipped; enable them when editing the customer if needed.${iptvNote}`,
+          type: iptvFailed ? "warning" : "success",
           duration: 12000,
         });
       } else if (res.zoho?.invoice?.paid) {
@@ -2113,9 +2582,11 @@ export function CustomerForm({
             res.zoho.recurring?.created || res.zoho.recurring?.updated
               ? " · recurring set up"
               : ""
-          }${dstvZohoNote}`.trim(),
+          }${dstvZohoNote}${iptvNote}`.trim(),
           type:
-            res.zoho.invoice.paymentMatch === false || outstanding?.error
+            res.zoho.invoice.paymentMatch === false ||
+            outstanding?.error ||
+            iptvFailed
               ? "warning"
               : "success",
           duration: 14000,
@@ -2123,7 +2594,7 @@ export function CustomerForm({
       } else if (res.zoho?.invoice?.paymentError) {
         toaster.create({
           title: `Customer ${res.customer.customerNumber} created`,
-          description: `Signup invoice created but payment reconciliation failed: ${res.zoho.invoice.paymentError}. Mark the invoice paid from Billing if needed.`,
+          description: `Signup invoice created but payment reconciliation failed: ${res.zoho.invoice.paymentError}. Mark the invoice paid from Billing if needed.${iptvNote}`,
           type: "warning",
           duration: 14000,
         });
@@ -2151,11 +2622,11 @@ export function CustomerForm({
                 res.zoho?.recurring?.created || res.zoho?.recurring?.updated
                   ? " · recurring set up"
                   : ""
-              }${dstvZohoNote}`
+              }${dstvZohoNote}${iptvNote}`
             : invoiceBits.length
-              ? `${res.customer.customerNumber} — ${invoiceBits.join(" · ")}${dstvZohoNote}`
-              : `${res.customer.customerNumber}${dstvZohoNote}`,
-          type: "success",
+              ? `${res.customer.customerNumber} — ${invoiceBits.join(" · ")}${dstvZohoNote}${iptvNote}`
+              : `${res.customer.customerNumber}${dstvZohoNote}${iptvNote}`,
+          type: iptvFailed ? "warning" : "success",
           duration: 10000,
         });
       }
@@ -2184,7 +2655,19 @@ export function CustomerForm({
         "";
 
   const formBody = (
-    <form onSubmit={handleSubmit} autoComplete="off">
+    <form
+      onSubmit={handleSubmit}
+      autoComplete="off"
+      data-draft-scope={
+        customer
+          ? `customer:${customer.id}`
+          : leadPrefill
+            ? `lead:${leadPrefill.id}`
+            : existingCustomer
+              ? "existing-customer"
+              : "new-customer"
+      }
+    >
       <Stack gap={4}>
         <FormSection
           title="Location"
@@ -2302,42 +2785,78 @@ export function CustomerForm({
               ) : null}
             </>
           ) : (
-          <Field.Root required w="full">
-            <Field.Label>Apartment number</Field.Label>
-            <Input
-              w="full"
-              value={apartmentNumber}
-              onChange={(e) => setApartmentNumber(apartmentUnitInput(e.target.value))}
-              placeholder="e.g. 4G"
-              maxLength={APARTMENT_UNIT_MAX}
-              autoCapitalize="characters"
-              autoCorrect="off"
-              spellCheck={false}
-              readOnly={isEdit || !isActive}
-              disabled={fieldsDisabled}
-              bg={isEdit || !isActive ? "gray.50" : undefined}
-            />
-            {!isEdit &&
-            apartmentUnitLooksCompound(apartmentNumber, selectedBuilding) ? (
-              <Text fontSize="xs" color="red.600" mt={1}>
-                Enter the unit only (e.g. 4G) and put the block in Block.
-              </Text>
-            ) : null}
-            {!isEdit && isActive && occupancyChecking && apartmentNumber.trim() && buildingId ? (
-              <Text fontSize="xs" color="fg.muted" mt={1}>
-                Checking apartment availability…
-              </Text>
-            ) : !isEdit && isActive && occupancy && !occupancy.available && occupancy.tenant ? (
-              <Text fontSize="xs" color="red.600" mt={1}>
-                Apartment {occupancy.tenant.apartmentNumber} already has an active tenant:{" "}
-                {occupancy.tenant.customerName} ({occupancy.tenant.customerNumber})
-              </Text>
-            ) : !isEdit && isActive && occupancy?.available && apartmentNumber.trim() && buildingId ? (
-              <Text fontSize="xs" color="green.700" mt={1}>
-                Apartment is available
-              </Text>
-            ) : null}
-          </Field.Root>
+            <>
+              <Field.Root required w="full">
+                <Field.Label>Apartment number</Field.Label>
+                <Input
+                  w="full"
+                  value={apartmentNumber}
+                  onChange={(e) =>
+                    setApartmentNumber(apartmentUnitInput(e.target.value))
+                  }
+                  placeholder="e.g. 4G"
+                  maxLength={APARTMENT_UNIT_MAX}
+                  autoCapitalize="characters"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  readOnly={!isActive}
+                  disabled={fieldsDisabled}
+                  bg={!isActive ? "gray.50" : undefined}
+                />
+                {(!isEdit || apartmentChangedInForm) &&
+                apartmentUnitLooksCompound(apartmentNumber, selectedBuilding) ? (
+                  <Text fontSize="xs" color="red.600" mt={1}>
+                    Enter the unit only (e.g. 4G) and put the block in Block.
+                  </Text>
+                ) : null}
+                {isActive &&
+                (!isEdit || apartmentChangedInForm) &&
+                occupancyChecking &&
+                apartmentNumber.trim() &&
+                buildingId ? (
+                  <Text fontSize="xs" color="fg.muted" mt={1}>
+                    Checking apartment availability…
+                  </Text>
+                ) : isActive &&
+                  (!isEdit || apartmentChangedInForm) &&
+                  occupancy &&
+                  !occupancy.available &&
+                  occupancy.tenant ? (
+                  <Text fontSize="xs" color="red.600" mt={1}>
+                    Apartment {occupancy.tenant.apartmentNumber} already has an
+                    active tenant: {occupancy.tenant.customerName} (
+                    {occupancy.tenant.customerNumber})
+                  </Text>
+                ) : isActive &&
+                  (!isEdit || apartmentChangedInForm) &&
+                  occupancy?.available &&
+                  apartmentNumber.trim() &&
+                  buildingId ? (
+                  <Text fontSize="xs" color="green.700" mt={1}>
+                    Apartment is available
+                  </Text>
+                ) : null}
+              </Field.Root>
+              {isEdit ? (
+                <Field.Root w="full">
+                  <Field.Label>Customer number</Field.Label>
+                  <Input
+                    value={editCustomerNumberDisplay}
+                    readOnly
+                    bg="bg.subtle"
+                    fontFamily="mono"
+                  />
+                  {apartmentChangedInForm &&
+                  previewCustomerNumber &&
+                  previewCustomerNumber !== customer?.customerNumber ? (
+                    <Text fontSize="xs" color="orange.700" mt={1}>
+                      Will change from {customer?.customerNumber} →{" "}
+                      {previewCustomerNumber}
+                    </Text>
+                  ) : null}
+                </Field.Root>
+              ) : null}
+            </>
           )}
           <Field.Root w="full">
             <Field.Label>Block</Field.Label>
@@ -2396,20 +2915,7 @@ export function CustomerForm({
               </Field.Root>
               {tvCountField}
               {extraDecoderField}
-              {showDstvSerialField && (
-                <Field.Root required={requiresDstvSerial} gridColumn={{ md: "span 2" }}>
-                  <Field.Label>DSTV decoder IUC/Serial number</Field.Label>
-                  <Input
-                    value={dstvDecoderSerial}
-                    onChange={(e) => setDstvDecoderSerial(e.target.value.toUpperCase())}
-                    placeholder="e.g. H7G4K2M9P1"
-                    fontFamily="mono"
-                    readOnly={!isActive}
-                    disabled={fieldsDisabled}
-                    bg={!isActive ? "gray.50" : undefined}
-                  />
-                </Field.Root>
-              )}
+              {dstvSerialFields}
             </>
           ) : (
             <>
@@ -2548,20 +3054,7 @@ export function CustomerForm({
               </Text>
             </Box>
           )}
-          {showDstvSerialField && (
-            <Field.Root required={requiresDstvSerial} gridColumn={{ md: "span 2" }}>
-              <Field.Label>DSTV decoder IUC/Serial number</Field.Label>
-              <Input
-                value={dstvDecoderSerial}
-                onChange={(e) => setDstvDecoderSerial(e.target.value.toUpperCase())}
-                placeholder="e.g. H7G4K2M9P1"
-                fontFamily="mono"
-                readOnly={!isActive}
-                disabled={fieldsDisabled}
-                bg={!isActive ? "gray.50" : undefined}
-              />
-            </Field.Root>
-          )}
+          {dstvSerialFields}
           {paymentFrequency === "custom" && (
             <Field.Root required gridColumn={{ md: "span 2" }}>
               <Field.Label>Custom period (days)</Field.Label>
@@ -2577,6 +3070,20 @@ export function CustomerForm({
               />
             </Field.Root>
           )}
+          {isExistingIntake ? (
+            <Field.Root required gridColumn={{ md: "span 2" }}>
+              <Field.Label>Next payment due date</Field.Label>
+              <DateField
+                value={nextPaymentDueDate}
+                onChange={setNextPaymentDueDate}
+                min={todayYmd()}
+                disabled={fieldsDisabled}
+                placeholder="Select date"
+              />
+            </Field.Root>
+          ) : null}
+          {!isExistingIntake ? (
+          <>
           <Field.Root
             gridColumn={
               !isEdit && customerType === "C2B" && !trialPeriod
@@ -2608,14 +3115,14 @@ export function CustomerForm({
               <option value="yes">30-day trial</option>
             </SelectField>
           </Field.Root>
-          {!isEdit && customerType === "C2B" && !trialPeriod ? (
+          {!isEdit && !isExistingIntake && customerType === "C2B" && !trialPeriod ? (
             <Field.Root>
               <Field.Label>Has the customer already paid?</Field.Label>
               <SelectField
                 disabled={fieldsDisabled || !isActive}
+                persistDraft={false}
                 fieldProps={{
-                  value:
-                    paymentAlreadyMade || paymentStatusOpen ? "yes" : "no",
+                  value: paymentAlreadyMade ? "yes" : "no",
                   onChange: (e) => {
                     if (e.target.value === "yes") {
                       openPaymentStatusModal();
@@ -2648,6 +3155,7 @@ export function CustomerForm({
             </Field.Root>
           ) : null}
           {!isEdit &&
+          !isExistingIntake &&
           customerType === "C2B" &&
           !trialPeriod &&
           activeCampaigns.length > 0 ? (
@@ -2708,6 +3216,8 @@ export function CustomerForm({
               </Field.Root>
             </>
           ) : null}
+          </>
+          ) : null}
             </>
           )}
         </FormSection>
@@ -2740,18 +3250,13 @@ export function CustomerForm({
               </Field.Label>
               <DateField
                 value={tispDueDate}
-                onChange={setTispDueDate}
+                onChange={(value) => {
+                  setTispDueDateTouched(true);
+                  setTispDueDate(value);
+                }}
                 disabled={fieldsDisabled || integrationsLoading}
                 placeholder="Select due date"
               />
-              {tispDueDate ? (
-                <Field.HelperText>
-                  Recurring invoice is sent 7 days before this date
-                  {subtractLocalDays(7, tispDueDate)
-                    ? ` (${formatDateOnly(subtractLocalDays(7, tispDueDate))}).`
-                    : "."}
-                </Field.HelperText>
-              ) : null}
             </Field.Root>
           </FormSection>
         ) : null}
@@ -3147,33 +3652,44 @@ export function CustomerForm({
               <Box gridColumn={{ md: "span 2" }}>
                 <Field.Root required>
                   <Field.Label>IP address</Field.Label>
-                  <Flex
-                    direction={{ base: "column", sm: "row" }}
-                    gap={3}
-                    align={{ sm: "stretch" }}
-                  >
+                  <Flex mt={2} gap={3} align="center" flexWrap="wrap">
                     {ipRules.prefixes.length > 1 ? (
-                      <Box maxW={{ sm: "220px" }} w={{ base: "100%", sm: "auto" }} flexShrink={0}>
+                      <Box w={{ base: "100%", sm: "150px" }} flexShrink={0}>
                         <SelectField
                           disabled={fieldsDisabled}
                           fieldProps={{
                             value: ipPrefix,
                             onChange: (e) => setIpPrefix(e.target.value),
                             fontFamily: "mono",
+                            "aria-label": "Address range",
                           }}
                         >
                           {ipRules.prefixes.map((p) => (
                             <option key={p} value={p}>
-                              {p}x
+                              {p.replace(/\.$/, "")}
                             </option>
                           ))}
                         </SelectField>
                       </Box>
                     ) : null}
+                    <Box w={{ base: "100%", sm: "240px" }} flexShrink={0}>
+                      <FreeIpSelect
+                        choices={freeIpChoices}
+                        previewIp={previewIp || ""}
+                        loading={ipSuggestLoading}
+                        disabled={fieldsDisabled}
+                        onSelect={(suggestion) => {
+                          setIpPrefix(suggestion.prefix);
+                          setIpLastOctet(String(suggestion.lastOctet));
+                        }}
+                      />
+                    </Box>
+                    <Text fontSize="sm" color="fg.muted" flexShrink={0}>
+                      or enter IP manually
+                    </Text>
                     <Flex
                       align="stretch"
-                      flex={1}
-                      minW={0}
+                      w={{ base: "100%", sm: "220px" }}
                       borderWidth="1px"
                       borderColor="border"
                       borderRadius="md"
@@ -3204,8 +3720,8 @@ export function CustomerForm({
                         max={254}
                         value={ipLastOctet}
                         onChange={(e) => setIpLastOctet(e.target.value)}
-                        placeholder="1–254"
-                        aria-label="Host number"
+                        placeholder="2–254"
+                        aria-label="Last number of the IP address"
                         flex={1}
                         minW={0}
                         disabled={fieldsDisabled}
@@ -3213,16 +3729,31 @@ export function CustomerForm({
                       />
                     </Flex>
                   </Flex>
-                  {previewIp ? (
-                    <Text mt={2} fontSize="sm" fontFamily="mono" color="fg">
-                      Will save: {previewIp}
-                      {isEdit &&
-                      customer?.ipAddress &&
-                      customer.ipAddress !== previewIp
-                        ? ` (was ${customer.ipAddress})`
-                        : ""}
+                  {ipSuggestError ? (
+                    <Text mt={2} fontSize="sm" color="fg.muted">
+                      Free addresses could not be loaded.
                     </Text>
-                  ) : previewIpResult.ok === false ? (
+                  ) : ipSuggestPlan && ipSuggestPlan.suggestions.length === 0 && !isOwnAddress ? (
+                    <Text mt={2} fontSize="sm" color="red.500">
+                      {ipSuggestPlan.message || "Every address on this building is already taken."}
+                    </Text>
+                  ) : previewIp && typedIpReserved ? (
+                    <Text mt={2} fontSize="sm" color="red.500">
+                      {previewIp} is reserved. Choose another address.
+                    </Text>
+                  ) : previewIp && typedIpTaken ? (
+                    <Text mt={2} fontSize="sm" color="red.500">
+                      {previewIp} is already used.
+                    </Text>
+                  ) : previewIp && typedIpReleasable ? (
+                    <Text mt={2} fontSize="sm" color="orange.600">
+                      {previewIp} belonged to a cancelled customer.
+                    </Text>
+                  ) : isEdit && previewIp && customer?.ipAddress && customer.ipAddress !== previewIp ? (
+                    <Text mt={2} fontSize="sm" color="fg.muted">
+                      Was {customer.ipAddress}.
+                    </Text>
+                  ) : previewIpResult.ok === false && ipLastOctet.trim() ? (
                     <Text mt={2} fontSize="sm" color="red.500">
                       {previewIpResult.error}
                     </Text>
@@ -3322,10 +3853,8 @@ export function CustomerForm({
       <Dialog.Body px={5} py={4}>
         <FormSubmitSummary
           description={
-            isEdit
+            isEdit || isExistingIntake
               ? undefined
-              : isExistingIntake
-                ? "No onboarding invoice. DSTV Only is not created on TISP."
               : trialPeriod
                 ? "Creates with a 30-day trial — no signup invoice."
                 : paymentAlreadyMade === true
@@ -3374,7 +3903,14 @@ export function CustomerForm({
               {asksDecoderFee &&
               paymentCoversInternet &&
               !paymentCoversDecoder
-                ? `This customer is on a DSTV package but payment covers Internet only. We will mark the package invoice paid and create a separate unpaid decoder invoice for ${formatCurrency(decoderFeeTotal)} (emailed to the customer).`
+                ? `This customer is on a DSTV package but payment covers Internet only. We will mark the package invoice paid and create a separate unpaid decoder invoice for ${formatCurrency(decoderFeeTotal)} (emailed to the customer).${
+                    advanceServiceDueDate
+                      ? ` Next due date ${formatDateOnly(advanceServiceDueDate)} (${
+                          PAYMENT_FREQUENCIES.find((f) => f.value === paymentFrequency)?.label ||
+                          paymentFrequency
+                        } from ${formatDateOnly(paymentDate)}).`
+                      : ""
+                  }`
                 : asksDecoderFee &&
                     !paymentCoversInternet &&
                     paymentCoversDecoder
@@ -3383,7 +3919,14 @@ export function CustomerForm({
                       asksDecoderFee && paymentCoversDecoder
                         ? ` + decoder ${formatCurrency(decoderFeeTotal)}`
                         : ""
-                    }. We will create the Zoho invoice from this package, attach the payment reference, and mark it paid. Any shortfall vs the plan total gets a separate unpaid balance invoice.`}
+                    }. We will create the Zoho invoice from this package, attach the payment reference, and mark it paid. Any shortfall vs the plan total gets a separate unpaid balance invoice.${
+                      advanceServiceDueDate
+                        ? ` Next due date ${formatDateOnly(advanceServiceDueDate)} (${
+                            PAYMENT_FREQUENCIES.find((f) => f.value === paymentFrequency)?.label ||
+                            paymentFrequency
+                          } from ${formatDateOnly(paymentDate)}).`
+                        : ""
+                    }`}
             </Text>
           </Box>
         ) : null}
@@ -3420,7 +3963,7 @@ export function CustomerForm({
     <AppDialog
       open={paymentStatusOpen}
       onOpenChange={(details) => {
-        if (!details.open) closePaymentStatusModal(false);
+        if (!details.open && !confirmingPayment) closePaymentStatusModal(false);
       }}
       maxW="sm"
       zIndex={embedded ? NESTED_APP_DIALOG_Z_INDEX : undefined}
@@ -3431,9 +3974,32 @@ export function CustomerForm({
       </Dialog.Header>
       <Dialog.Body px={5} py={4} flex="none">
         <Stack gap={3}>
+          {confirmingPayment ? (
+            <Flex align="center" gap={2} color="fg.muted">
+              <Spinner size="sm" color="brand.600" />
+              <Text fontSize="sm">Confirming payment</Text>
+            </Flex>
+          ) : null}
+          {paymentLookupMiss ? (
+            <Box
+              bg="red.50"
+              border="1px solid"
+              borderColor="red.100"
+              borderRadius="md"
+              px={3}
+              py={2.5}
+            >
+              <Text fontSize="sm" color="red.900">
+                Payment could not be found in M-Pesa logs or Zoho. Proceed and
+                the customer will receive an invoice.
+              </Text>
+            </Box>
+          ) : null}
           <Field.Root required>
             <Field.Label>Payment method</Field.Label>
             <SelectField
+              disabled={confirmingPayment}
+              persistDraft={false}
               fieldProps={{
                 value: paymentStatusDraft?.method || "",
                 onChange: (e) => {
@@ -3485,6 +4051,7 @@ export function CustomerForm({
                 placeholder="e.g. UH39A1LI2Y"
                 fontFamily="mono"
                 autoComplete="off"
+                disabled={confirmingPayment}
               />
             </Field.Root>
           ) : null}
@@ -3504,6 +4071,7 @@ export function CustomerForm({
                 placeholder="Paystack transaction or Zoho reference"
                 fontFamily="mono"
                 autoComplete="off"
+                disabled={confirmingPayment}
               />
             </Field.Root>
           ) : null}
@@ -3522,9 +4090,25 @@ export function CustomerForm({
                 }
                 placeholder="Bank slip / transfer reference"
                 autoComplete="off"
+                disabled={confirmingPayment}
               />
             </Field.Root>
           ) : null}
+
+          <Field.Root required>
+            <Field.Label>When was the payment made?</Field.Label>
+            <DateField
+              value={paymentStatusDraft?.paymentDate || ""}
+              max={todayYmd()}
+              disabled={confirmingPayment}
+              onChange={(value) =>
+                setPaymentStatusDraft((prev) =>
+                  prev ? { ...prev, paymentDate: value } : prev
+                )
+              }
+              placeholder="Payment date"
+            />
+          </Field.Root>
 
           {paymentStatusDraft?.method ? (
             <Box
@@ -3538,6 +4122,7 @@ export function CustomerForm({
               <Stack gap={2}>
                 <Checkbox.Root
                   checked={paymentStatusDraft.coversInternet}
+                  disabled={confirmingPayment}
                   onCheckedChange={(details) =>
                     setPaymentStatusDraft((prev) =>
                       prev
@@ -3566,6 +4151,7 @@ export function CustomerForm({
                 {asksDecoderFee ? (
                   <Checkbox.Root
                     checked={paymentStatusDraft.coversDecoder}
+                    disabled={confirmingPayment}
                     onCheckedChange={(details) =>
                       setPaymentStatusDraft((prev) =>
                         prev
@@ -3608,15 +4194,27 @@ export function CustomerForm({
         </Stack>
       </Dialog.Body>
       <Dialog.Footer px={5} py={3} borderTopWidth="1px" borderColor="border.muted" gap={2}>
-        <Button variant="ghost" onClick={() => closePaymentStatusModal(false)}>
+        <Button
+          variant="ghost"
+          disabled={confirmingPayment}
+          onClick={() => closePaymentStatusModal(false)}
+        >
           Cancel
         </Button>
-        <Button
-          colorPalette="brand"
-          onClick={() => closePaymentStatusModal(true)}
-        >
-          Save
-        </Button>
+        {paymentLookupMiss ? (
+          <Button colorPalette="brand" onClick={() => proceedWithoutAdvancePayment()}>
+            Proceed
+          </Button>
+        ) : (
+          <Button
+            colorPalette="brand"
+            loading={confirmingPayment}
+            disabled={confirmingPayment}
+            onClick={() => void saveAdvancePayment()}
+          >
+            {confirmingPayment ? "Confirming payment" : "Save"}
+          </Button>
+        )}
       </Dialog.Footer>
     </AppDialog>
   );
@@ -3655,16 +4253,6 @@ export function CustomerForm({
                     ? "New shop"
                     : "New customer"}
           </Heading>
-          {leadPrefill ? (
-            <Text fontSize="sm" color="fg.muted" mt={1} maxW="640px">
-              Details came from the public signup link. Confirm building, package,
-              and contact information before creating the full customer.
-            </Text>
-          ) : isExistingIntake ? (
-            <Text fontSize="sm" color="fg.muted" mt={1} maxW="640px">
-              No onboarding invoice. DSTV Only is not created on TISP.
-            </Text>
-          ) : null}
         </Box>
         {previewCode && (
           <Box
@@ -3685,7 +4273,7 @@ export function CustomerForm({
             {displayPrice != null && (
               <Text fontSize="sm" color="brand.700" mt={0.5}>
                 {formatCurrency(displayPrice)}
-                {!isEdit && decoderFeeTotal > 0 && (
+                {!isEdit && !isExistingIntake && decoderFeeTotal > 0 && (
                   <Text as="span" fontSize="xs" display="block" color="brand.600">
                     first invoice incl. {formatCurrency(decoderFeeTotal)} decoder
                     {extraDecoderCount > 0
@@ -3704,6 +4292,18 @@ export function CustomerForm({
               <Text fontSize="xs" color="brand.600" mt={0.5} fontFamily="mono">
                 {previewIp}
               </Text>
+            )}
+            {showDstvSerialField && extraDecoderCount > 0 && (
+              <Stack gap={0} mt={1}>
+                {[
+                  dstvDecoderSerial,
+                  ...resizeExtraDecoderSerials(extraDecoderSerials, extraDecoderCount),
+                ].map((serial, index) => (
+                  <Text key={index} fontSize="xs" fontFamily="mono" color="brand.700">
+                    Decoder {index + 1}: {serial.trim().toUpperCase() || "—"}
+                  </Text>
+                ))}
+              </Stack>
             )}
           </Box>
         )}

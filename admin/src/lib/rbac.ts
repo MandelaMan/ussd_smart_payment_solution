@@ -1,4 +1,10 @@
 import type { User } from "./api";
+import {
+  MODULE_REPORT_KEYS,
+  moduleReportsExportKey,
+  moduleReportsViewKey,
+  type ModuleReportKey,
+} from "./moduleReports";
 
 /** System roles — baseline privilege only. Access is permission-driven. */
 export type UserRole = "admin" | "user";
@@ -69,6 +75,17 @@ export function hasAnyPermission(
   return keys.some((k) => hasPermission(user, k));
 }
 
+/** Any Communication grant unlocks the whole module: compose, templates, and send. */
+export const COMMUNICATION_ACCESS = [
+  "communication.view",
+  "communication.send",
+  "communication.settings",
+] as const;
+
+export function canUseCommunication(user: User | null | undefined): boolean {
+  return hasAnyPermission(user, [...COMMUNICATION_ACCESS]);
+}
+
 export function isAdministrator(user: User | null): boolean {
   return rawRole(user) === "admin" || normalizeRole(user?.role) === "admin";
 }
@@ -101,6 +118,7 @@ function legacyHasPermission(role: string, key: string): boolean {
     "settings.sync",
     "agencies.view",
     "leads.view",
+    "buildings.pipeline_view",
     "campaigns.view",
     "installations.view",
     "action_items.view",
@@ -124,6 +142,7 @@ function legacyHasPermission(role: string, key: string): boolean {
     "customers.edit",
     "customers.import",
     "customers.financials",
+    "customers.dstv_serial",
     "customers.disconnect",
     "customers.pause",
     "customers.cancel",
@@ -132,6 +151,9 @@ function legacyHasPermission(role: string, key: string): boolean {
     "leads.create",
     "leads.edit",
     "leads.message",
+    "buildings.pipeline_view",
+    "buildings.pipeline_create",
+    "buildings.pipeline_edit",
     "communication.view",
     "communication.send",
     "packages.view",
@@ -188,9 +210,11 @@ export function getPartnerType(user: User | null): PartnerType | null {
     hasPermission(user, "partner.internet") || slugs.has("customer-relations");
   const dstv =
     hasPermission(user, "partner.dstv") || slugs.has("partner-dstv");
+  // Prefer explicit type markers: investor > dstv > internet.
+  // DSTV must beat customer-relations / partner.internet if both are present.
   if (investor) return "investor";
-  if (internet) return "internet";
   if (dstv) return "dstv";
+  if (internet) return "internet";
   if (
     hasPermission(user, "dashboard.partner") &&
     !hasPermission(user, "customers.financials")
@@ -302,6 +326,36 @@ export function canAccessReports(user: User | null): boolean {
   return hasPermission(user, "reports.view");
 }
 
+/** Central library or any in-module report grant. */
+export function canAccessAnyReports(user: User | null): boolean {
+  if (canAccessReports(user)) return true;
+  return MODULE_REPORT_KEYS.some((key) =>
+    hasPermission(user, moduleReportsViewKey(key))
+  );
+}
+
+/** View reports for a module: global umbrella or module-specific grant. */
+export function canViewModuleReports(
+  user: User | null,
+  moduleKey: ModuleReportKey | string
+): boolean {
+  return (
+    hasPermission(user, "reports.view") ||
+    hasPermission(user, moduleReportsViewKey(moduleKey))
+  );
+}
+
+/** Pull/download reports for a module: global umbrella or module-specific grant. */
+export function canExportModuleReports(
+  user: User | null,
+  moduleKey: ModuleReportKey | string
+): boolean {
+  return (
+    hasPermission(user, "reports.export") ||
+    hasPermission(user, moduleReportsExportKey(moduleKey))
+  );
+}
+
 export function canAccessConfig(user: User | null): boolean {
   return hasAnyPermission(user, [
     "packages.view",
@@ -319,6 +373,11 @@ export function canMutateCustomers(user: User | null): boolean {
 
 export function canSeeCustomerFinancials(user: User | null): boolean {
   return hasPermission(user, "customers.financials");
+}
+
+/** View DSTV decoder IUC/serial numbers on customer records. */
+export function canViewDstvSerial(user: User | null): boolean {
+  return hasPermission(user, "customers.dstv_serial");
 }
 
 export function canMutateAgencies(user: User | null): boolean {
@@ -353,6 +412,18 @@ export function canManageUsers(user: User | null): boolean {
   return hasAnyPermission(user, ["users.view", "users.create", "users.edit"]);
 }
 
+export function canViewApiKeys(user: User | null): boolean {
+  return hasAnyPermission(user, ["api_keys.view", "api_keys.manage"]);
+}
+
+export function canViewJobs(user: User | null): boolean {
+  return hasAnyPermission(user, ["settings.view", "settings.sync", "billing.sync"]);
+}
+
+export function canEditJobs(user: User | null): boolean {
+  return hasAnyPermission(user, ["settings.edit", "settings.sync"]);
+}
+
 export function canDeleteCustomer(user: User | null): boolean {
   return hasPermission(user, "customers.delete");
 }
@@ -370,13 +441,17 @@ export function hidePricing(user: User | null): boolean {
   return !hasPermission(user, "customers.pricing");
 }
 
+export function hideDstvSerial(user: User | null): boolean {
+  return !canViewDstvSerial(user);
+}
+
 export function useSupportDashboard(user: User | null): boolean {
   if (permissionsHydrated(user)) {
     return (
       hasPermission(user, "dashboard.support") &&
       !hasPermission(user, "dashboard.finance") &&
       !hasPermission(user, "dashboard.partner") &&
-      !hasPermission(user, "dashboard.executive")
+      !useCeoDashboard(user)
     );
   }
   return rawRole(user) === "support";
@@ -384,9 +459,13 @@ export function useSupportDashboard(user: User | null): boolean {
 
 export function useCeoDashboard(user: User | null): boolean {
   // Administrators and finance operators keep the classic finance Home dashboard.
+  // The briefing itself reads analytics, so do not open it without that access.
   if (isAdministrator(user) || canOperateFinance(user)) return false;
   if (permissionsHydrated(user)) {
-    return hasPermission(user, "dashboard.executive");
+    return (
+      hasPermission(user, "dashboard.executive") &&
+      hasPermission(user, "analytics.view")
+    );
   }
   return rawRole(user) === "ceo";
 }
@@ -396,8 +475,11 @@ export function canAccessSettings(user: User | null): boolean {
   return hasAnyPermission(user, [
     "settings.view",
     "settings.sync",
+    "billing.sync",
     "users.view",
     "system_logs.view",
     "iptv.settings",
+    "api_keys.view",
+    "api_keys.manage",
   ]);
 }

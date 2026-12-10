@@ -33,6 +33,7 @@ import { BiForecastPanel } from "../components/bi/BiForecastPanel";
 import { BiInsightsFeed } from "../components/bi/BiInsightsFeed";
 import { ChartSkeleton } from "../components/PageSkeletons";
 import { PageHeader } from "../components/ui/pageLayout";
+import { ModuleReportsButton } from "../components/module/ModuleReportsButton";
 import { BRAND } from "../theme";
 
 type AnalyticsTab =
@@ -141,9 +142,12 @@ export function BusinessIntelligencePage() {
       <PageHeader
         title="Analytics"
         actions={
-          <Button asChild size="sm" variant="outline">
-            <RouterLink to="/reports">Open Reports</RouterLink>
-          </Button>
+          <Flex gap={2} wrap="wrap">
+            <ModuleReportsButton moduleKey="analytics" />
+            <Button asChild size="sm" variant="outline">
+              <RouterLink to="/reports">All reports</RouterLink>
+            </Button>
+          </Flex>
         }
       />
 

@@ -191,6 +191,11 @@ describe("RBAC permission catalog integrity", () => {
     assert.equal(bySlug.finance.has("billing.refund"), false);
     assert.equal(bySlug["customer-relations"].has("customers.financials"), false);
     assert.ok(bySlug["network-operations"].has("customers.disconnect"));
+    assert.ok(bySlug.support.has("customers.dstv_serial"));
+    assert.ok(bySlug["network-operations"].has("customers.dstv_serial"));
+    assert.ok(bySlug.installations.has("customers.dstv_serial"));
+    assert.equal(bySlug.sales.has("customers.dstv_serial"), false);
+    assert.equal(bySlug.finance.has("customers.dstv_serial"), false);
   });
 
   it("partner groups are view-only with distinct types", () => {
@@ -216,11 +221,19 @@ describe("RBAC permission catalog integrity", () => {
     }
     assert.ok(bySlug["customer-relations"].has("partner.internet"));
     assert.ok(bySlug["partner-dstv"].has("partner.dstv"));
+    assert.ok(bySlug["partner-dstv"].has("customers.dstv_serial"));
+    assert.ok(bySlug["partner-dstv"].has("buildings.view"));
+    assert.ok(bySlug["partner-dstv"].has("pops.view"));
+    assert.ok(bySlug["partner-dstv"].has("packages.view"));
+    assert.ok(bySlug["partner-dstv"].has("cam_cards.view"));
+    assert.equal(bySlug["partner-dstv"].has("cam_cards.manage"), false);
+    assert.equal(bySlug["customer-relations"].has("customers.dstv_serial"), false);
     assert.ok(bySlug["partner-investor"].has("partner.investor"));
     assert.ok(bySlug["partner-investor"].has("analytics.view"));
     assert.ok(bySlug["partner-investor"].has("dashboard.investor"));
     assert.equal(bySlug["partner-dstv"].has("analytics.view"), false);
     assert.equal(bySlug["customer-relations"].has("analytics.view"), false);
+    assert.equal(bySlug["customer-relations"].has("cam_cards.view"), false);
   });
 
   it("customer-create groups include building, apartment, and package lookups", () => {
@@ -236,6 +249,12 @@ describe("RBAC permission catalog integrity", () => {
       assert.equal(bySlug[slug].has("buildings.create"), false, `${slug} should not create buildings`);
     }
     assert.equal(bySlug.sales.has("customers.financials"), false);
+    assert.ok(bySlug.sales.has("buildings.pipeline_view"));
+    assert.ok(bySlug.sales.has("buildings.pipeline_create"));
+    assert.ok(bySlug.sales.has("buildings.pipeline_edit"));
+    assert.equal(bySlug.sales.has("buildings.create"), false);
+    assert.ok(bySlug.management.has("buildings.pipeline_view"));
+    assert.equal(bySlug.management.has("buildings.pipeline_edit"), false);
   });
 
   it("every operational module view is granted by a preset or role default", () => {
@@ -249,6 +268,7 @@ describe("RBAC permission catalog integrity", () => {
       "system_logs.view",
       "activity_audit.view",
       "iptv.view",
+      "api_keys.view",
     ]);
     for (const mod of MODULES) {
       const view = mod.permissions.find((p) => p.key.endsWith(".view"));

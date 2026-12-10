@@ -1,8 +1,9 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
-import { Box, Button, Input, Table, Text } from "@chakra-ui/react";
+import { Box, Button, Stack, Table, Text } from "@chakra-ui/react";
 import { FiChevronDown, FiChevronRight, FiRefreshCw } from "react-icons/fi";
 import { useSearchParams } from "react-router-dom";
-import { useDebouncedSearch } from "../../hooks/useDebouncedValue";
+import { useScreenActive } from "../../lib/screenActivity";
+import { DeferredSearchInput, useSearchQuery } from "../ui/DeferredSearchInput";
 import { mergeInfinitePage, useMobileViewport } from "../../hooks/useMobileViewport";
 import {
   api,
@@ -21,6 +22,8 @@ import {
   BILLING_GAP_STATUSES,
   type BillingModuleDef,
 } from "../../lib/billingReconciliationNav";
+import { describeBillingGap } from "../../lib/billingGapGuidance";
+import { BillingGapFixButton } from "./BillingGapFixButton";
 import { formatBillingIssueText, formatTitleCase } from "../../lib/formatText";
 import { FilterField } from "../module/FilterField";
 import { FILTER_FLEX, FilterToolbar } from "../ui/FilterToolbar";
@@ -34,6 +37,7 @@ import {
   DATA_TABLE_LEADING_COL_WIDTH,
   dataTableCellProps,
   dataTableExpandRowProps,
+  dataTableWrapCellProps,
 } from "../ui/DataTable";
 import { DataTableLoadingSkeleton, MobileCardListSkeleton } from "../PageSkeletons";
 import { DisplayText } from "../ui/DisplayText";
@@ -83,10 +87,11 @@ export function BillingCustomerTable({
   const allowSync = canOperateFinance(user);
   const { syncing, runSync } = useBillingReconciliation();
   const [searchParams, setSearchParams] = useSearchParams();
+  const screenActive = useScreenActive();
+  const screenActiveRef = useRef(screenActive);
+  screenActiveRef.current = screenActive;
   const issueFromUrl = searchParams.get("issue") || "";
-  const [searchInput, setSearchInput] = useState("");
-  const { query: debouncedQuery, pending: searchPending } = useDebouncedSearch(searchInput);
-  const [search, setSearch] = useState("");
+  const { query: search, commit: commitSearch } = useSearchQuery();
   const [issueTypeFilter, setIssueTypeFilter] = useState(() =>
     isBillingGapStatus(issueFromUrl) ? issueFromUrl : ""
   );
@@ -102,6 +107,12 @@ export function BillingCustomerTable({
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState("");
   const [expanded, setExpanded] = useState<number | null>(null);
+  const [paymentsFor, setPaymentsFor] = useState<number | null>(null);
+  const applySearch = (next: string) => {
+    if (!commitSearch(next)) return;
+    setPage(1);
+    setExpanded(null);
+  };
   const [syncStatus, setSyncStatus] = useState("idle");
   const [syncProgress, setSyncProgress] = useState<ReconciliationSyncProgress | null>(null);
   const [exporting, setExporting] = useState(false);
@@ -120,7 +131,7 @@ export function BillingCustomerTable({
       : activeStatus;
   const pageSize = searchActive ? SEARCH_PAGE_SIZE : BROWSE_PAGE_SIZE;
   const syncRunning = syncStatus === "running";
-  const tableBusy = loading || searchPending;
+  const tableBusy = loading;
 
   function applyIssueTypeFilter(value: string) {
     const next = isBillingGapStatus(value) ? value : "";
@@ -142,13 +153,6 @@ export function BillingCustomerTable({
     const next = isBillingGapStatus(issueFromUrl) ? issueFromUrl : "";
     setIssueTypeFilter((prev) => (prev === next ? prev : next));
   }, [issueFromUrl]);
-
-  useEffect(() => {
-    if (debouncedQuery === search) return;
-    setSearch(debouncedQuery);
-    setPage(1);
-    setExpanded(null);
-  }, [debouncedQuery, search]);
 
   useEffect(() => {
     setPage(1);
@@ -217,7 +221,7 @@ export function BillingCustomerTable({
   useEffect(() => {
     if (!syncRunning) return;
     const id = window.setInterval(() => {
-      load({ silent: true });
+      if (screenActiveRef.current) load({ silent: true });
     }, 3000);
     return () => window.clearInterval(id);
   }, [syncRunning, load]);
@@ -227,7 +231,6 @@ export function BillingCustomerTable({
   // Browse sync banner is misleading during search ("N matching" = table rows, not filter hits).
   const showProgress =
     !searchActive &&
-    !searchPending &&
     (syncRunning || Boolean(syncProgress?.partialReady));
   const visibleRows = gapFilterActive
     ? rows.filter((row) => rowHasBillingGap(row, issueTypeFilter))
@@ -280,21 +283,23 @@ export function BillingCustomerTable({
             <DataTableColumnHeader textAlign="right">Outstanding</DataTableColumnHeader>
           )}
           {columns.includes("service") && <DataTableColumnHeader>TISP</DataTableColumnHeader>}
-          {columns.includes("issue") && <DataTableColumnHeader>Issue</DataTableColumnHeader>}
-          {columns.includes("action") && <DataTableColumnHeader>Action</DataTableColumnHeader>}
+          {columns.includes("issue") && <DataTableColumnHeader>What's wrong</DataTableColumnHeader>}
+          {columns.includes("action") && <DataTableColumnHeader>Fix</DataTableColumnHeader>}
         </Table.Row>
       </Table.Header>
       <Table.Body>
         {visibleRows.map((row) => {
           const gapStatus = rowBillingGapIssue(row, issueTypeFilter || undefined);
+          const fix = describeBillingGap(row);
           return (
             <Fragment key={row.customerId}>
               <Table.Row
                 cursor="pointer"
                 bg={expanded === row.customerId ? "brand.50" : undefined}
-                onClick={() =>
-                  setExpanded(expanded === row.customerId ? null : row.customerId)
-                }
+                onClick={() => {
+                  setPaymentsFor(null);
+                  setExpanded(expanded === row.customerId ? null : row.customerId);
+                }}
               >
                 <Table.Cell {...dataTableCellProps}>
                   {expanded === row.customerId ? (
@@ -357,13 +362,31 @@ export function BillingCustomerTable({
                   </Table.Cell>
                 )}
                 {columns.includes("issue") && (
-                  <Table.Cell {...dataTableCellProps} fontSize="xs" color="fg" maxW="280px">
-                    <Text lineClamp={2}>{formatBillingIssueText(row.issueBasis) || "-"}</Text>
+                  <Table.Cell {...dataTableWrapCellProps} fontSize="sm" color="fg" minW="220px">
+                    <Text>
+                      {fix?.summary || formatBillingIssueText(row.issueBasis) || "—"}
+                    </Text>
                   </Table.Cell>
                 )}
                 {columns.includes("action") && (
-                  <Table.Cell {...dataTableCellProps} fontSize="xs" color="brand.700" fontWeight="medium">
-                    {row.actionLabel || "—"}
+                  <Table.Cell {...dataTableCellProps} onClick={(event) => event.stopPropagation()}>
+                    {fix ? (
+                      <BillingGapFixButton
+                        fix={fix}
+                        customerId={row.customerId}
+                        customerNumber={row.customerNumber}
+                        canAct={allowSync}
+                        onComplete={() => load()}
+                        onOpenPayments={() => {
+                          setPaymentsFor(row.customerId);
+                          setExpanded(row.customerId);
+                        }}
+                      />
+                    ) : (
+                      <Text fontSize="xs" color="fg.muted">
+                        —
+                      </Text>
+                    )}
                   </Table.Cell>
                 )}
               </Table.Row>
@@ -373,6 +396,7 @@ export function BillingCustomerTable({
                     <ReconciliationExpandPanel
                       customerId={row.customerId}
                       initialRow={row}
+                      initialTab={paymentsFor === row.customerId ? "payments" : undefined}
                       onActionComplete={() => load()}
                     />
                   </Table.Cell>
@@ -408,8 +432,8 @@ export function BillingCustomerTable({
           <Box display={{ base: "block", lg: "none" }}>
             <MobilePageChrome
               title={module.label}
-              searchValue={searchInput}
-              onSearchChange={setSearchInput}
+              searchValue={search}
+              onSearchChange={applySearch}
               searchPlaceholder="Exact customer number, apartment, or name…"
               chips={
                 showIssueTypeFilter
@@ -452,11 +476,11 @@ export function BillingCustomerTable({
             }
           >
             <FilterField label="Search" flex={FILTER_FLEX.search} hideOnMobile>
-              <Input
+              <DeferredSearchInput
                 size="sm"
                 placeholder="Exact customer number, apartment, or name…"
-                value={searchInput}
-                onChange={(e) => setSearchInput(e.target.value)}
+                value={search}
+                onChange={applySearch}
               />
             </FilterField>
             {showIssueTypeFilter && (
@@ -513,6 +537,7 @@ export function BillingCustomerTable({
                   expandedId={expanded != null ? String(expanded) : null}
                   renderCard={(row, isOpen) => {
                     const gapStatus = rowBillingGapIssue(row, issueTypeFilter || undefined);
+                    const fix = describeBillingGap(row);
                     const statusForBadge =
                       gapStatus ||
                       (row.primaryStatus === "current" || row.primaryStatus === "paid"
@@ -537,12 +562,30 @@ export function BillingCustomerTable({
                           </Box>
                         }
                         statusLine={
-                          columns.includes("issueType") ? (
-                            <ReconciliationStatusBadge status={statusForBadge} />
-                          ) : row.issueBasis ? (
-                            <Text fontSize="xs" color="fg.muted" lineClamp={2}>
-                              {formatBillingIssueText(row.issueBasis)}
+                          <Stack gap={1}>
+                            {columns.includes("issueType") ? (
+                              <ReconciliationStatusBadge status={statusForBadge} />
+                            ) : null}
+                            <Text fontSize="xs" color="fg" lineHeight="1.4">
+                              {fix?.summary ||
+                                formatBillingIssueText(row.issueBasis) ||
+                                "No billing gap"}
                             </Text>
+                          </Stack>
+                        }
+                        footer={
+                          fix ? (
+                            <BillingGapFixButton
+                              fix={fix}
+                              customerId={row.customerId}
+                              customerNumber={row.customerNumber}
+                              canAct={allowSync}
+                              onComplete={() => load()}
+                              onOpenPayments={() => {
+                                setPaymentsFor(row.customerId);
+                                setExpanded(row.customerId);
+                              }}
+                            />
                           ) : undefined
                         }
                         trailing={
@@ -555,9 +598,10 @@ export function BillingCustomerTable({
                           )
                         }
                         isOpen={isOpen}
-                        onClick={() =>
-                          setExpanded(expanded === row.customerId ? null : row.customerId)
-                        }
+                        onClick={() => {
+                          setPaymentsFor(null);
+                          setExpanded(expanded === row.customerId ? null : row.customerId);
+                        }}
                       />
                     );
                   }}
@@ -566,6 +610,7 @@ export function BillingCustomerTable({
                       <ReconciliationExpandPanel
                         customerId={row.customerId}
                         initialRow={row}
+                        initialTab={paymentsFor === row.customerId ? "payments" : undefined}
                         onActionComplete={() => load()}
                       />
                     </Box>

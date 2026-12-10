@@ -10,7 +10,7 @@ type Props = {
   onContinue: (intake: CustomerIntake) => void;
 };
 
-const OPTIONS: { value: CustomerIntake; title: string; detail: string }[] = [
+const OPTIONS: { value: CustomerIntake; title: string; detail?: string }[] = [
   {
     value: "new",
     title: "Add New Customer",
@@ -19,7 +19,6 @@ const OPTIONS: { value: CustomerIntake; title: string; detail: string }[] = [
   {
     value: "existing",
     title: "Add Existing Customer",
-    detail: "No onboarding invoice. DSTV Only is not created on TISP.",
   },
 ];
 
@@ -43,9 +42,6 @@ export function AddCustomerChoiceDialog({ open, onClose, onContinue }: Props) {
         <Dialog.Title fontSize="lg">Add customer</Dialog.Title>
       </Dialog.Header>
       <Dialog.Body px={5} py={4}>
-        <Text fontSize="sm" color="fg.muted" mb={3}>
-          Choose one. The form is the same either way.
-        </Text>
         <Stack gap={2} role="radiogroup" aria-label="Customer type to add">
           {OPTIONS.map((option) => {
             const selected = intake === option.value;
@@ -85,9 +81,11 @@ export function AddCustomerChoiceDialog({ open, onClose, onContinue }: Props) {
                     <Text fontWeight="semibold" fontSize="sm">
                       {option.title}
                     </Text>
-                    <Text fontSize="xs" color="fg.muted" mt={1}>
-                      {option.detail}
-                    </Text>
+                    {option.detail ? (
+                      <Text fontSize="xs" color="fg.muted" mt={1}>
+                        {option.detail}
+                      </Text>
+                    ) : null}
                   </Box>
                 </Flex>
               </Box>

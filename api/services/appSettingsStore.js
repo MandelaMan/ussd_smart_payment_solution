@@ -1,4 +1,14 @@
 const { query } = require("../config/db");
+const { PAUSE_POLICY_TEXT } = require("../utils/pauseCredit");
+const {
+  EMAIL_FOOTER_HTML,
+  ensureEmailFooter,
+  stripEmailFooter,
+} = require("../utils/emailFooter");
+const {
+  LIFECYCLE_EMAIL_PLACEHOLDERS,
+  assertEmailPlaceholders,
+} = require("../utils/emailPlaceholders");
 
 async function getSetting(key) {
   const rows = await query(
@@ -112,10 +122,9 @@ const DEFAULT_WELCOME_BODY_HTML = `<p>Dear {{firstName}},</p>
   <strong>Installation:</strong> {{installationDateTime}}
 </p>
 <p>Please use your account number as the M-Pesa Paybill reference for payments.</p>
-<p>This is a no-reply email. If you have any issues, please email wecare@sulsolutions.biz or support@sulsolutions.biz.</p>
-<p>Thank you,<br/>Starlynx Customer Support</p>`;
+${EMAIL_FOOTER_HTML}`;
 
-/** Lifecycle email templates editable under Settings → Customer emails. */
+/** Lifecycle email templates editable under Communication → Email templates. */
 const CUSTOMER_EMAIL_TEMPLATE_DEFS = {
   welcome: {
     label: "Welcome email",
@@ -138,8 +147,7 @@ const CUSTOMER_EMAIL_TEMPLATE_DEFS = {
   <strong>Billing:</strong> {{paymentFrequency}} · {{packagePrice}}
 </p>
 <p>Your new speeds should be available shortly.</p>
-<p>This is a no-reply email. If you have any issues, please email wecare@sulsolutions.biz or support@sulsolutions.biz.</p>
-<p>Thank you,<br/>Starlynx Customer Support</p>`,
+${EMAIL_FOOTER_HTML}`,
   },
   downgrade: {
     label: "Downgrade plan",
@@ -155,8 +163,7 @@ const CUSTOMER_EMAIL_TEMPLATE_DEFS = {
   <strong>Billing:</strong> {{paymentFrequency}} · {{packagePrice}}
 </p>
 <p>If a credit applies, it will appear on your Zoho Books account.</p>
-<p>This is a no-reply email. If you have any issues, please email wecare@sulsolutions.biz or support@sulsolutions.biz.</p>
-<p>Thank you,<br/>Starlynx Customer Support</p>`,
+${EMAIL_FOOTER_HTML}`,
   },
   apartment_move: {
     label: "Apartment movement",
@@ -173,7 +180,7 @@ const CUSTOMER_EMAIL_TEMPLATE_DEFS = {
   <strong>Installation:</strong> {{installationDateTime}}
 </p>
 <p>Please use your <strong>new</strong> account number as the M-Pesa Paybill reference going forward.</p>
-<p>Thank you,<br/>Starlynx Customer Support</p>`,
+${EMAIL_FOOTER_HTML}`,
   },
   cancellation: {
     label: "Subscription cancellation",
@@ -187,29 +194,32 @@ const CUSTOMER_EMAIL_TEMPLATE_DEFS = {
   <strong>Package:</strong> {{productName}}<br/>
   {{#cancellationReason}}<strong>Reason:</strong> {{cancellationReason}}{{/cancellationReason}}
 </p>
-<p>If this was unexpected or you wish to reconnect, please email wecare@sulsolutions.biz or support@sulsolutions.biz. This is a no-reply email.</p>
-<p>Thank you,<br/>Starlynx Customer Support</p>`.replace(
+${EMAIL_FOOTER_HTML}`.replace(
       "{{#cancellationReason}}<strong>Reason:</strong> {{cancellationReason}}{{/cancellationReason}}",
       "<strong>Reason:</strong> {{cancellationReason}}"
     ),
   },
   pause: {
     label: "Service pause",
-    description: "Sent when service is paused (customer away).",
+    description:
+      "Sent when service is paused. States the pause policy and when internet is switched off and switched back on.",
     defaultEnabled: true,
     defaultSubject: "Service paused — {{customerNumber}}",
     defaultBodyHtml: `<p>Dear {{firstName}},</p>
-<p>Your Starlynx service on account <strong>{{customerNumber}}</strong> has been paused.</p>
+<p>Your Starlynx internet service on account <strong>{{customerNumber}}</strong> has been paused.</p>
+<p>{{serviceSwitchNote}}</p>
 <p>
-  <strong>Pause period:</strong> {{pauseStartDate}} → {{pauseEndDate}}<br/>
+  <strong>Service switched off:</strong> {{serviceOffDate}}<br/>
+  <strong>Service switched on:</strong> {{serviceOnDate}}<br/>
+  <strong>Away period:</strong> {{pauseStartDate}} → {{pauseEndDate}}<br/>
   <strong>Reason:</strong> {{pauseReason}}<br/>
   <strong>Building:</strong> {{buildingName}} · apt {{apartmentNumber}}
 </p>
+<p><strong>Pause policy.</strong> ${PAUSE_POLICY_TEXT}</p>
+<p>{{pauseAllowanceNote}}</p>
 <p>{{pauseCreditNote}}</p>
-<p>Unused pause days have been credited in Zoho Books and your recurring invoice has been updated.</p>
-<p>Service will remain stopped until the pause ends (or you ask us to resume earlier).</p>
-<p>This is a no-reply email. If you have any issues, please email wecare@sulsolutions.biz or support@sulsolutions.biz.</p>
-<p>Thank you,<br/>Starlynx Customer Support</p>`,
+<p>Service stays off until it is switched back on. You can ask us to resume sooner.</p>
+${EMAIL_FOOTER_HTML}`,
   },
   disconnect: {
     label: "Service disconnect",
@@ -222,8 +232,7 @@ const CUSTOMER_EMAIL_TEMPLATE_DEFS = {
   <strong>Building:</strong> {{buildingName}} · apt {{apartmentNumber}}<br/>
   <strong>Package:</strong> {{productName}}
 </p>
-<p>To restore service after payment, please email wecare@sulsolutions.biz or support@sulsolutions.biz. This is a no-reply email.</p>
-<p>Thank you,<br/>Starlynx Customer Support</p>`,
+${EMAIL_FOOTER_HTML}`,
   },
   trial_started: {
     label: "Trial started",
@@ -239,7 +248,7 @@ const CUSTOMER_EMAIL_TEMPLATE_DEFS = {
   <strong>Trial ends:</strong> {{trialEndsAt}}
 </p>
 <p>After the trial, billing continues on your selected plan. Use your account number as the M-Pesa Paybill reference.</p>
-<p>Thank you,<br/>Starlynx Customer Support</p>`,
+${EMAIL_FOOTER_HTML}`,
   },
   referral_recorded: {
     label: "Referral recorded",
@@ -255,8 +264,7 @@ const CUSTOMER_EMAIL_TEMPLATE_DEFS = {
   <strong>Pending reward:</strong> {{referralDiscountPercent}}% off your next subscription after they complete their first payment
 </p>
 <p>We will email you again when the discount is applied to your next billing cycle.</p>
-<p>This is a no-reply email. If you have any questions, please email wecare@sulsolutions.biz or support@sulsolutions.biz.</p>
-<p>Thank you,<br/>Starlynx Customer Support</p>`,
+${EMAIL_FOOTER_HTML}`,
   },
   referral_reward: {
     label: "Referral reward",
@@ -274,8 +282,7 @@ const CUSTOMER_EMAIL_TEMPLATE_DEFS = {
   <strong>Next cycle with referral discount:</strong> {{referralDiscountedPrice}}
 </p>
 <p>After that billing cycle, your recurring amount returns to the normal package price automatically.</p>
-<p>This is a no-reply email. If you have any questions, please email wecare@sulsolutions.biz or support@sulsolutions.biz.</p>
-<p>Thank you,<br/>Starlynx Customer Support</p>`.replace(
+${EMAIL_FOOTER_HTML}`.replace(
       "{{#referredCustomerNumber}} (<strong>{{referredCustomerNumber}}</strong>){{/referredCustomerNumber}}",
       " (<strong>{{referredCustomerNumber}}</strong>)"
     ),
@@ -297,8 +304,7 @@ const CUSTOMER_EMAIL_TEMPLATE_DEFS = {
 <p>{{actionNotes}}</p>
 <p>{{checklistSummary}}</p>
 <p>A team member may contact you if we need access to the apartment or equipment.</p>
-<p>This is a no-reply email. If you have any issues, please email wecare@sulsolutions.biz or support@sulsolutions.biz.</p>
-<p>Thank you,<br/>Starlynx Customer Support</p>`,
+${EMAIL_FOOTER_HTML}`,
   },
   action_completed: {
     label: "Reminder completed",
@@ -313,12 +319,12 @@ const CUSTOMER_EMAIL_TEMPLATE_DEFS = {
   <strong>Building:</strong> {{buildingName}} · apt {{apartmentNumber}}
 </p>
 <p>{{actionNotes}}</p>
-<p>This is a no-reply email. If you have any issues, please email wecare@sulsolutions.biz or support@sulsolutions.biz.</p>
-<p>Thank you,<br/>Starlynx Customer Support</p>`,
+${EMAIL_FOOTER_HTML}`,
   },
   installation_completed: {
     label: "Installation completed",
-    description: "Sent when a field installation visit is marked complete.",
+    description:
+      "Always sent to the customer when a field installation visit is marked complete.",
     defaultEnabled: true,
     defaultSubject: "Installation complete — {{customerNumber}}",
     defaultBodyHtml: `<p>Dear {{firstName}},</p>
@@ -330,8 +336,7 @@ const CUSTOMER_EMAIL_TEMPLATE_DEFS = {
   <strong>Technician:</strong> {{technicianName}}
 </p>
 <p>Your service should now be ready to use.</p>
-<p>This is a no-reply email. If you would like to reply or need help, please email wecare@sulsolutions.biz or support@sulsolutions.biz.</p>
-<p>Thank you,<br/>Starlynx Customer Support</p>`,
+${EMAIL_FOOTER_HTML}`,
   },
   installation_cancelled: {
     label: "Installation cancelled",
@@ -345,12 +350,18 @@ const CUSTOMER_EMAIL_TEMPLATE_DEFS = {
   <strong>Scheduled visit:</strong> {{installationDateTime}}<br/>
   <strong>Reason:</strong> {{cancellationReason}}
 </p>
-<p>If you would like to reschedule or reply, please email wecare@sulsolutions.biz or support@sulsolutions.biz. This is a no-reply email.</p>
-<p>Thank you,<br/>Starlynx Customer Support</p>`,
+${EMAIL_FOOTER_HTML}`,
   },
 };
 
 const CUSTOMER_EMAIL_TEMPLATE_KEYS = Object.keys(CUSTOMER_EMAIL_TEMPLATE_DEFS);
+
+/** These lifecycle emails cannot be turned off. */
+const FORCED_CUSTOMER_EMAIL_TEMPLATE_KEYS = new Set(["installation_completed"]);
+
+function customerEmailMustSend(templateKey) {
+  return FORCED_CUSTOMER_EMAIL_TEMPLATE_KEYS.has(templateKey);
+}
 
 function coerceBool(value, fallback = false) {
   if (value === undefined || value === null || value === "") return fallback;
@@ -365,6 +376,46 @@ const NO_REPLY_CONTACT_COPY =
   "This is a no-reply email. If you have any issues, please email wecare@sulsolutions.biz or support@sulsolutions.biz.";
 
 /** Rewrite legacy “reply to this email” copy in saved templates. */
+const PREVIOUS_PAUSE_EMAIL_PARAGRAPHS = [
+  /<p>\s*Service will remain stopped until the pause ends[\s\S]*?<\/p>/gi,
+  /<p>\s*Unused pause days have been credited in Zoho Books and your recurring invoice has been updated\.\s*<\/p>/gi,
+];
+
+/** Saved pause templates keep the policy and switch-off / switch-on dates. */
+function migratePauseEmailCopy(html) {
+  let out = String(html || "");
+  if (!out.trim()) return out;
+  const has = (name) => new RegExp(`\\{\\{\\s*${name}\\s*\\}\\}`, "i").test(out);
+  const hasSwitch = has("serviceOffDate") && has("serviceOnDate");
+  const hasPolicy = has("pausePolicy") || /Pause policy/i.test(out);
+  const parts = [];
+  if (!has("serviceSwitchNote")) parts.push("<p>{{serviceSwitchNote}}</p>");
+  if (!hasSwitch) {
+    parts.push(
+      "<p>\n  <strong>Service switched off:</strong> {{serviceOffDate}}<br/>\n  <strong>Service switched on:</strong> {{serviceOnDate}}\n</p>"
+    );
+  }
+  if (!hasPolicy) parts.push("<p><strong>Pause policy.</strong> {{pausePolicy}}</p>");
+  if (!has("pauseAllowanceNote")) parts.push("<p>{{pauseAllowanceNote}}</p>");
+
+  if (parts.length) {
+    const block = parts.join("\n");
+    const noReplyAt = out.search(/This is a no-reply email/i);
+    if (noReplyAt >= 0) {
+      const paragraphAt = out.lastIndexOf("<p", noReplyAt);
+      const insertAt = paragraphAt >= 0 ? paragraphAt : noReplyAt;
+      out = `${out.slice(0, insertAt)}${block}\n${out.slice(insertAt)}`;
+    } else {
+      out = `${out}\n${block}`;
+    }
+  }
+
+  for (const pattern of PREVIOUS_PAUSE_EMAIL_PARAGRAPHS) {
+    out = out.replace(pattern, "");
+  }
+  return out;
+}
+
 function migrateNoReplyEmailCopy(html) {
   let out = String(html || "");
   const replacements = [
@@ -402,14 +453,18 @@ function migrateNoReplyEmailCopy(html) {
 function normalizeTemplateEntry(key, raw = {}) {
   const def = CUSTOMER_EMAIL_TEMPLATE_DEFS[key];
   if (!def) return null;
-  const bodyHtml = migrateNoReplyEmailCopy(
+  let bodyHtml = migrateNoReplyEmailCopy(
     String(raw.bodyHtml || "").trim() || def.defaultBodyHtml
   );
+  if (key === "pause") bodyHtml = migratePauseEmailCopy(bodyHtml);
+  bodyHtml = ensureEmailFooter(bodyHtml);
   return {
-    enabled: coerceBool(
-      raw.enabled != null ? raw.enabled : def.defaultEnabled,
-      def.defaultEnabled
-    ),
+    enabled: customerEmailMustSend(key)
+      ? true
+      : coerceBool(
+          raw.enabled != null ? raw.enabled : def.defaultEnabled,
+          def.defaultEnabled
+        ),
     subject: String(raw.subject || "").trim() || def.defaultSubject,
     bodyHtml,
     ccEmails: normalizeEmailList(raw.ccEmails, []),
@@ -500,6 +555,20 @@ async function getCustomerEmailSettings() {
   };
 }
 
+function assertLifecycleTemplate(key, template) {
+  const label = CUSTOMER_EMAIL_TEMPLATE_DEFS[key]?.label || key;
+  assertEmailPlaceholders(
+    template?.subject,
+    LIFECYCLE_EMAIL_PLACEHOLDERS,
+    `${label} subject`
+  );
+  assertEmailPlaceholders(
+    template?.bodyHtml,
+    LIFECYCLE_EMAIL_PLACEHOLDERS,
+    `${label} message`
+  );
+}
+
 async function saveCustomerEmailSettings(patch = {}, updatedBy = null) {
   const current = await getCustomerEmailSettings();
   const nextTemplates = { ...current.templates };
@@ -519,6 +588,7 @@ async function saveCustomerEmailSettings(patch = {}, updatedBy = null) {
         ccEmails:
           incoming.ccEmails != null ? incoming.ccEmails : cur.ccEmails,
       });
+      assertLifecycleTemplate(key, nextTemplates[key]);
     }
   }
 
@@ -547,6 +617,7 @@ async function saveCustomerEmailSettings(patch = {}, updatedBy = null) {
           ? patch.welcomeCcEmails
           : nextTemplates.welcome.ccEmails,
     });
+    assertLifecycleTemplate("welcome", nextTemplates.welcome);
   }
 
   for (const key of CUSTOMER_EMAIL_TEMPLATE_KEYS) {
@@ -554,7 +625,7 @@ async function saveCustomerEmailSettings(patch = {}, updatedBy = null) {
     if (!t.subject) {
       throw new Error(`${CUSTOMER_EMAIL_TEMPLATE_DEFS[key].label} subject is required`);
     }
-    if (!t.bodyHtml) {
+    if (!stripEmailFooter(t.bodyHtml).trim()) {
       throw new Error(`${CUSTOMER_EMAIL_TEMPLATE_DEFS[key].label} body is required`);
     }
   }
@@ -733,6 +804,20 @@ function normalizeStartlyxSettings(saved = {}, env = process.env) {
     adminPassword: String(
       saved.adminPassword || saved.password || env.STARTLYX_ADMIN_PASSWORD || ""
     ).trim(),
+    /** Startlyx package for Internet + Apartonet (and fallback for Apartonet + DSTV). */
+    defaultPackageId: String(
+      saved.defaultPackageId ||
+        saved.default_package_id ||
+        env.STARTLYX_DEFAULT_PACKAGE_ID ||
+        ""
+    ).trim(),
+    /** Optional Startlyx package specifically for Internet + DSTV + Apartonet. */
+    defaultPackageIdDstv: String(
+      saved.defaultPackageIdDstv ||
+        saved.default_package_id_dstv ||
+        env.STARTLYX_DEFAULT_PACKAGE_ID_DSTV ||
+        ""
+    ).trim(),
   };
 }
 
@@ -752,6 +837,17 @@ async function saveStartlyxSettings(patch = {}, updatedBy = null) {
         ? String(patch.adminEmail).trim()
         : current.adminEmail,
     adminPassword: pickSecret(patch.adminPassword, current.adminPassword),
+    defaultPackageId:
+      patch.defaultPackageId != null || patch.default_package_id != null
+        ? String(patch.defaultPackageId ?? patch.default_package_id ?? "").trim()
+        : current.defaultPackageId || "",
+    defaultPackageIdDstv:
+      patch.defaultPackageIdDstv != null ||
+      patch.default_package_id_dstv != null
+        ? String(
+            patch.defaultPackageIdDstv ?? patch.default_package_id_dstv ?? ""
+          ).trim()
+        : current.defaultPackageIdDstv || "",
   };
   if (!next.baseUrl) {
     throw new Error("Startlyx URL is required");
@@ -770,6 +866,8 @@ function toPublicStartlyxSettings(settings) {
   return {
     baseUrl: settings.baseUrl || DEFAULT_STARTLYX_BASE_URL,
     adminEmail: settings.adminEmail || "",
+    defaultPackageId: settings.defaultPackageId || "",
+    defaultPackageIdDstv: settings.defaultPackageIdDstv || "",
     passwordConfigured: Boolean(settings.adminPassword),
     configured: Boolean(settings.adminEmail && settings.adminPassword),
   };
@@ -798,6 +896,9 @@ module.exports = {
   DEFAULT_WELCOME_BODY_HTML,
   CUSTOMER_EMAIL_TEMPLATE_DEFS,
   CUSTOMER_EMAIL_TEMPLATE_KEYS,
+  FORCED_CUSTOMER_EMAIL_TEMPLATE_KEYS,
+  customerEmailMustSend,
+  migratePauseEmailCopy,
   DEFAULT_WHATSAPP_WELCOME,
   DEFAULT_WHATSAPP_COMPLETE,
 };

@@ -87,6 +87,12 @@ async function enqueueSync(integration, payload = {}, options = {}) {
         state,
       };
     }
+    // A finished job keeps its id. Remove it so the same day's catch-up can run again.
+    try {
+      await existing.remove();
+    } catch {
+      /* add() below reports the conflict if the old job is still there */
+    }
   }
 
   const dbJobId = await syncJobRepo.createSyncJob({
@@ -176,14 +182,21 @@ async function clearAllRepeatableJobs() {
 
 async function getQueueStats(integration) {
   const queue = getQueue(integration, { withEvents: false });
-  const [waiting, active, completed, failed, delayed] = await Promise.all([
-    queue.getWaitingCount(),
-    queue.getActiveCount(),
-    queue.getCompletedCount(),
-    queue.getFailedCount(),
-    queue.getDelayedCount(),
-  ]);
-  return { integration, waiting, active, completed, failed, delayed };
+  const counts = await queue.getJobCounts(
+    "waiting",
+    "active",
+    "completed",
+    "failed",
+    "delayed"
+  );
+  return {
+    integration,
+    waiting: counts.waiting || 0,
+    active: counts.active || 0,
+    completed: counts.completed || 0,
+    failed: counts.failed || 0,
+    delayed: counts.delayed || 0,
+  };
 }
 
 async function getAllQueueStats() {

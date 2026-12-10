@@ -1,9 +1,10 @@
 import { Box, Button, Flex, Heading, Text } from "@chakra-ui/react";
-import { FiDownload, FiRefreshCw } from "react-icons/fi";
+import { FiRefreshCw } from "react-icons/fi";
 import type { ReactNode } from "react";
 import type { ReconciliationSummary } from "../../lib/api";
 import { BillingSyncProgressBanner } from "./BillingSyncProgressBanner";
 import { ListPageStack } from "../ui/pageLayout";
+import { ModuleReportsButton } from "../module/ModuleReportsButton";
 
 type Props = {
   title: string;
@@ -64,12 +65,14 @@ export function BillingModuleShell({
           )}
         </Box>
         <Flex gap={2} flexShrink={0} flexWrap="wrap">
-          {onExport && (
-            <Button size="sm" variant="outline" loading={exporting} onClick={onExport}>
-              <FiDownload />
-              Export
-            </Button>
-          )}
+          <ModuleReportsButton
+            moduleKey="billing"
+            quickExport={
+              onExport
+                ? { loading: exporting, onClick: onExport }
+                : null
+            }
+          />
           {allowSync && (
             <Button size="sm" colorPalette="brand" loading={syncing} onClick={onSync}>
               <FiRefreshCw />

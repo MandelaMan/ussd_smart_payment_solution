@@ -6,6 +6,7 @@ import {
   noteNetworkActivity,
   reportReachabilityFailure,
 } from "./connectivity";
+import { noteDraftMutationSuccess } from "./formDrafts";
 import { coalesceInflight } from "./moduleDataCache";
 
 export {
@@ -162,6 +163,32 @@ export type AdminUser = User & {
   lockedUntil?: string | null;
 };
 
+export type ApiKeyScope = {
+  key: string;
+  label: string;
+  description: string;
+  group: string;
+};
+
+export type ApiKeyRecord = {
+  id: number;
+  name: string;
+  description: string | null;
+  prefix: string;
+  ownerUserId: number;
+  ownerName: string | null;
+  createdBy: number | null;
+  scopes: string[];
+  allowedIps: string[];
+  rateLimitPerMinute: number;
+  expiresAt: string | null;
+  revokedAt: string | null;
+  lastUsedAt: string | null;
+  lastUsedIp: string | null;
+  createdAt: string | null;
+  status: "active" | "expired" | "revoked";
+};
+
 export type BuildingOlt = {
   id: number;
   popId?: number | null;
@@ -199,6 +226,8 @@ export type Building = {
   popName?: string | null;
   name: string;
   buildingCode?: string | null;
+  /** Flat DSTV partner payout (KES) used on partner reports for this building. */
+  dstvPartnerAmount?: number | null;
   c2bCode: string;
   b2bCode: string;
   ipSetup: "STATIC" | "PPOE";
@@ -216,6 +245,131 @@ export type Building = {
   addressZip?: string | null;
   addressCountry?: string | null;
   createdAt?: string;
+};
+
+export type CustomerIpSuggestion = {
+  ip: string;
+  prefix: string;
+  lastOctet: number;
+  reusedFromCancelled: boolean;
+};
+
+export type CustomerIpCheck = {
+  ip: string;
+  status: "available" | "taken" | "reserved" | "releasable" | "invalid";
+};
+
+export type CustomerIpSuggestions = {
+  suggestions: CustomerIpSuggestion[];
+  preferredPrefix: string | null;
+  preferredFreeCount: number;
+  preferredExhausted: boolean;
+  buildingExhausted: boolean;
+  unavailableLastOctets: number[];
+  releasableLastOctets: number[];
+  reservedLastOctets: number[];
+  message: string | null;
+  ipSetup: "STATIC" | "PPOE" | null;
+};
+
+export type BuildingLeadStage =
+  | "new"
+  | "contacted"
+  | "qualified"
+  | "proposal_sent"
+  | "needs_assessment"
+  | "negotiation"
+  | "won"
+  | "installing"
+  | "active_client"
+  | "lost";
+
+export type BuildingLeadSource =
+  | "referral"
+  | "walk_by"
+  | "cold_outreach"
+  | "partner"
+  | "website"
+  | "existing_customer"
+  | "other";
+
+export type BuildingLeadPriority = "low" | "normal" | "high";
+
+export type BuildingLead = {
+  id: number;
+  name: string;
+  address: string | null;
+  city: string | null;
+  area: string | null;
+  estimatedUnits: number | null;
+  contactName: string | null;
+  contactRole: string | null;
+  contactPhone: string | null;
+  contactEmail: string | null;
+  source: BuildingLeadSource;
+  sourceDetail: string | null;
+  stage: BuildingLeadStage;
+  priority: BuildingLeadPriority | null;
+  score: number | null;
+  nextAction: string | null;
+  nextActionOn: string | null;
+  lostReason: string | null;
+  notes: string | null;
+  assignedTo: number | null;
+  assignedToName: string | null;
+  popId: number | null;
+  popName: string | null;
+  buildingId: number | null;
+  buildingName: string | null;
+  createdBy: number | null;
+  createdByName: string | null;
+  stageChangedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type BuildingLeadEvent = {
+  id: number;
+  buildingLeadId: number;
+  eventType: "created" | "stage" | "note" | "edited" | "linked" | string;
+  body: string | null;
+  fromStage: BuildingLeadStage | null;
+  toStage: BuildingLeadStage | null;
+  actorId: number | null;
+  actorName: string | null;
+  createdAt: string;
+};
+
+export type BuildingLeadStats = {
+  open: number;
+  live: number;
+  lost: number;
+  overdue: number;
+  estimatedUnitsOpen: number;
+  byStage: Record<BuildingLeadStage, number>;
+};
+
+export type BuildingLeadInput = {
+  name?: string;
+  address?: string | null;
+  city?: string | null;
+  area?: string | null;
+  estimatedUnits?: number | null;
+  contactName?: string | null;
+  contactRole?: string | null;
+  contactPhone?: string | null;
+  contactEmail?: string | null;
+  source?: BuildingLeadSource;
+  sourceDetail?: string | null;
+  stage?: BuildingLeadStage;
+  priority?: BuildingLeadPriority | null;
+  score?: number | null;
+  nextAction?: string | null;
+  nextActionOn?: string | null;
+  lostReason?: string | null;
+  notes?: string | null;
+  assignedTo?: number | null;
+  popId?: number | null;
 };
 
 export type Product = {
@@ -245,6 +399,8 @@ export type Product = {
   buildingDstvSetup?: "headend_coax" | "decoder";
   customerCount?: number;
   assignedCustomerCount?: number;
+  /** PackageDescription sent to TISP. Empty when the package is not created on TISP. */
+  tispPackageName?: string;
 };
 
 export type ProductBillingSync = {
@@ -286,6 +442,7 @@ export type PackageCategory = {
   name: string;
   hasApartonet: boolean;
   hasDstv: boolean;
+  isDstvOnly?: boolean;
   requiresDecoderFee: boolean;
   decoderFeeAmount: number | null;
   sortOrder: number;
@@ -448,8 +605,8 @@ export type ApiCallLog = {
   endpoint: string;
   status: "success" | "failure";
   httpStatus: number | null;
-  requestPayload: Record<string, unknown>;
-  responsePayload: unknown;
+  requestPayload?: Record<string, unknown>;
+  responsePayload?: unknown;
   errorMessage: string | null;
   customerId: number | null;
   customerNumber: string | null;
@@ -539,13 +696,47 @@ export type AppSettings = {
   }>;
 };
 
+export type EmailTemplate = {
+  id: number;
+  name: string;
+  subject: string;
+  bodyHtml: string;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type EmailTemplateInput = {
+  name: string;
+  subject: string;
+  bodyHtml: string;
+};
+
+export type EmailRecipient = {
+  id: number;
+  fullName: string;
+  customerNumber: string | null;
+  email: string | null;
+  popId: number | null;
+  popName: string | null;
+  buildingName: string | null;
+  apartmentNumber: string | null;
+  planId: number | null;
+  packageName: string | null;
+  categoryName: string | null;
+  paymentFrequency: string;
+  status: string;
+  subscriptionStatus: string;
+};
+
 export type Customer = {
   id: number;
-  firstName: string;
+  /** True when personal fields were stripped for a partner role. */
+  partnerSafe?: boolean;
+  firstName: string | null;
   middleName: string | null;
-  lastName: string;
-  fullName: string;
-  phone: string;
+  lastName: string | null;
+  fullName: string | null;
+  phone: string | null;
   email: string | null;
   billingAttention?: string | null;
   billingAddress?: string | null;
@@ -566,6 +757,8 @@ export type Customer = {
   customPeriodDays: number | null;
   buildingId: number;
   buildingName: string;
+  popId?: number | null;
+  popName?: string | null;
   productId: number;
   productName: string;
   productMbps: number;
@@ -604,6 +797,10 @@ export type Customer = {
   hasDstv: boolean;
   dstvSerialRequired?: boolean;
   dstvDecoderSerial: string | null;
+  /** IUC/serial for each extra decoder, in order. The included decoder is dstvDecoderSerial. */
+  dstvExtraDecoderSerials?: string[];
+  /** True when IUC values were stripped because the caller lacks customers.dstv_serial. */
+  dstvSerialRestricted?: boolean;
   dstvSerialMissing: boolean;
   buildingDstvSetup?: "headend_coax" | "decoder";
   subscriptionStatus: string | null;
@@ -611,6 +808,8 @@ export type Customer = {
   tispSyncError: string | null;
   zohoBillingStatus: "pending" | "completed" | "failed";
   zohoBillingError: string | null;
+  /** Set when staff hid the reused-Zoho-contact warning after a manual Zoho fix. */
+  formerTenantPromptDismissedAt?: string | null;
   zohoSignupInvoiceId?: string | null;
   zohoSignupInvoiceEmailedAt?: string | null;
   trialPeriodEnabled: boolean;
@@ -635,6 +834,8 @@ export type Customer = {
   pauseEndDate?: string | null;
   pauseReason?: string | null;
   pauseIndefinite?: boolean;
+  /** Startlyx / media-server user id for Apartonet IPTV accounts. */
+  iptvUserId?: string | null;
   pauseCreditDays?: number | null;
   pauseOriginalDueDate?: string | null;
   pauseCreditedDueDate?: string | null;
@@ -645,6 +846,70 @@ export type Customer = {
   upgradePaymentStatus?: "none" | "payment_pending";
   createdAt: string;
   updatedAt: string;
+};
+
+export type PauseListItem = {
+  id: number;
+  customerNumber: string;
+  firstName: string;
+  middleName?: string | null;
+  lastName: string;
+  businessName?: string | null;
+  customerType?: string | null;
+  apartmentNumber?: string | null;
+  buildingId?: number | null;
+  buildingName?: string | null;
+  subscriptionStatus: string;
+  pauseIndefinite: boolean;
+  pauseStartDate?: string | null;
+  pauseEndDate?: string | null;
+  pauseReason?: string | null;
+  pauseCreditDays?: number | null;
+  pauseOriginalDueDate?: string | null;
+  pauseCreditedDueDate?: string | null;
+  pauseCreditAppliedAt?: string | null;
+  pauseAllowanceDays?: number | null;
+  pauseDaysUsed?: number | null;
+  pauseDaysRemaining?: number | null;
+  overdueReturn?: boolean;
+  tispDueDate?: string | null;
+  phone?: string | null;
+};
+
+export type CustomerNoteStatus = "open" | "actioned" | "resolved";
+
+export type CustomerNoteItem = {
+  id: number;
+  customerId: number;
+  body: string;
+  status: CustomerNoteStatus;
+  actionItemId: number | null;
+  actionTypeKey: string | null;
+  actionTypeName: string | null;
+  actionStatus: string | null;
+  actionDueDate: string | null;
+  actionTitle: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+  actionedAt: string | null;
+  resolvedAt: string | null;
+  createdByName: string | null;
+  actionAssigneeNames?: string | null;
+};
+
+export type CustomerNoteTrail = {
+  customerId: number;
+  customerNumber: string | null;
+  fullName: string;
+  businessName: string | null;
+  premiseType: string | null;
+  apartmentNumber: string | null;
+  shopLocation: string | null;
+  block: string | null;
+  buildingName: string | null;
+  customerStatus: string | null;
+  subscriptionStatus: string | null;
+  notes: CustomerNoteItem[];
 };
 
 export type UpgradePaymentMethod = "invoice" | "stk";
@@ -1041,6 +1306,10 @@ export type IptvSettings = {
   ok?: boolean;
   baseUrl: string;
   adminEmail: string;
+  /** Startlyx package for Internet + Apartonet (and fallback). */
+  defaultPackageId?: string;
+  /** Optional Startlyx package for Internet + DSTV + Apartonet. */
+  defaultPackageIdDstv?: string;
   passwordConfigured: boolean;
   configured: boolean;
 };
@@ -1271,6 +1540,77 @@ export type SyncIntegrationStatus = {
   queue: SyncQueueStats | null;
 };
 
+export type OverdueJobOutcome = {
+  customerId: number | null;
+  customerNumber: string | null;
+  invoiceNumber: string | null;
+  invoiceDueDate: string | null;
+  kind: string;
+  needsAction: boolean;
+  detail: string;
+};
+
+export type JobRunDetail = {
+  id: number;
+  integration: string;
+  status: string;
+  rawStatus: string;
+  skipped: boolean;
+  triggeredBy: string | null;
+  catchUp: boolean;
+  runDate: string | null;
+  startedAt: string | null;
+  completedAt: string | null;
+  durationMs: number | null;
+  recordsProcessed: number;
+  recordsCreated: number;
+  recordsUpdated: number;
+  recordsFailed: number;
+  lastError: string | null;
+  lines: string[];
+  linesOmitted: number;
+  outcomes?: OverdueJobOutcome[];
+  outcomesOmitted?: number;
+  summary: {
+    scanned: number | null;
+    aligned: number | null;
+    disconnected: number | null;
+    skipped: number | null;
+    failed: number | null;
+  };
+};
+
+export type OverdueTispJobSettings = {
+  enabled: boolean;
+  hour: number;
+  minute: number;
+  timezone: string;
+  concurrency: number;
+  cron: string;
+  timeLabel: string;
+};
+
+export type JobBoardEntry = {
+  kind: "queue" | "report";
+  id: string;
+  integration: string;
+  label: string;
+  scheduleLabel: string;
+  onceDaily: boolean;
+  enabled?: boolean;
+  todayState: "done" | "failed" | "running" | "missed" | null;
+  latest: JobRunDetail | null;
+  runs: JobRunDetail[];
+  error?: string;
+};
+
+export type JobBoard = {
+  today: string;
+  timezone: string;
+  overdueTisp: OverdueTispJobSettings;
+  jobs: JobBoardEntry[];
+};
+
 export type SyncOverview = {
   syncEnabled: boolean;
   redisConnected: boolean;
@@ -1368,6 +1708,8 @@ export type Stats = {
     failed: number;
     pending: number;
     revenue: number;
+    gatewayAttempts?: number;
+    gatewaySuccess?: number;
   };
   today: { transactions: number; revenue: number };
   month: { transactions: number; revenue: number };
@@ -1387,6 +1729,9 @@ export type Stats = {
     tispFailed: number;
     tispPending: number;
     newInPeriod: number;
+    newThisWeek: number;
+    newThisMonth: number;
+    lostThisMonth: number;
     buildings: number;
     agencies: number;
     topBuildings: Array<{ building: string; subscribers: number }>;
@@ -1435,6 +1780,25 @@ export type Stats = {
   activityFeed: ActivityItem[];
 };
 
+export type PartnerExpectedHorizon = {
+  days: number;
+  windowStart: string;
+  windowEnd: string;
+  monthsLabel: string;
+  invoiceCount: number;
+  amount: number;
+};
+
+export type PartnerCamCardsSummary = {
+  totalCards: number;
+  pops: Array<{
+    popId: number;
+    popName: string;
+    cardCount: number;
+    serials: string[];
+  }>;
+};
+
 export type PartnerDashboard = {
   period: { months: number; from: string };
   partnerType?: "investor" | "dstv" | "internet" | null;
@@ -1442,9 +1806,21 @@ export type PartnerDashboard = {
   customers: {
     total: number;
     active: number;
+    serviceActive?: number;
+    accountActive?: number;
+    disconnected?: number;
+    paused?: number;
     cancelled: number;
     c2b: number;
     b2b: number;
+    dstvAccounts?: number;
+    iucAssigned?: number;
+    iucMissing?: number;
+  };
+  collections?: {
+    collectedPeriod: number;
+    expectedNext30Days: PartnerExpectedHorizon;
+    expectedNext90Days: PartnerExpectedHorizon;
   };
   periodMetrics: {
     revenue: number;
@@ -1458,6 +1834,7 @@ export type PartnerDashboard = {
     apartmentSwitches: number;
     typeChanges: number;
     cancellations: number;
+    disconnects?: number;
   };
   revenueByMonth: Array<{
     year: number;
@@ -1474,9 +1851,26 @@ export type PartnerDashboard = {
     lost: number;
     net: number;
   }>;
-  packageMix: Array<{ packageName: string; mbps: number; subscribers: number }>;
+  packageMix: Array<{
+    packageName: string;
+    mbps: number;
+    hasDstv?: boolean;
+    subscribers: number;
+  }>;
   buildingMix: Array<{ buildingName: string; subscribers: number }>;
   lifecycleBreakdown: Array<{ event: string; count: number }>;
+  camCards?: PartnerCamCardsSummary;
+};
+
+export type CamCard = {
+  id: number;
+  popId: number;
+  popName: string | null;
+  serialNumber: string;
+  label: string | null;
+  notes: string | null;
+  createdAt?: string | null;
+  updatedAt?: string | null;
 };
 
 export type SupportStats = {
@@ -1550,6 +1944,15 @@ export type ReportFamily =
   | "Network"
   | "Audit";
 
+export type ReportColumnOption = {
+  key: string;
+  label: string;
+  /** Always included. The picker shows it checked and locked. */
+  required?: boolean;
+  /** Selected when the viewer has not saved a column set. */
+  defaultOn?: boolean;
+};
+
 export type ReportDefinition = {
   id: string;
   title: string;
@@ -1557,13 +1960,29 @@ export type ReportDefinition = {
   /** @deprecated use family */
   category: string;
   family: ReportFamily;
+  /** Host modules for in-module Reports tabs. */
+  modules?: string[];
   dateFilter: boolean;
+  /** Projection window. From/to are forward dates, not the past 30 days. */
+  forecastWindow?: boolean;
+  /** Days ahead used when the viewer has not picked dates yet. */
+  defaultHorizonDays?: number;
+  /** Starting date span when the report uses a date filter. */
+  defaultDateSpan?: "month" | "30d" | "all" | "dueSoon";
+  /** Extra From/To preset buttons for invoice / AR / coming-due reports. */
+  datePresets?: "collection" | "open" | "dueSoon";
+  /** Viewer can include or exclude B2B customers. */
+  b2bChoice?: boolean;
   monthFilter?: boolean;
+  /** Viewer picks a date range or a calendar month. The runner receives that span. */
+  periodChoice?: boolean;
   yearFilter?: boolean;
   /** Year report with optional monthFrom–monthTo span (1–12) */
   monthRangeFilter?: boolean;
   /** false = catalogued but runner not ready */
   available?: boolean;
+  /** Present when the viewer can add or remove columns. */
+  columns?: ReportColumnOption[];
 };
 
 export type ForecastInsight = {
@@ -1583,7 +2002,7 @@ export type ForecastIntelligence = {
     projectedMonthEnd: number;
     outstanding: number;
     atRisk: number;
-    collectionRate: number;
+    collectionRate: number | null;
   };
   dueBuckets: Array<{
     key: string;
@@ -1701,13 +2120,13 @@ export type BiDashboard = {
     revenueCollectedThisMonth: number;
     expectedCollections?: number;
     outstandingInvoiceBalance: number;
-    collectionRate: number;
+    collectionRate: number | null;
     newCustomersThisMonth: number;
     customerChurnRate: number;
     activeTvSubscribers: number;
     arpu: number;
-    avgCustomerLifetimeValue: number;
-    paymentSuccessRate?: number;
+    avgCustomerLifetimeValue: number | null;
+    paymentSuccessRate?: number | null;
     avgDaysToPay?: number | null;
     avgInstallationTimeDays: number | null;
     activeSupportTickets: number | null;
@@ -1889,6 +2308,9 @@ async function request<T>(path: string, options: ApiRequestOptions = {}): Promis
       rejectApiResponse(res, body as Record<string, unknown>, path);
     }
 
+    const method = String(fetchOptions.method || "GET").toUpperCase();
+    if (method !== "GET" && method !== "HEAD") noteDraftMutationSuccess();
+
     return res.json();
   } catch (err) {
     const name = err instanceof Error ? err.name : "";
@@ -2003,11 +2425,30 @@ async function downloadReportFile(
   URL.revokeObjectURL(url);
 }
 
+export type EquipmentPickupResult = {
+  ok: boolean;
+  skipped?: boolean;
+  reason?: string;
+  dueDate?: string;
+  id?: number;
+  items?: string[];
+  error?: string;
+};
+
 export type CancelCustomerPayload = {
   reason: string;
   notes?: string;
-  onuCollectedAt: string;
-  dstvDecoderCollectedAt?: string;
+};
+
+export type ReinstateBillingPreview = {
+  needsNewInvoice: boolean;
+  dueDate: string | null;
+  openInvoiceCount?: number;
+  invoiceNumber?: string | null;
+  invoiceStatus?: string | null;
+  balance?: number | null;
+  note?: string | null;
+  contactFound?: boolean;
 };
 
 export type Installation = {
@@ -2156,6 +2597,11 @@ export type CreateActionItemPayload = {
 };
 
 export const api = {
+  loginNotice: () =>
+    request<{ restricted: boolean; message?: string; appUrl?: string }>(
+      "/auth/login-notice"
+    ),
+
   login: (email: string, password: string) =>
     request<AuthSession>("/auth/login", {
       method: "POST",
@@ -2258,6 +2704,8 @@ export const api = {
     baseUrl?: string;
     adminEmail?: string;
     adminPassword?: string;
+    defaultPackageId?: string;
+    defaultPackageIdDstv?: string;
   }) =>
     request<{
       ok: boolean;
@@ -2317,6 +2765,24 @@ export const api = {
       body: JSON.stringify(data),
       timeoutMs: 45000,
     }),
+
+  updateIptvUser: (
+    userId: string,
+    data: {
+      email?: string;
+      username?: string;
+      phoneNumber?: string;
+      address?: string;
+    }
+  ) =>
+    request<{ ok: boolean; user: IptvRemoteUser }>(
+      `/admin/iptv/users/${encodeURIComponent(userId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(data),
+        timeoutMs: 45_000,
+      }
+    ),
 
   disconnectIptvUser: (userId: string) =>
     request<IptvUserAccessResult>(
@@ -2528,6 +2994,14 @@ export const api = {
       body: JSON.stringify(data),
     }),
 
+  getCustomerEmailSettings: () =>
+    request<{
+      ok: boolean;
+      customerEmail: NonNullable<
+        NonNullable<AppSettings["communication"]>["customerEmail"]
+      >;
+    }>("/admin/settings/customer-email"),
+
   updateCustomerEmailSettings: (data: {
     welcomeEnabled?: boolean;
     welcomeSubject?: string;
@@ -2650,6 +3124,40 @@ export const api = {
       `/admin/pops${buildQueryString(params)}`
     ),
 
+  listCamCards: (params: Record<string, string | undefined> = {}) =>
+    request<{ cards: CamCard[]; summary: PartnerCamCardsSummary }>(
+      `/admin/cam-cards${buildQueryString(params)}`
+    ),
+
+  listPopCamCards: (popId: number) =>
+    request<{ cards: CamCard[] }>(`/admin/pops/${popId}/cam-cards`),
+
+  createPopCamCard: (
+    popId: number,
+    data: { serialNumber: string; label?: string | null; notes?: string | null }
+  ) =>
+    request<{ ok: boolean; card: CamCard }>(`/admin/pops/${popId}/cam-cards`, {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+
+  updateCamCard: (
+    id: number,
+    data: Partial<{
+      popId: number;
+      serialNumber: string;
+      label: string | null;
+      notes: string | null;
+    }>
+  ) =>
+    request<{ ok: boolean; card: CamCard }>(`/admin/cam-cards/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(data),
+    }),
+
+  deleteCamCard: (id: number) =>
+    request<{ ok: boolean }>(`/admin/cam-cards/${id}`, { method: "DELETE" }),
+
   createPop: (data: {
     name: string;
     c2bCode: string;
@@ -2735,6 +3243,7 @@ export const api = {
     name: string;
     popId: number;
     buildingCode?: string | null;
+    dstvPartnerAmount?: number | null;
     ipPrefixes?: string[];
     addressAttention?: string;
     addressStreet?: string;
@@ -2750,12 +3259,67 @@ export const api = {
       body: JSON.stringify(data),
     }),
 
+  listBuildingPipeline: (params: Record<string, string | undefined> = {}) =>
+    request<{
+      leads: BuildingLead[];
+      stats: BuildingLeadStats;
+      truncated?: boolean;
+    }>(`/admin/buildings/pipeline${buildQueryString(params)}`),
+
+  listBuildingPipelineAssignees: () =>
+    request<{ ok: boolean; users: ActionAssignee[] }>("/admin/buildings/pipeline/assignees"),
+
+  getBuildingLead: (id: number) =>
+    request<{ lead: BuildingLead; events: BuildingLeadEvent[] }>(
+      `/admin/buildings/pipeline/${id}`
+    ),
+
+  createBuildingLead: (data: BuildingLeadInput) =>
+    request<{ ok: boolean; lead: BuildingLead }>("/admin/buildings/pipeline", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+
+  updateBuildingLead: (id: number, data: BuildingLeadInput) =>
+    request<{ ok: boolean; lead: BuildingLead; events: BuildingLeadEvent[] }>(
+      `/admin/buildings/pipeline/${id}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(data),
+      }
+    ),
+
+  addBuildingLeadNote: (id: number, body: string) =>
+    request<{ ok: boolean; lead: BuildingLead; events: BuildingLeadEvent[] }>(
+      `/admin/buildings/pipeline/${id}/notes`,
+      {
+        method: "POST",
+        body: JSON.stringify({ body }),
+      }
+    ),
+
+  onboardBuildingLead: (
+    id: number,
+    data: { popId?: number; buildingCode?: string | null; linkBuildingId?: number; markLive?: boolean }
+  ) =>
+    request<{
+      ok: boolean;
+      lead: BuildingLead;
+      events: BuildingLeadEvent[];
+      buildingId: number;
+      created: boolean;
+    }>(`/admin/buildings/pipeline/${id}/onboard`, {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+
   updateBuilding: (
     id: number,
     data: Partial<{
       name: string;
       popId: number;
       buildingCode: string | null;
+      dstvPartnerAmount: number | null;
       ipPrefixes: string[];
       addressAttention: string;
       addressStreet: string;
@@ -3069,6 +3633,7 @@ export const api = {
         fromAddress: string | null;
         fromName: string;
         accountId?: string | null;
+        suggestedCcEmails?: string[];
       };
       whatsapp: { configured: boolean; ready: boolean; error: string | null };
     }>("/admin/communication/status"),
@@ -3089,7 +3654,9 @@ export const api = {
     customerId: number;
     subject: string;
     body: string;
+    templateId?: number;
     to?: string;
+    cc?: string[];
     attachments?: Array<{
       fileName: string;
       contentType: string;
@@ -3099,12 +3666,87 @@ export const api = {
     request<{
       ok: boolean;
       to: string;
+      cc?: string[];
       subject: string;
       customerId: number;
       from?: string;
       message?: CustomerEmailMessage | null;
       attachmentNames?: string[];
     }>("/admin/communication/email", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+
+  uploadEmailImage: (contentBase64: string) =>
+    request<{ ok: boolean; url: string }>("/admin/communication/email-images", {
+      method: "POST",
+      body: JSON.stringify({ contentBase64 }),
+    }),
+
+  listEmailTemplates: () =>
+    request<{ templates: EmailTemplate[] }>("/admin/communication/email-templates"),
+
+  createEmailTemplate: (data: EmailTemplateInput) =>
+    request<{ ok: boolean; template: EmailTemplate }>(
+      "/admin/communication/email-templates",
+      { method: "POST", body: JSON.stringify(data) }
+    ),
+
+  updateEmailTemplate: (id: number, data: EmailTemplateInput) =>
+    request<{ ok: boolean; template: EmailTemplate }>(
+      `/admin/communication/email-templates/${id}`,
+      { method: "PUT", body: JSON.stringify(data) }
+    ),
+
+  deleteEmailTemplate: (id: number) =>
+    request<{ ok: boolean }>(`/admin/communication/email-templates/${id}`, {
+      method: "DELETE",
+    }),
+
+  sendEmailTemplateTest: (data: {
+    kind: "reusable" | "lifecycle";
+    templateKey?: string;
+    subject: string;
+    bodyHtml: string;
+  }) =>
+    request<{ ok: boolean; to: string; cc: string[]; subject: string }>(
+      "/admin/communication/email-templates/test",
+      { method: "POST", body: JSON.stringify(data) }
+    ),
+
+  listEmailRecipients: (params: {
+    popId?: string;
+    planId?: string;
+    categoryId?: string;
+    paymentFrequency?: string;
+    accountStatus?: string;
+    search?: string;
+  }) =>
+    request<{
+      recipients: EmailRecipient[];
+      total: number;
+      truncated: boolean;
+      maxBulkRecipients: number;
+    }>(`/admin/communication/email-recipients${buildQueryString(params)}`),
+
+  sendBulkTemplateEmail: (data: {
+    customerIds: number[];
+    templateId?: number;
+    subject: string;
+    body: string;
+    cc?: string[];
+    attachments?: Array<{
+      fileName: string;
+      contentType: string;
+      contentBase64: string;
+    }>;
+  }) =>
+    request<{
+      ok: boolean;
+      sent: number;
+      failed: number;
+      results: Array<{ customerId: number; ok: boolean; to?: string; error?: string }>;
+    }>("/admin/communication/email-bulk", {
       method: "POST",
       body: JSON.stringify(data),
     }),
@@ -3418,7 +4060,18 @@ export const api = {
       events: CustomerEvent[];
       pendingUpgrade?: PendingUpgrade | null;
       zoho: CustomerZohoStatus;
-      tisp: { refreshed: boolean };
+      tisp: {
+        refreshed: boolean;
+        migrated?: boolean;
+        dueDate?: string | null;
+        overdueAlign?: {
+          ok?: boolean;
+          skipped?: boolean;
+          reason?: string;
+          error?: string;
+          locallySuspended?: boolean;
+        } | null;
+      };
     }>(`/admin/customers/${id}/refresh`, { method: "POST" }),
 
   refreshCustomersBatch: (
@@ -3442,6 +4095,7 @@ export const api = {
     id: number,
     options?: {
       paymentAlreadyMade?: boolean;
+      paymentDate?: string;
       paymentMethod?: "mpesa" | "paystack" | "bank";
       mpesaCode?: string;
       paystackReference?: string;
@@ -3466,6 +4120,8 @@ export const api = {
           created?: boolean;
           updated?: boolean;
           recurringInvoiceId?: string;
+          nextCycleDue?: string;
+          serviceDueDate?: string;
         } | null;
         error?: string;
       };
@@ -3475,6 +4131,12 @@ export const api = {
       method: "POST",
       body: JSON.stringify(options || {}),
     }),
+
+  dismissFormerTenantPrompt: (id: number) =>
+    request<{ ok: boolean; customer: Customer }>(
+      `/admin/customers/${id}/dismiss-former-tenant-prompt`,
+      { method: "POST" }
+    ),
 
   getCustomerInvoices: (id: number) =>
     coalesceInflight(`customer:${id}:invoices`, () =>
@@ -3491,6 +4153,13 @@ export const api = {
         creditBalance?: number;
         hasFormerTenantInvoices?: boolean;
         formerTenantInvoiceCount?: number;
+        overdueAlign?: {
+          ok?: boolean;
+          skipped?: boolean;
+          reason?: string;
+          error?: string;
+          locallySuspended?: boolean;
+        } | null;
       }>(`/admin/customers/${id}/invoices`)
     ),
 
@@ -3521,11 +4190,51 @@ export const api = {
       })}`
     ),
 
+  suggestCustomerIps: (buildingId: number, prefix?: string) =>
+    request<CustomerIpSuggestions>(
+      `/admin/customers/ip-suggestions${buildQueryString({
+        buildingId: String(buildingId),
+        limit: "20",
+        ...(prefix ? { prefix } : {}),
+      })}`
+    ),
+
+  checkCustomerIp: (ip: string) =>
+    request<CustomerIpCheck>(
+      `/admin/customers/ip-check${buildQueryString({ ip })}`
+    ),
+
+  confirmAdvancePayment: (body: {
+    method: "mpesa" | "paystack" | "bank";
+    reference: string;
+  }) =>
+    request<{
+      found: boolean;
+      reference: string;
+      amount: number | null;
+      mpesa: { found: boolean; receipt?: string | null; amount?: number | null };
+      zoho: { found: boolean; paymentId?: string | null; amount?: number | null };
+    }>("/admin/customers/confirm-advance-payment", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
   createCustomer: (data: Record<string, unknown>) =>
     request<{
       ok: boolean;
       customer: Customer;
       tisp: { ok: boolean; error?: string; skipped?: boolean; reason?: string; dueDate?: string };
+      iptv?: {
+        ok: boolean;
+        skipped?: boolean;
+        reason?: string;
+        error?: string;
+        created?: boolean;
+        subscriptionCreated?: boolean;
+        reusedExistingUser?: boolean;
+        iptvUserId?: string | null;
+        packageId?: string;
+      };
       zoho?: {
         ok: boolean;
         error?: string;
@@ -3570,6 +4279,9 @@ export const api = {
           skipped?: boolean;
           reason?: string;
           updated?: boolean;
+          error?: string;
+          startDate?: string;
+          serviceDueDate?: string;
         } | null;
         trial?: { enabled?: boolean; endsAt?: string } | null;
       };
@@ -3611,6 +4323,7 @@ export const api = {
       forceLocalPackageCorrection?: boolean;
       ipAddress?: string;
       dstvDecoderSerial?: string | null;
+      dstvExtraDecoderSerials?: string[];
       tvCount?: number;
       extraDecoderCount?: number;
       /** Create Zoho signup invoice when provisioning a missing Zoho contact (default false). */
@@ -3621,11 +4334,17 @@ export const api = {
       updateZohoRecurring?: boolean;
       /** Required when creating on TISP; optional update when already on TISP (YYYY-MM-DD). */
       tispDueDate?: string;
+      /** User changed the due date field (not just the prefilled value). */
+      tispDueDateEdited?: boolean;
+      /** User chose create/update recurring — schedule it from the due date. */
+      recurringFromDueDate?: boolean;
     }
   ) =>
     request<{
       ok: boolean;
       customer: Customer;
+      apartmentChanged?: boolean;
+      previousCustomerNumber?: string | null;
       tisp: {
         ok: boolean;
         error?: string;
@@ -3634,6 +4353,7 @@ export const api = {
         skipped?: boolean;
         reason?: string;
         dueDate?: string | null;
+        migrated?: boolean;
       };
       zoho?: {
         ok: boolean;
@@ -3641,6 +4361,7 @@ export const api = {
         created?: boolean;
         updated?: boolean;
         contactUpdated?: boolean;
+        replacedInaccessibleContact?: boolean;
         skipped?: boolean;
         contactId?: string;
         invoice?: {
@@ -3652,15 +4373,105 @@ export const api = {
           created?: boolean;
           updated?: boolean;
           startDate?: string;
+          reason?: string;
+          startDateWarning?: string;
         };
       };
+      olt?: { clearedMapping?: boolean };
     }>(`/admin/customers/${id}`, {
       method: "PATCH",
       body: JSON.stringify(data),
     }),
 
+  listCurrentPauses: (params: Record<string, string | undefined> = {}) =>
+    request<Paginated<PauseListItem>>(`/admin/pauses${buildQueryString(params)}`),
+
+  listPauseHistory: (params: Record<string, string | undefined> = {}) =>
+    request<Paginated<ActivityItem>>(`/admin/pauses/history${buildQueryString(params)}`),
+
   listCustomerNotes: (params: Record<string, string | undefined> = {}) =>
-    request<Paginated<Customer>>(`/admin/customers/notes${buildQueryString(params)}`),
+    request<Paginated<CustomerNoteTrail>>(`/admin/customers/notes${buildQueryString(params)}`),
+
+  listCustomerNoteItems: (id: number) =>
+    request<{ ok: boolean; notes: CustomerNoteItem[] }>(`/admin/customers/${id}/note-items`),
+
+  createCustomerNote: (
+    id: number,
+    body: string,
+    action?: {
+      typeKey: string;
+      dueDate?: string | null;
+      priority?: string;
+      taggedUserIds?: number[];
+      notifyCustomer?: boolean;
+    } | null
+  ) =>
+    request<{
+      ok: boolean;
+      note: CustomerNoteItem;
+      customer: Customer;
+      actionItem?: {
+        id: number;
+        title?: string;
+        status?: string;
+        dueDate?: string | null;
+        typeKey?: string;
+        typeName?: string;
+      } | null;
+      staffEmailed?: number;
+      actionError?: string | null;
+    }>(`/admin/customers/${id}/note-items`, {
+      method: "POST",
+      body: JSON.stringify({
+        body,
+        ...(action ? { action } : {}),
+      }),
+    }),
+
+  updateCustomerNote: (id: number, noteId: number, status: CustomerNoteStatus) =>
+    request<{ ok: boolean; note: CustomerNoteItem }>(`/admin/customers/${id}/note-items/${noteId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ status }),
+    }),
+
+  actionCustomerNote: (
+    id: number,
+    noteId: number,
+    action: {
+      typeKey: string;
+      dueDate?: string | null;
+      priority?: string;
+      taggedUserIds?: number[];
+      notifyCustomer?: boolean;
+    }
+  ) =>
+    request<{
+      ok: boolean;
+      note: CustomerNoteItem;
+      staffEmailed?: number;
+      actionItem?: {
+        id: number;
+        title?: string;
+        status?: string;
+        dueDate?: string | null;
+        typeKey?: string;
+        typeName?: string;
+      } | null;
+    }>(`/admin/customers/${id}/note-items/${noteId}/action`, {
+      method: "POST",
+      body: JSON.stringify(action),
+    }),
+
+  deleteCustomerNote: (id: number, noteId: number) =>
+    request<{ ok: boolean; customer: Customer }>(`/admin/customers/${id}/note-items/${noteId}`, {
+      method: "DELETE",
+    }),
+
+  listNoteTaggableUsers: () =>
+    request<{
+      ok: boolean;
+      users: { id: number; name: string; jobTitle: string | null }[];
+    }>("/admin/customers/notes/taggable-users"),
 
   getCustomerNoteFollowUp: (id: number) =>
     request<{
@@ -3671,7 +4482,11 @@ export const api = {
   updateCustomerNotes: (
     id: number,
     notes: string,
-    followUp?: { dueDate?: string | null; priority?: string } | null
+    followUp?: {
+      dueDate?: string | null;
+      priority?: string;
+      taggedUserIds?: number[];
+    } | null
   ) =>
     request<{
       ok: boolean;
@@ -3729,6 +4544,21 @@ export const api = {
         recurringCount: number;
         recurringStatus: string | null;
         nextRecurringDate: string | null;
+        nextRecurringAmount: number | null;
+        iptv?: {
+          applicable: boolean;
+          categoryCode?: string | null;
+          categoryLabel?: string | null;
+          configured: boolean;
+          onMediaServer: boolean;
+          iptvUserId?: string | null;
+          username?: string | null;
+          accessStatus?: string | null;
+          packageName?: string | null;
+          packageId?: string | null;
+          reason?: string | null;
+          error?: string | null;
+        };
       }>(`/admin/customers/${id}/integrations`)
     ),
 
@@ -3964,9 +4794,31 @@ export const api = {
         error?: string;
         reason?: string;
       };
+      pickup?: EquipmentPickupResult;
     }>(`/admin/customers/${id}/cancel`, {
       method: "POST",
       body: JSON.stringify(payload),
+    }),
+
+  previewReinstateCustomer: (id: number) =>
+    request<ReinstateBillingPreview & { ok: boolean }>(
+      `/admin/customers/${id}/reinstate-billing`
+    ),
+
+  reinstateCustomer: (id: number, payload?: { createInvoice?: boolean }) =>
+    request<{
+      ok: boolean;
+      customer: Customer;
+      dueDate?: string;
+      billing?: ReinstateBillingPreview;
+      tisp?: { ok: boolean; pending?: boolean; error?: string };
+      zoho?: { ok: boolean; pending?: boolean; error?: string };
+      pickup?: { ok?: boolean; released?: number; error?: string };
+      dstvSerialsRestored?: boolean;
+      dstvSerialsSkipped?: boolean;
+    }>(`/admin/customers/${id}/reinstate`, {
+      method: "POST",
+      body: JSON.stringify({ createInvoice: payload?.createInvoice === true }),
     }),
 
   disconnectCustomer: (id: number, notes?: string) =>
@@ -4115,6 +4967,7 @@ export const api = {
         error?: string;
         tisp?: { ok: boolean; error?: string; pending?: boolean };
         zoho?: { ok: boolean; error?: string; pending?: boolean };
+        pickup?: EquipmentPickupResult;
       }>;
     }>("/admin/customers/bulk-cancel", {
       method: "POST",
@@ -4157,6 +5010,51 @@ export const api = {
       body: JSON.stringify({ ids, dueDate }),
     }),
 
+  createCustomerOnMediaServer: (
+    id: number,
+    data: { packageId: string; durationMonths?: number }
+  ) =>
+    request<{
+      ok: boolean;
+      created: boolean;
+      subscriptionCreated: boolean;
+      reusedExistingUser: boolean;
+      iptvUserId: string | null;
+      customer: Customer;
+      user: IptvRemoteUser | null;
+      subscription: IptvSubscription | null;
+    }>(`/admin/customers/${id}/create-on-media-server`, {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+
+  bulkCreateCustomersOnMediaServer: (
+    ids: number[],
+    data: { packageId: string; durationMonths?: number }
+  ) =>
+    request<{
+      ok: boolean;
+      total: number;
+      succeeded: number;
+      failed: number;
+      created: number;
+      reused: number;
+      packageId: string;
+      results: Array<{
+        id: number;
+        ok: boolean;
+        created?: boolean;
+        subscriptionCreated?: boolean;
+        reusedExistingUser?: boolean;
+        customerNumber?: string | null;
+        iptvUserId?: string | null;
+        error?: string;
+      }>;
+    }>("/admin/customers/bulk-create-on-media-server", {
+      method: "POST",
+      body: JSON.stringify({ ids, ...data }),
+    }),
+
   getApartmentHistory: (buildingId: number, apartmentNumber: string) =>
     request<{ history: ApartmentHistoryEntry[] }>(
       `/admin/buildings/${buildingId}/apartments/${encodeURIComponent(apartmentNumber)}/history`
@@ -4196,8 +5094,11 @@ export const api = {
       })}`
     ),
 
-  listLogs: (params: Record<string, string | undefined> = {}) =>
-    request<Paginated<ApiCallLog>>(`/admin/logs${buildQueryString(params)}`),
+  listLogs: (
+    params: Record<string, string | undefined> = {},
+    options: ApiRequestOptions = {}
+  ) =>
+    request<Paginated<ApiCallLog>>(`/admin/logs${buildQueryString(params)}`, options),
 
   getLog: (id: number) => request<{ log: ApiCallLog }>(`/admin/logs/${id}`),
 
@@ -4206,8 +5107,10 @@ export const api = {
       method: "POST",
     }),
 
-  listReports: () =>
-    request<{ reports: ReportDefinition[]; families: string[] }>("/admin/reports"),
+  listReports: (params: { module?: string } = {}) =>
+    request<{ reports: ReportDefinition[]; families: string[]; modules?: string[] }>(
+      `/admin/reports${buildQueryString(params)}`
+    ),
 
   previewReport: (reportId: string, params: Record<string, string | undefined> = {}) =>
     request<{
@@ -4223,6 +5126,7 @@ export const api = {
           columns: Array<{ key: string; label: string }>;
         }>;
       } | null;
+      columnOptions?: ReportColumnOption[] | null;
       sections: Array<{
         title: string | null;
         headers: Array<{ key: string; label: string }>;
@@ -4292,10 +5196,16 @@ export const api = {
   listReportSchedules: () =>
     request<{ schedules: ReportSchedule[] }>("/admin/reports/schedules"),
 
+  listReportScheduleRecipients: () =>
+    request<{ recipients: Array<{ id: number; name: string; email: string }> }>(
+      "/admin/reports/schedules/recipients"
+    ),
+
   createReportSchedule: (body: {
     reportId: string;
     title?: string;
     format?: "xlsx" | "pdf" | "csv";
+    cadence?: "daily" | "weekly" | "monthly" | "quarterly" | "yearly";
     cronExpr?: string;
     recipients: string[];
     params?: Record<string, string>;
@@ -4395,6 +5305,24 @@ export const api = {
     );
   },
 
+  getJobBoard: () => request<JobBoard>("/admin/job-board"),
+
+  getJobIntegrationRuns: (integration: string) =>
+    request<{ runs: JobRunDetail[] }>(
+      `/admin/job-board/integrations/${encodeURIComponent(integration)}`
+    ),
+
+  saveOverdueTispJobSettings: (body: {
+    enabled: boolean;
+    time: string;
+    timezone: string;
+    concurrency: number;
+  }) =>
+    request<{ settings: OverdueTispJobSettings; applied: boolean }>("/admin/job-settings", {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+
   getSyncOverview: () => request<SyncOverview>("/admin/sync/overview"),
 
   listSyncJobs: (params: Record<string, string> = {}) =>
@@ -4437,7 +5365,11 @@ export const api = {
     id: number,
     data: { status?: Installation["status"]; notes?: string; scheduledAt?: string; cancellationReason?: string }
   ) =>
-    request<{ ok: boolean; installation: Installation }>(`/admin/installations/${id}`, {
+    request<{
+      ok: boolean;
+      installation: Installation;
+      email?: { ok?: boolean; skipped?: boolean; reason?: string; error?: string } | null;
+    }>(`/admin/installations/${id}`, {
       method: "PATCH",
       body: JSON.stringify(data),
     }),
@@ -4447,6 +5379,9 @@ export const api = {
 
   listActionAssignees: () =>
     request<{ ok: boolean; users: ActionAssignee[] }>("/admin/action-items/assignees"),
+
+  listDueReminders: () =>
+    request<{ ok: boolean; asOf: string; reminders: ActionItem[] }>("/admin/action-items/due"),
 
   listActionItems: (params: Record<string, string | undefined> = {}) =>
     request<{
@@ -4538,6 +5473,37 @@ export const api = {
       method: "DELETE",
       body: JSON.stringify({ endpoint }),
     }),
+
+  listApiKeys: () =>
+    request<{
+      keys: ApiKeyRecord[];
+      scopes: ApiKeyScope[];
+      owners: Array<{ id: number; name: string; email: string; role: string }>;
+      canManage: boolean;
+    }>("/admin/api-keys"),
+
+  createApiKey: (data: {
+    name: string;
+    description?: string;
+    ownerUserId?: number;
+    scopes: string[];
+    allowedIps?: string[];
+    rateLimitPerMinute?: number;
+    expiresInDays?: number | null;
+  }) =>
+    request<{ key: ApiKeyRecord; secret: string; warning: string }>("/admin/api-keys", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+
+  rotateApiKey: (id: number) =>
+    request<{ key: ApiKeyRecord; secret: string; warning: string; revokedId: number }>(
+      `/admin/api-keys/${id}/rotate`,
+      { method: "POST" }
+    ),
+
+  revokeApiKey: (id: number) =>
+    request<{ key: ApiKeyRecord }>(`/admin/api-keys/${id}`, { method: "DELETE" }),
 };
 
 export function formatCurrency(amount: number | null | undefined) {

@@ -13,7 +13,15 @@ const {
   resolvePauseBalance,
   pauseStatusToRestore,
   resolveStoredPauseCredit,
+  resolveResumeDueDate,
+  PAUSE_POLICY_TEXT,
+  pauseAllowanceNote,
+  pauseServiceSwitchNotice,
 } = require("../../api/utils/pauseCredit");
+const {
+  CUSTOMER_EMAIL_TEMPLATE_DEFS,
+  migratePauseEmailCopy,
+} = require("../../api/services/appSettingsStore");
 
 describe("pause subscription credit", () => {
   it("credits the away days onto the original due date", () => {
@@ -152,6 +160,33 @@ describe("pause subscription credit", () => {
     assert.equal(applied.applied, true);
   });
 
+  it("restores the original due on resume when it is still ahead", () => {
+    assert.equal(
+      resolveResumeDueDate(
+        { pause_original_due_date: "2026-11-12" },
+        "2026-09-25"
+      ),
+      "2026-11-12"
+    );
+  });
+
+  it("uses today on late resume so service is not restored to a past stop/due day", () => {
+    assert.equal(
+      resolveResumeDueDate(
+        {
+          pause_original_due_date: "2026-11-12",
+          tisp_due_date: "2026-09-18",
+        },
+        "2026-11-19"
+      ),
+      "2026-11-19"
+    );
+    assert.equal(
+      resolveResumeDueDate({ tisp_due_date: "2026-09-18" }, "2026-11-19"),
+      "2026-11-19"
+    );
+  });
+
   it("tracks remaining pause days across split stays in one billing period", () => {
     assert.equal(pauseAllowanceDays("monthly", null, "2026-03-01"), 7);
     assert.equal(pauseAllowanceDays("quarterly", null, "2026-03-01"), 14);
@@ -277,5 +312,79 @@ describe("open pause restore", () => {
       ),
       "Paused Indefinitely"
     );
+  });
+});
+
+describe("pause customer email", () => {
+  it("states the allowance policy", () => {
+    assert.match(PAUSE_POLICY_TEXT, /1 week on a monthly plan/);
+    assert.match(PAUSE_POLICY_TEXT, /2 weeks on a quarterly plan/);
+    assert.match(PAUSE_POLICY_TEXT, /1 month on a yearly plan/);
+    assert.match(PAUSE_POLICY_TEXT, /new allowance starts after your next payment/);
+  });
+
+  it("tells a monthly customer how many pause days remain", () => {
+    const note = pauseAllowanceNote({
+      paymentFrequency: "monthly",
+      allowanceDays: 7,
+      daysRemaining: 4,
+    });
+    assert.match(note, /monthly plan allows 1 week \(7 days\)/);
+    assert.match(note, /4 pause days remaining/);
+  });
+
+  it("says an open-ended pause does not use the day allowance", () => {
+    const note = pauseAllowanceNote({ indefinite: true, allowanceDays: 7 });
+    assert.match(note, /does not use your pause-day allowance/);
+    assert.match(note, /until you ask us to restart/);
+  });
+
+  it("names the switch-off and switch-on dates", () => {
+    const notice = pauseServiceSwitchNotice({
+      offDate: "2026-11-05",
+      onDate: "2026-11-12",
+      pauseStart: "2026-11-05",
+    });
+    assert.match(notice, /switched off on 2026-11-05/);
+    assert.match(notice, /switched back on 2026-11-12/);
+    assert.doesNotMatch(notice, /away period starts/);
+  });
+
+  it("says internet stops immediately when the away period starts later", () => {
+    const notice = pauseServiceSwitchNotice({
+      offDate: "2026-11-05",
+      onDate: "2026-11-12",
+      pauseStart: "2026-11-08",
+    });
+    assert.match(notice, /Internet stops on 2026-11-05/);
+    assert.match(notice, /away period starts on 2026-11-08/);
+  });
+
+  it("includes the policy and switch dates in the pause template", () => {
+    const body = CUSTOMER_EMAIL_TEMPLATE_DEFS.pause.defaultBodyHtml;
+    assert.match(body, /Pause policy/);
+    assert.match(body, /1 week on a monthly plan/);
+    assert.match(body, /\{\{serviceOffDate\}\}/);
+    assert.match(body, /\{\{serviceOnDate\}\}/);
+    assert.match(body, /\{\{serviceSwitchNote\}\}/);
+    assert.match(body, /\{\{pauseAllowanceNote\}\}/);
+    const again = migratePauseEmailCopy(body);
+    assert.equal(again, body);
+  });
+
+  it("adds the policy to a previously saved pause email", () => {
+    const legacy = `<p>Dear {{firstName}},</p>
+<p>Your Starlynx service on account <strong>{{customerNumber}}</strong> has been paused.</p>
+<p>Unused pause days have been credited in Zoho Books and your recurring invoice has been updated.</p>
+<p>Service will remain stopped until the pause ends (or you ask us to resume earlier).</p>
+<p>This is a no-reply email.</p>`;
+    const next = migratePauseEmailCopy(legacy);
+    assert.match(next, /\{\{serviceOffDate\}\}/);
+    assert.match(next, /\{\{serviceOnDate\}\}/);
+    assert.match(next, /\{\{pausePolicy\}\}/);
+    assert.match(next, /\{\{pauseAllowanceNote\}\}/);
+    assert.doesNotMatch(next, /Service will remain stopped/);
+    assert.doesNotMatch(next, /Unused pause days have been credited/);
+    assert.equal(migratePauseEmailCopy(next), next);
   });
 });

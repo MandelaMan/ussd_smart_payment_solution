@@ -26,8 +26,21 @@ export function getCachedBuildings(options?: { force?: boolean }) {
   return cachedFetch(
     BUILDINGS_KEY,
     async () => {
-      const res = await api.listBuildings({ limit: "100" });
-      return { buildings: res.buildings || [] } satisfies BuildingsLookup;
+      const pageSize = 100;
+      let page = 1;
+      let pages = 1;
+      const buildings: Building[] = [];
+      do {
+        const res = await api.listBuildings({
+          limit: String(pageSize),
+          page: String(page),
+        });
+        const chunk = res.buildings || res.data || [];
+        buildings.push(...chunk);
+        pages = Math.max(1, Number(res.pagination?.pages) || 1);
+        page += 1;
+      } while (page <= pages && page <= 50);
+      return { buildings } satisfies BuildingsLookup;
     },
     { ttlMs: LOOKUP_CACHE_TTL_MS, force: options?.force }
   );
@@ -61,13 +74,14 @@ export function getCachedPops(options?: { force?: boolean }) {
  */
 export function warmSharedLookups(user?: User | null) {
   if (!user) return;
-  if (hasPermission(user, "buildings.view")) {
+  // customers.view can load these for account filters (see admin routes).
+  if (hasPermission(user, "buildings.view") || hasPermission(user, "customers.view")) {
     void getCachedBuildings().catch(() => {});
   }
-  if (hasPermission(user, "packages.view")) {
+  if (hasPermission(user, "packages.view") || hasPermission(user, "customers.view")) {
     void getCachedPackageCatalog().catch(() => {});
   }
-  if (hasPermission(user, "pops.view")) {
+  if (hasPermission(user, "pops.view") || hasPermission(user, "customers.view")) {
     void getCachedPops().catch(() => {});
   }
 }

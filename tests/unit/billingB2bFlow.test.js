@@ -9,6 +9,8 @@ const {
   computeRecurringStartBeforeDue,
   resolveRecurringStartForDueDateChange,
   clampRecurringStartDate,
+  resolveFutureRecurringStartFromDue,
+  coerceRecurringStartAfterToday,
   computeSignupRecurringWindow,
   resolveTispDueDateForEditBilling,
   buildRecurringSubscriptionInvoiceDescription,
@@ -135,6 +137,62 @@ describe("billing period + invoice terms", () => {
     assert.equal(
       resolveRecurringStartForDueDateChange(null, "2026-09-15", "Africa/Nairobi"),
       "2026-09-08"
+    );
+  });
+
+  it("schedules the recurring send from the due date, never today", () => {
+    const now = "2026-11-13T12:00:00+03:00";
+    assert.deepEqual(
+      resolveFutureRecurringStartFromDue({
+        dueDate: "2026-12-01",
+        paymentFrequency: "monthly",
+        now,
+        timeZone: "Africa/Nairobi",
+      }),
+      { startDate: "2026-11-24", dueDate: "2026-12-01" }
+    );
+    assert.deepEqual(
+      resolveFutureRecurringStartFromDue({
+        dueDate: "2026-11-20",
+        paymentFrequency: "monthly",
+        now,
+        timeZone: "Africa/Nairobi",
+      }),
+      { startDate: "2026-12-13", dueDate: "2026-12-20" }
+    );
+    assert.deepEqual(
+      resolveFutureRecurringStartFromDue({
+        dueDate: "2026-11-18",
+        paymentFrequency: "monthly",
+        now,
+        timeZone: "Africa/Nairobi",
+      }),
+      { startDate: "2026-12-11", dueDate: "2026-12-18" }
+    );
+    assert.deepEqual(
+      resolveFutureRecurringStartFromDue({
+        dueDate: "2026-08-08",
+        paymentFrequency: "monthly",
+        now,
+        timeZone: "Africa/Nairobi",
+      }),
+      { startDate: "2026-12-01", dueDate: "2026-12-08" }
+    );
+    assert.equal(
+      coerceRecurringStartAfterToday("2026-11-13", {
+        paymentFrequency: "monthly",
+        now,
+        timeZone: "Africa/Nairobi",
+      }),
+      "2026-12-13"
+    );
+    assert.equal(
+      coerceRecurringStartAfterToday("2026-11-24", {
+        paymentFrequency: "monthly",
+        now,
+        timeZone: "Africa/Nairobi",
+      }),
+      "2026-11-24"
     );
   });
 

@@ -3,6 +3,7 @@ const customerStore = require("./customerModuleStore");
 const reconciliationStore = require("./reconciliationStore");
 const { logActivity } = require("./activityLogStore");
 const { sendZohoMail, isZohoMailConfigured, getZohoMailConfig } = require("../utils/zohoMail");
+const { RECONCILIATION_NOTICE_EMAIL, escapeHtml } = require("./internalNoticeEmail");
 const {
   buildEmail,
   resolveTemplateKey,
@@ -174,7 +175,7 @@ async function listCandidates(filters = {}) {
       issueBasis,
       email,
       emailSource: source,
-      canSend: Boolean(email && templateKey && isZohoMailConfigured()),
+      canSend: Boolean(templateKey && isZohoMailConfigured()),
       templateKey,
       templateLabel: templateKey
         ? listTemplateOptions().find((t) => t.id === templateKey)?.label || templateKey
@@ -218,7 +219,7 @@ async function previewCommunication(customerId, templateKey) {
     customerName: record.customerName,
     email,
     emailSource: source,
-    canSend: Boolean(email && isZohoMailConfigured()),
+    canSend: Boolean(isZohoMailConfigured()),
     mailConfig: await getZohoMailConfig(),
     ...emailContent,
   };
@@ -227,31 +228,29 @@ async function previewCommunication(customerId, templateKey) {
 async function sendCommunication(customerId, { templateKey, user } = {}) {
   const preview = await previewCommunication(customerId, templateKey);
 
-  if (!preview.email) {
-    throw new Error("Customer has no email on dashboard or Zoho Books contact");
-  }
   if (!isZohoMailConfigured()) {
     throw new Error("Zoho Mail is not configured");
   }
 
   const result = await sendZohoMail({
-    toAddress: preview.email,
-    subject: preview.subject,
-    content: preview.html,
+    toAddress: RECONCILIATION_NOTICE_EMAIL,
+    subject: `[${preview.customerNumber}] ${preview.subject}`,
+    content: `${preview.html}<p>This notice was not sent to the customer. Email on file: ${escapeHtml(preview.email || "none")}.</p>`,
     mailFormat: "html",
   });
 
   await logActivity({
     eventType: "billing_email_sent",
     title: `Billing email: ${preview.templateLabel}`,
-    message: `Sent "${preview.subject}" to ${preview.email}`,
+    message: `Sent "${preview.subject}" to ${RECONCILIATION_NOTICE_EMAIL} for ${preview.customerNumber}. The customer was not emailed.`,
     source: "zoho",
     status: "success",
     customerRef: preview.customerNumber,
     metadata: {
       templateKey: preview.templateKey,
       templateLabel: preview.templateLabel,
-      toAddress: preview.email,
+      toAddress: RECONCILIATION_NOTICE_EMAIL,
+      customerEmail: preview.email,
       emailSource: preview.emailSource,
       messageId: result.messageId,
       sentBy: user?.email || null,
@@ -261,7 +260,7 @@ async function sendCommunication(customerId, { templateKey, user } = {}) {
 
   return {
     ok: true,
-    message: `Email sent to ${preview.email}`,
+    message: `Email sent to ${RECONCILIATION_NOTICE_EMAIL}. The customer was not emailed.`,
     ...result,
     templateKey: preview.templateKey,
     customerNumber: preview.customerNumber,

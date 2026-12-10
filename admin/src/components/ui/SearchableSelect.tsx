@@ -6,6 +6,7 @@ import {
   type InputProps,
 } from "@chakra-ui/react";
 import {
+  memo,
   useCallback,
   useEffect,
   useId,
@@ -15,6 +16,7 @@ import {
   type KeyboardEvent,
 } from "react";
 import { FiChevronDown, FiSearch } from "react-icons/fi";
+import { commitDraft, draftProxyStyle } from "../../lib/formDrafts";
 import { embeddedFieldInputStyles, FILTER_CONTROL_HEIGHT } from "../../theme";
 import {
   FLOATING_MENU_Z_INDEX,
@@ -47,13 +49,62 @@ type Props = {
   usePortal?: boolean;
 };
 
-function matchesOption(option: SearchableSelectOption, query: string) {
-  const haystack = [option.label, option.description, option.keywords]
+function optionHaystack(option: SearchableSelectOption) {
+  return [option.label, option.description, option.keywords]
     .filter(Boolean)
     .join(" ")
     .toLowerCase();
-  return haystack.includes(query.toLowerCase());
 }
+
+const SelectOptionRow = memo(function SelectOptionRow({
+  option,
+  index,
+  isSelected,
+  isHighlighted,
+  onHighlight,
+  onSelect,
+}: {
+  option: SearchableSelectOption;
+  index: number;
+  isSelected: boolean;
+  isHighlighted: boolean;
+  onHighlight: (index: number) => void;
+  onSelect: (option: SearchableSelectOption) => void;
+}) {
+  return (
+    <Box
+      role="option"
+      aria-selected={isSelected}
+      px={3}
+      py={2.5}
+      cursor="pointer"
+      bg={isHighlighted ? "brand.50" : isSelected ? "gray.50" : "white"}
+      borderBottom="1px solid"
+      borderColor="border.muted"
+      _last={{ borderBottom: "none" }}
+      _hover={{ bg: "brand.50" }}
+      onMouseEnter={() => onHighlight(index)}
+      onMouseDown={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        onSelect(option);
+      }}
+    >
+      <Text
+        fontSize="sm"
+        fontWeight={isSelected ? "semibold" : "medium"}
+        color="fg"
+      >
+        {option.label}
+      </Text>
+      {option.description ? (
+        <Text fontSize="xs" color="fg.muted" mt={0.5}>
+          {option.description}
+        </Text>
+      ) : null}
+    </Box>
+  );
+});
 
 function eventPathIncludesNode(event: PointerEvent, node: HTMLElement | null) {
   if (!node) return false;
@@ -113,6 +164,7 @@ export function SearchableSelect({
   const rootRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const draftRef = useRef<HTMLInputElement>(null);
   const menuId = useId();
   // Unique per instance so Chrome does not reuse shared field history.
   const fieldKey = `ss-${menuId.replace(/:/g, "")}`;
@@ -124,15 +176,25 @@ export function SearchableSelect({
   const selected = options.find((option) => option.value === value);
   const resolvedMenuZIndex = menuZIndex ?? SEARCHABLE_SELECT_MENU_Z_INDEX;
 
+  const indexedOptions = useMemo(
+    () => options.map((option) => ({ option, haystack: optionHaystack(option) })),
+    [options]
+  );
+
   const filtered = useMemo(() => {
-    const trimmed = query.trim();
-    if (!trimmed) return options;
-    return options.filter((option) => matchesOption(option, trimmed));
-  }, [options, query]);
+    const trimmed = query.trim().toLowerCase();
+    if (!trimmed) return indexedOptions;
+    return indexedOptions.filter((item) => item.haystack.includes(trimmed));
+  }, [indexedOptions, query]);
+
+  const highlightOption = useCallback((index: number) => {
+    setHighlightIndex(index);
+  }, []);
 
   const selectOption = useCallback(
     (option: SearchableSelectOption) => {
       onChange(option.value);
+      commitDraft(draftRef.current, option.value);
       setOpen(false);
       setQuery("");
     },
@@ -180,7 +242,7 @@ export function SearchableSelect({
       setHighlightIndex((index) => Math.max(index - 1, 0));
     } else if (event.key === "Enter" && filtered[highlightIndex]) {
       event.preventDefault();
-      selectOption(filtered[highlightIndex]);
+      selectOption(filtered[highlightIndex].option);
     } else if (event.key === "Escape") {
       event.preventDefault();
       setOpen(false);
@@ -200,44 +262,17 @@ export function SearchableSelect({
         {emptyLabel}
       </Text>
     ) : (
-      filtered.map((option, index) => {
-        const isSelected = option.value === value;
-        const isHighlighted = index === highlightIndex;
-        return (
-          <Box
-            key={`${option.value}-${index}`}
-            role="option"
-            aria-selected={isSelected}
-            px={3}
-            py={2.5}
-            cursor="pointer"
-            bg={isHighlighted ? "brand.50" : isSelected ? "gray.50" : "white"}
-            borderBottom="1px solid"
-            borderColor="border.muted"
-            _last={{ borderBottom: "none" }}
-            _hover={{ bg: "brand.50" }}
-            onMouseEnter={() => setHighlightIndex(index)}
-            onMouseDown={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              selectOption(option);
-            }}
-          >
-            <Text
-              fontSize="sm"
-              fontWeight={isSelected ? "semibold" : "medium"}
-              color="fg"
-            >
-              {option.label}
-            </Text>
-            {option.description ? (
-              <Text fontSize="xs" color="fg.muted" mt={0.5}>
-                {option.description}
-              </Text>
-            ) : null}
-          </Box>
-        );
-      })
+      filtered.map(({ option }, index) => (
+        <SelectOptionRow
+          key={`${option.value}-${index}`}
+          option={option}
+          index={index}
+          isSelected={option.value === value}
+          isHighlighted={index === highlightIndex}
+          onHighlight={highlightOption}
+          onSelect={selectOption}
+        />
+      ))
     );
 
   const menuContent =
@@ -262,6 +297,16 @@ export function SearchableSelect({
 
   return (
     <Box ref={rootRef} position="relative" w="100%" maxW="100%">
+      <input
+        ref={draftRef}
+        data-draft-proxy=""
+        tabIndex={-1}
+        aria-hidden="true"
+        autoComplete="off"
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+        style={draftProxyStyle}
+      />
       <Flex
         align="center"
         w="100%"
@@ -306,6 +351,7 @@ export function SearchableSelect({
             aria-busy={isLoading || undefined}
             aria-label={closedLabel || resolvedPlaceholder}
             {...SEARCH_SELECT_AUTOFILL_PROPS}
+            data-no-draft=""
             value={inputValue}
             onChange={(e) => {
               setQuery(e.target.value);

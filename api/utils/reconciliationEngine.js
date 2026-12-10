@@ -59,18 +59,18 @@ const STATUS_PRIORITY = {
 };
 
 const RECOMMENDATION_ACTIONS = {
-  disconnect_service: "Disconnect Service",
-  reconnect_service: "Reconnect Service",
-  resume_recurring_invoice: "Resume Recurring Invoice",
-  generate_missing_invoice: "Generate Missing Invoice",
-  allocate_payment: "Allocate Payment",
-  correct_billing_frequency: "Correct Billing Frequency",
-  investigate_payment: "Investigate Payment",
-  contact_customer: "Contact Customer",
-  leave_service_active: "Leave Service Active",
-  manual_review: "Manual Review",
-  refresh_tisp_status: "Refresh TISP Status",
-  link_zoho_contact: "Link Zoho Contact",
+  disconnect_service: "Suspend service",
+  reconnect_service: "Restore service",
+  resume_recurring_invoice: "Resume automatic invoices",
+  generate_missing_invoice: "Create invoice",
+  allocate_payment: "Apply M-Pesa",
+  correct_billing_frequency: "Update billing frequency",
+  investigate_payment: "Review payment",
+  contact_customer: "Email IT",
+  leave_service_active: "Keep service on",
+  manual_review: "Open customer",
+  refresh_tisp_status: "Refresh service status",
+  link_zoho_contact: "Link Zoho contact",
 };
 
 function roundMoney(value) {
@@ -945,20 +945,20 @@ function aggregateSummary(records = []) {
 }
 
 const ISSUE_TILE_DEFINITIONS = [
-  { id: "connected_without_payment", label: "Connected Without Payment", severity: "critical" },
+  { id: "connected_without_payment", label: "Service on, unpaid", severity: "critical" },
   { id: "cancelled_still_active", label: "Cancelled but Still Active", severity: "critical" },
-  { id: "paid_but_disconnected", label: "Paid but Disconnected", severity: "critical" },
+  { id: "paid_but_disconnected", label: "Paid, service off", severity: "critical" },
   { id: "payment_under_review", label: "Payment Pending Allocation", severity: "high" },
-  { id: "skipped_payment", label: "Skipped Monthly Payment", severity: "high" },
+  { id: "skipped_payment", label: "Missed a month", severity: "high" },
   { id: "no_zoho_link", label: "Not in Zoho Books", severity: "high" },
   { id: "billing_frequency_mismatch", label: "Billing Frequency Mismatch", severity: "high" },
   { id: "unmatched_payment", label: "Unmatched M-Pesa", severity: "high" },
   { id: "partial_payment", label: "Partial Payments", severity: "medium" },
   { id: "overdue", label: "Overdue", severity: "medium" },
   { id: "stale_billing", label: "Stale Billing", severity: "medium" },
-  { id: "recurring_invoice_stopped", label: "Recurring Invoice Stopped", severity: "medium" },
-  { id: "missing_invoice", label: "Missing Invoice", severity: "medium" },
-  { id: "disconnected_not_invoiced", label: "Disconnected, Not Invoiced", severity: "high" },
+  { id: "recurring_invoice_stopped", label: "Invoices stopped", severity: "medium" },
+  { id: "missing_invoice", label: "No invoice this period", severity: "medium" },
+  { id: "disconnected_not_invoiced", label: "Off and not invoiced", severity: "high" },
   { id: "manual_review_required", label: "Manual Review", severity: "low" },
 ];
 

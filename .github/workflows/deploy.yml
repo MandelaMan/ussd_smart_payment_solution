@@ -1,9 +1,23 @@
-name: Deploy to DigitalOcean
+name: Deploy
 
 on:
   push:
     branches:
       - main
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Where to deploy
+        required: true
+        type: choice
+        options:
+          - staging
+          - production
+        default: staging
+
+concurrency:
+  group: deploy-${{ github.event.inputs.target || 'staging' }}
+  cancel-in-progress: false
 
 jobs:
   test:
@@ -39,19 +53,43 @@ jobs:
       - name: Admin typecheck / build
         run: yarn build
 
-  deploy:
+      - name: Upload admin build
+        uses: actions/upload-artifact@v4
+        with:
+          name: admin-dist
+          path: admin/dist
+          retention-days: 7
+
+  deploy-staging:
     needs: test
     runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    # Every push to main deploys here. A manual run deploys here when the
+    # chosen target is staging. Production is never updated by a push.
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event.inputs.target == 'staging')
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - name: Download admin build
+        uses: actions/download-artifact@v4
         with:
-          node-version: "18"
+          name: admin-dist
+          path: admin/dist
+
+      - name: Check staging target
+        env:
+          STAGING_DEPLOY_PATH: ${{ secrets.STAGING_DEPLOY_PATH }}
+        run: |
+          TARGET="${STAGING_DEPLOY_PATH:-/var/www/app.sulsolutions.biz}"
+          case "$TARGET" in
+            *app.sulsolutions.biz*) ;;
+            *) echo "Refusing to deploy staging to $TARGET" >&2; exit 1 ;;
+          esac
+          test -f admin/dist/index.html
+          echo "STAGING_TARGET=$TARGET" >> "$GITHUB_ENV"
 
       - name: Setup SSH
         uses: webfactory/ssh-agent@v0.9.0
@@ -63,99 +101,132 @@ jobs:
           mkdir -p ~/.ssh
           ssh-keyscan -H "${{ secrets.DEPLOY_HOST }}" >> ~/.ssh/known_hosts
 
-      - name: Clean destination (keep .env and logs)
+      - name: Sync code + admin build to staging
         run: |
-          ssh "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}" <<'EOF'
-          set -euo pipefail
-          mkdir -p "${{ secrets.DEPLOY_PATH }}"
-          cd "${{ secrets.DEPLOY_PATH }}"
-          find . -mindepth 1 -maxdepth 1 ! -name '.env' ! -name 'logs' -exec rm -rf {} +
-          EOF
-
-      - name: Sync repo to server (checksum to avoid mtime issues)
-        run: |
-          rsync -az --checksum --delete --delete-after \
+          rsync -az --checksum --delete \
             --exclude ".git/" \
             --exclude ".github/" \
-            --filter "protect .env" \
-            --include "logs/transactionSplitConfig.json" \
-            --exclude "logs/*" \
-            ./ "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}:${{ secrets.DEPLOY_PATH }}/"
+            --exclude "node_modules/" \
+            --exclude "admin/node_modules/" \
+            --exclude ".env" \
+            --exclude ".env.*" \
+            --exclude "public/email-images/" \
+            --exclude "logs/" \
+            --exclude ".tmp*" \
+            ./ "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}:${STAGING_TARGET}/"
 
-      - name: Install, build, and reload with PM2
+      - name: Install, migrate, and reload staging API
         run: |
-          ssh "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}" <<'EOF'
+          ssh "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}" \
+            "DEPLOY_PATH='${STAGING_TARGET}' GIT_COMMIT='${{ github.sha }}' DEPLOY_GIT_REF='${{ github.ref }}' bash -s" <<'EOF'
           set -euo pipefail
-          cd "${{ secrets.DEPLOY_PATH }}"
-
-          # Own app code; keep logs/ writable for the running process
-          find . -mindepth 1 -maxdepth 1 ! -name 'logs' ! -name '.env' -exec chown -R "$(whoami)":"$(whoami)" {} +
+          cd "$DEPLOY_PATH"
+          test -f .env || { echo "Missing $DEPLOY_PATH/.env" >&2; exit 1; }
           mkdir -p logs
-          chmod u+rwx logs
 
-          # Setup Yarn via Corepack
-          corepack enable || true
-          corepack prepare yarn@stable --activate || true
-
-          echo "Installing dependencies..."
-          YARN_ENABLE_GLOBAL_CACHE=0 yarn install --immutable || yarn install
-
-          # Build if a build script exists
-          if grep -q '"build"' package.json 2>/dev/null; then
-            echo "Building..."
-            yarn build
-          else
-            echo "No build script; skipping build."
-          fi
-
-          # Setup PM2 for this user
-          export PM2_HOME="$HOME/.pm2"
-          if ! command -v pm2 >/dev/null 2>&1; then
-            npm config set prefix "$HOME/.npm-global"
-            export PATH="$HOME/.npm-global/bin:$PATH"
-            if ! grep -q '.npm-global/bin' "$HOME/.profile" 2>/dev/null; then
-              echo 'export PATH="$HOME/.npm-global/bin:$PATH"' >> "$HOME/.profile"
-            fi
-            npm i -g pm2
-          fi
           export PATH="$HOME/.npm-global/bin:$PATH"
 
-          APP_NAME="ussd_smart_payment_solution"
-          ENTRY_FILE="index.js"
+          echo "Installing production dependencies..."
+          yarn install --production --frozen-lockfile --non-interactive
 
-          # Create ecosystem.config.js if missing
-          if [ ! -f ecosystem.config.js ]; then
-          cat > ecosystem.config.js <<'EOC'
-          module.exports = {
-            apps: [{
-              name: 'ussd_smart_payment_solution',
-              script: 'index.js',
-              cwd: process.env.DEPLOY_PATH || '.',
-              instances: 1,
-              exec_mode: 'fork',
-              env: {
-                NODE_ENV: 'production',
-                GIT_COMMIT: process.env.GIT_COMMIT || ''
-              }
-            }]
-          }
-          EOC
-          fi
+          echo "Applying database migrations..."
+          yarn db:migrate
 
-          mkdir -p logs
-          export DEPLOY_GIT_SHA='${{ github.sha }}'
-          export DEPLOY_GIT_REF='${{ github.ref }}'
-          node -e "const fs=require('fs'); fs.appendFileSync('logs/deployments.log', JSON.stringify({ts:new Date().toISOString(),event:'deploy',commit:process.env.DEPLOY_GIT_SHA,ref:process.env.DEPLOY_GIT_REF}) + '\n');"
+          node -e "require('fs').appendFileSync('logs/deployments.log', JSON.stringify({ts:new Date().toISOString(),event:'deploy-staging',commit:process.env.GIT_COMMIT,ref:process.env.DEPLOY_GIT_REF}) + '\n');"
 
-          export GIT_COMMIT="$DEPLOY_GIT_SHA"
-
-          echo "Reloading with PM2..."
-          if pm2 describe "${APP_NAME}" >/dev/null 2>&1; then
-            pm2 reload ecosystem.config.js --only "${APP_NAME}" --update-env
-          else
-            pm2 start ecosystem.config.js --only "${APP_NAME}" --update-env
-          fi
-
+          echo "Reloading staging API. The staging worker stays stopped."
+          PM2_APP_PREFIX=ussd_staging pm2 startOrReload ecosystem.config.js --only ussd_staging_api --update-env
+          pm2 stop ussd_staging_worker || true
           pm2 save
-          echo "Deployment complete."
+
+          sleep 5
+          PORT="$(grep -E '^PORT=' .env | cut -d= -f2)"
+          curl -fsS "http://127.0.0.1:${PORT:-4001}/api/health"
+          echo
+          echo "Staging deployment complete."
+          EOF
+
+  deploy-production:
+    needs: test
+    runs-on: ubuntu-latest
+    # Production is manual. Run this workflow and choose target "production"
+    # only after staging has been tested.
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.event.inputs.target == 'production'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download admin build
+        uses: actions/download-artifact@v4
+        with:
+          name: admin-dist
+          path: admin/dist
+
+      - name: Check production target
+        env:
+          PROD_DEPLOY_PATH: ${{ secrets.PROD_DEPLOY_PATH }}
+        run: |
+          TARGET="${PROD_DEPLOY_PATH:-/var/www/ussd_prod}"
+          case "$TARGET" in
+            *ussd_prod*) ;;
+            *) echo "Refusing to deploy production to $TARGET" >&2; exit 1 ;;
+          esac
+          test -f admin/dist/index.html
+          echo "PROD_TARGET=$TARGET" >> "$GITHUB_ENV"
+
+      - name: Setup SSH
+        uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.DO_SSH_PRIVATE_KEY }}
+
+      - name: Add droplet to known_hosts
+        run: |
+          mkdir -p ~/.ssh
+          ssh-keyscan -H "${{ secrets.DEPLOY_HOST }}" >> ~/.ssh/known_hosts
+
+      - name: Sync code + admin build to production
+        run: |
+          rsync -az --checksum --delete \
+            --exclude ".git/" \
+            --exclude ".github/" \
+            --exclude "node_modules/" \
+            --exclude "admin/node_modules/" \
+            --exclude ".env" \
+            --exclude ".env.*" \
+            --exclude "public/email-images/" \
+            --exclude "logs/" \
+            --exclude ".tmp*" \
+            ./ "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}:${PROD_TARGET}/"
+
+      - name: Install, migrate, and reload production
+        run: |
+          ssh "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}" \
+            "DEPLOY_PATH='${PROD_TARGET}' GIT_COMMIT='${{ github.sha }}' DEPLOY_GIT_REF='${{ github.ref }}' bash -s" <<'EOF'
+          set -euo pipefail
+          cd "$DEPLOY_PATH"
+          test -f .env || { echo "Missing $DEPLOY_PATH/.env" >&2; exit 1; }
+          mkdir -p logs
+
+          export PATH="$HOME/.npm-global/bin:$PATH"
+
+          echo "Installing production dependencies..."
+          yarn install --production --frozen-lockfile --non-interactive
+
+          echo "Applying database migrations..."
+          yarn db:migrate
+
+          node -e "require('fs').appendFileSync('logs/deployments.log', JSON.stringify({ts:new Date().toISOString(),event:'deploy-production',commit:process.env.GIT_COMMIT,ref:process.env.DEPLOY_GIT_REF}) + '\n');"
+
+          echo "Reloading production API + worker..."
+          PM2_APP_PREFIX=ussd_prod pm2 startOrReload ecosystem.config.js --update-env
+          pm2 save
+
+          sleep 5
+          PORT="$(grep -E '^PORT=' .env | cut -d= -f2)"
+          curl -fsS "http://127.0.0.1:${PORT:-4002}/api/health"
+          echo
+          echo "Production deployment complete."
           EOF

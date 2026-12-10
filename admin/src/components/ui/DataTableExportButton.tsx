@@ -7,6 +7,8 @@ import {
   type ExportFormat,
   type ExportOptions,
   type ExportScope,
+  type ExportSortDir,
+  type ExportSortOption,
 } from "../../lib/tableExport";
 import { ExportScopeDialog } from "./ExportScopeDialog";
 
@@ -16,6 +18,8 @@ type Props = {
   totalCount: number;
   formats?: ExportFormat[];
   columnOptions?: ExportColumnOption[];
+  sortOptions?: ExportSortOption[];
+  defaultSort?: { sortBy: string; sortDir: ExportSortDir };
   loading?: boolean;
   onExport: (
     scope: ExportScope,
@@ -31,6 +35,8 @@ export function DataTableExportButton({
   totalCount,
   formats = DEFAULT_EXPORT_FORMATS,
   columnOptions,
+  sortOptions,
+  defaultSort,
   loading = false,
   onExport,
   size = "sm",
@@ -73,6 +79,8 @@ export function DataTableExportButton({
         totalCount={totalCount}
         formats={formats}
         columnOptions={columnOptions}
+        sortOptions={sortOptions}
+        defaultSort={defaultSort}
         confirming={confirming}
         onConfirm={(scope, format, options) => void handleConfirm(scope, format, options)}
       />

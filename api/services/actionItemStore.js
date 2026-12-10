@@ -1,4 +1,5 @@
 const { getPool, query } = require("../config/db");
+const { isShopSearchTerm, shopIdentityMatchSql } = require("../utils/customerSearch");
 const { emitAdminUpdate } = require("../lib/adminEvents");
 const { logActivity } = require("./activityLogStore");
 const notificationStore = require("./notificationStore");
@@ -542,9 +543,9 @@ async function listActionItems({
   if (search) {
     const like = `%${search}%`;
     clauses.push(
-      `(ai.title LIKE ? OR ai.description LIKE ? OR c.staff_notes LIKE ? OR c.customer_number LIKE ? OR c.first_name LIKE ? OR c.last_name LIKE ? OR c.apartment_number LIKE ?)`
+      `(ai.title LIKE ? OR ai.description LIKE ? OR c.staff_notes LIKE ? OR c.customer_number LIKE ? OR c.first_name LIKE ? OR c.last_name LIKE ? OR c.apartment_number LIKE ? OR c.business_name LIKE ? OR c.shop_location LIKE ?${isShopSearchTerm(search) ? ` OR ${shopIdentityMatchSql("c")}` : ""})`
     );
-    params.push(like, like, like, like, like, like, like);
+    params.push(like, like, like, like, like, like, like, like, like);
   }
 
   if (from) {
@@ -596,6 +597,27 @@ async function listActionItems({
       pages: Math.max(1, Math.ceil(total / take)),
     },
   };
+}
+
+/** Open reminders tagged to this user that are due today or still unfinished after that. */
+async function listDueForUser(userId, today) {
+  const day = String(today || "").slice(0, 10);
+  const id = Number(userId);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || !(id > 0)) return [];
+  const rows = await query(
+    `${SELECT_SQL}
+     WHERE ai.status IN ('open', 'in_progress')
+       AND ai.due_date IS NOT NULL
+       AND ai.due_date <= ?
+       AND EXISTS (
+         SELECT 1 FROM action_item_assignees aia
+         WHERE aia.action_item_id = ai.id AND aia.user_id = ?
+       )
+     ORDER BY ai.due_date ASC, ai.id ASC
+     LIMIT 30`,
+    [day, id]
+  );
+  return rows.map((row) => mapItem(row));
 }
 
 async function assertActiveUsers(ids) {
@@ -676,11 +698,13 @@ async function createActionItem(body, { actor } = {}) {
 
   const assigneeIds = await assertActiveUsers(body.assigneeIds || body.taggedUserIds);
   const extraSteps = normalizeExtraSteps(body.extraSteps);
-  const steps = [
-    ...type.steps.map((s) => ({ key: s.key, label: s.label, description: s.description })),
-    ...extraSteps,
-  ];
-  if (type.key === "custom" && !steps.length) {
+  const typeSteps = type.steps.map((s) => ({
+    key: s.key,
+    label: s.label,
+    description: s.description,
+  }));
+  const steps = body.replaceSteps ? extraSteps : [...typeSteps, ...extraSteps];
+  if ((type.key === "custom" || body.replaceSteps) && !steps.length) {
     throw new Error("Add at least one checklist item for a custom reminder");
   }
 
@@ -890,6 +914,7 @@ async function updateActionItem(id, patch, { actor } = {}) {
     if (dueDate !== item.dueDate) {
       updates.push("due_date = ?");
       params.push(dueDate);
+      updates.push("due_reminder_emailed_at = NULL");
       historyEvents.push({
         type: "due_date_changed",
         message: dueDate ? `Changed due date to ${formatDueDisplay(dueDate)}` : "Cleared the due date",
@@ -968,6 +993,15 @@ async function updateActionItem(id, patch, { actor } = {}) {
       });
     } catch (err) {
       console.error("action item completed notify failed:", err?.message || err);
+    }
+  }
+
+  if (statusChanged && nextStatus === "completed") {
+    try {
+      const pickup = require("./equipmentPickup");
+      await pickup.recordCollectedEquipment(updated);
+    } catch (err) {
+      console.warn("equipment pickup record failed:", err?.message || err);
     }
   }
 
@@ -1136,6 +1170,7 @@ module.exports = {
   listTypes,
   listAssignableUsers,
   listActionItems,
+  listDueForUser,
   getOpenNoteFollowUp,
   openNoteFollowUpsForCustomers,
   getById,

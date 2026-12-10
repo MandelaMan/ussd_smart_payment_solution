@@ -4,6 +4,10 @@ const {
   DEFAULT_MPESA_DEPOSIT_ACCOUNT_NAME,
   pickDepositAccountId,
   accountNameMatches,
+  resolveMpesaDepositAccountChoice,
+  extractDepositAccounts,
+  isAppMpesaDepositPayment,
+  mpesaPaymentNeedsPaybillDeposit,
   mpesaDepositLookupOptions,
   isMpesaPaymentChannel,
 } = require("../../api/utils/zohoDepositAccount");
@@ -52,6 +56,94 @@ describe("Zoho M-Pesa deposit account matching", () => {
         { accountName: "Something Else", paybillNumber: "4185091" }
       ),
       "acc-alt"
+    );
+  });
+
+  it("matches the paybill name when punctuation differs", () => {
+    assert.equal(
+      pickDepositAccountId(
+        [
+          paystackAccount,
+          {
+            account_id: "acc-dotted",
+            account_name: "MPESA PAYBILL NO. 4185091",
+          },
+        ],
+        {
+          accountName: DEFAULT_MPESA_DEPOSIT_ACCOUNT_NAME,
+          paybillNumber: "4185091",
+        }
+      ),
+      "acc-dotted"
+    );
+  });
+
+  it("matches the paybill account number", () => {
+    assert.equal(
+      pickDepositAccountId(
+        [
+          paystackAccount,
+          {
+            account_id: "acc-number",
+            account_name: "Paybill account",
+            account_number: "4185091",
+          },
+        ],
+        { accountName: "Missing", paybillNumber: "4185091" }
+      ),
+      "acc-number"
+    );
+  });
+
+  it("prefers the named paybill over a configured Paystack account id", () => {
+    assert.equal(
+      resolveMpesaDepositAccountChoice([paystackAccount, mpesaAccount], {
+        accountId: "acc-paystack",
+        accountName: DEFAULT_MPESA_DEPOSIT_ACCOUNT_NAME,
+        paybillNumber: "4185091",
+      }),
+      "acc-mpesa"
+    );
+  });
+
+  it("reads deposit accounts from the customer payment edit page", () => {
+    const accounts = extractDepositAccounts({
+      code: 0,
+      deposit_to_account_list: [paystackAccount, mpesaAccount],
+      payment_modes: [{ name: "Mobile Money" }],
+    });
+    assert.equal(accounts.length, 2);
+    assert.equal(
+      resolveMpesaDepositAccountChoice(accounts, {
+        accountName: DEFAULT_MPESA_DEPOSIT_ACCOUNT_NAME,
+        paybillNumber: "4185091",
+      }),
+      "acc-mpesa"
+    );
+  });
+
+  it("flags app M-Pesa receipts deposited to Paystack Funds", () => {
+    const payment = {
+      description: "M-Pesa C2B UK1100AHUO",
+      account_id: "acc-paystack",
+      account_name: "Paystack Funds",
+    };
+    assert.equal(isAppMpesaDepositPayment(payment), true);
+    assert.equal(mpesaPaymentNeedsPaybillDeposit(payment, "acc-mpesa"), true);
+    assert.equal(mpesaPaymentNeedsPaybillDeposit(payment, "acc-paystack"), false);
+    assert.equal(
+      mpesaPaymentNeedsPaybillDeposit(
+        { ...payment, account_id: "acc-mpesa", account_name: "MPESA PAYBILL NO 4185091" },
+        "acc-mpesa"
+      ),
+      false
+    );
+    assert.equal(
+      mpesaPaymentNeedsPaybillDeposit(
+        { description: "Paystack checkout", account_name: "Paystack Funds" },
+        "acc-mpesa"
+      ),
+      false
     );
   });
 

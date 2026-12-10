@@ -1,5 +1,5 @@
 import { Fragment, type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useDebouncedValue } from "../hooks/useDebouncedValue";
+import { DeferredSearchInput, useSearchQuery } from "../components/ui/DeferredSearchInput";
 import { useVisibilityRefresh } from "../hooks/useVisibilityRefresh";
 import { mergeInfinitePage, useMobileViewport } from "../hooks/useMobileViewport";
 import { useTableSort } from "../hooks/useTableSort";
@@ -25,7 +25,7 @@ import {
   type Product,
 } from "../lib/api";
 import { useAuth } from "../lib/authContext";
-import { canMutateConfig } from "../lib/rbac";
+import { canMutateConfig, canViewDstvSerial, hasPermission, hidePricing } from "../lib/rbac";
 import { toaster } from "../components/ui/toaster";
 import { cacheKeyFromParams } from "../lib/moduleDataCache";
 import {
@@ -51,8 +51,9 @@ import { MobileDataCard, MobileDataList, ResponsiveListViews } from "../componen
 import { MobilePageChrome } from "../components/ui/MobilePageChrome";
 import { ListPageStickyChrome, ListPageTableSection } from "../components/ui/ListPageStickyChrome";
 import { ProductExpandPanel } from "../components/products/ProductExpandPanel";
+import { PackageCustomersDialog } from "../components/products/PackageCustomersDialog";
 import { DisplayText } from "../components/ui/DisplayText";
-import { DataTableExportButton } from "../components/ui/DataTableExportButton";
+import { ModuleReportsButton } from "../components/module/ModuleReportsButton";
 import { productExportColumns } from "../lib/dataTableExportColumns";
 import {
   exportTableData,
@@ -177,6 +178,10 @@ export function ProductsPage() {
   const { user } = useAuth();
   const isMobile = useMobileViewport();
   const canMutate = canMutateConfig(user);
+  const canExportCustomers = hasPermission(user, "customers.export");
+  const hidePrices = hidePricing(user);
+  const allowDstvSerial = canViewDstvSerial(user);
+  const [customersProduct, setCustomersProduct] = useState<Product | null>(null);
   const seeded = seedListState<Product>(DEFAULT_PRODUCTS_CACHE_KEY);
   const [products, setProducts] = useState<Product[]>(() => seeded.rows);
   const [buildings, setBuildings] = useState<Building[]>([]);
@@ -191,14 +196,28 @@ export function ProductsPage() {
   const productsRef = useRef(products);
   productsRef.current = products;
   const [error, setError] = useState("");
-  const [searchInput, setSearchInput] = useState("");
-  const [search, setSearch] = useState("");
-  const debouncedSearchInput = useDebouncedValue(searchInput);
+  const { query: search, commit: commitSearch } = useSearchQuery();
   const [filterBuildingId, setFilterBuildingId] = useState("");
   const [filterPaymentFrequency, setFilterPaymentFrequency] = useState("");
   const [filterPremiseType, setFilterPremiseType] = useState("");
   const [page, setPage] = useState(1);
   const [expanded, setExpanded] = useState<number | null>(null);
+  function openPackageCustomers(product: Product) {
+    if (!hasPermission(user, "customers.view")) {
+      toaster.create({
+        title: "You don't have access to customer records",
+        type: "error",
+      });
+      return;
+    }
+    setCustomersProduct(product);
+  }
+
+  const applySearch = (next: string) => {
+    if (!commitSearch(next)) return;
+    setPage(1);
+    setExpanded(null);
+  };
   const [showForm, setShowForm] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [editing, setEditing] = useState<Product | null>(null);
@@ -310,14 +329,6 @@ export function ProductsPage() {
     setPage(1);
     setExpanded(null);
   }
-
-  useEffect(() => {
-    const next = debouncedSearchInput.trim();
-    if (next === search) return;
-    setSearch(next);
-    setPage(1);
-    setExpanded(null);
-  }, [debouncedSearchInput, search]);
 
   useEffect(() => {
     load();
@@ -629,8 +640,8 @@ export function ProductsPage() {
           <ListPageStickyChrome>
             <MobilePageChrome
         title="Packages"
-        searchValue={searchInput}
-        onSearchChange={setSearchInput}
+        searchValue={search}
+        onSearchChange={applySearch}
         searchPlaceholder="Package name…"
         sortOptions={[
           {
@@ -671,12 +682,15 @@ export function ProductsPage() {
         ]}
         desktopActions={
           <Flex gap={2} align="center" flexWrap="wrap">
-            <DataTableExportButton
-              entityLabel="packages"
-              viewCount={products.length}
-              totalCount={pagination.total}
-              loading={exporting}
-              onExport={handleExport}
+            <ModuleReportsButton
+              moduleKey="packages"
+              tableExport={{
+                entityLabel: "packages",
+                viewCount: products.length,
+                totalCount: pagination.total,
+                loading: exporting,
+                onExport: handleExport,
+              }}
             />
             {canMutate ? (
               <Button colorPalette="brand" onClick={() => { setShowForm(!showForm); resetForm(); }}>
@@ -690,7 +704,7 @@ export function ProductsPage() {
 
             <FilterToolbar embedded>
           <FilterField label="Search" flex={FILTER_FLEX.search} minW={0} hideOnMobile>
-            <Input size="sm" placeholder="Package name…" value={searchInput} onChange={(e) => setSearchInput(e.target.value)} borderRadius="md" />
+            <DeferredSearchInput size="sm" placeholder="Package name…" value={search} onChange={applySearch} borderRadius="md" />
           </FilterField>
           <FilterField label="Building" flex={FILTER_FLEX.wide} minW={0} hideOnMobile>
             <SearchableSelect
@@ -848,6 +862,7 @@ export function ProductsPage() {
                     onDelete={canMutate ? setDeletingProduct : undefined}
                     canEdit={canMutate}
                     deleting={deleteSubmitting && deletingProduct?.id === p.id}
+                    onViewCustomers={openPackageCustomers}
                   />
                 )}
               />
@@ -875,8 +890,17 @@ export function ProductsPage() {
                 const extra = Number(p.extraBandwidth || 0);
                 return (
                   <Fragment key={p.id}>
-                    <Table.Row bg={isOpen ? "brand.50" : undefined} cursor="pointer" onClick={() => setExpanded(isOpen ? null : p.id)} _hover={{ bg: isOpen ? "brand.50" : "gray.50" }}>
-                      <Table.Cell {...dataTableCellProps} w={DATA_TABLE_LEADING_COL_WIDTH}>{isOpen ? <FiChevronDown size={16} /> : <FiChevronRight size={16} />}</Table.Cell>
+                    <Table.Row bg={isOpen ? "brand.50" : undefined} cursor="pointer" onClick={() => openPackageCustomers(p)} _hover={{ bg: isOpen ? "brand.50" : "gray.50" }}>
+                      <Table.Cell
+                        {...dataTableCellProps}
+                        w={DATA_TABLE_LEADING_COL_WIDTH}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          setExpanded(isOpen ? null : p.id);
+                        }}
+                      >
+                        {isOpen ? <FiChevronDown size={16} /> : <FiChevronRight size={16} />}
+                      </Table.Cell>
                       <Table.Cell {...productCategoryCellProps}>
                         <DisplayText value={p.categoryName} maxLength={null} />
                       </Table.Cell>
@@ -910,6 +934,7 @@ export function ProductsPage() {
                             onDelete={canMutate ? setDeletingProduct : undefined}
                             canEdit={canMutate}
                             deleting={deleteSubmitting && deletingProduct?.id === p.id}
+                            onViewCustomers={openPackageCustomers}
                           />
                         </Table.Cell>
                       </Table.Row>
@@ -925,7 +950,20 @@ export function ProductsPage() {
       </DataTableCard>
       </ListPageTableSection>
 
-      <AppDialog open={!!editing} onOpenChange={(d) => !d.open && closeEdit()} maxW="2xl">
+      <PackageCustomersDialog
+        product={customersProduct}
+        onClose={() => setCustomersProduct(null)}
+        canExport={canExportCustomers}
+        hidePrices={hidePrices}
+        allowDstvSerial={allowDstvSerial}
+      />
+
+      <AppDialog
+        open={!!editing}
+        onOpenChange={(d) => !d.open && closeEdit()}
+        maxW="2xl"
+        draftScope={editing ? `package:${editing.id}` : undefined}
+      >
         <Dialog.Header borderBottomWidth="1px" borderColor="border.muted" pr={12}>
           <Dialog.Title>Edit package</Dialog.Title>
         </Dialog.Header>
@@ -1121,8 +1159,6 @@ function ProductForm({
     selectedCategory?.requiresDecoderFee || selectedCategory?.hasDstv
   );
   const showDecoderFeeNotice = categoryHasDecoderFee && buildingUsesDecoder;
-  const showHeadendNoDecoderNotice =
-    categoryHasDecoderFee && selectedBuilding?.dstvSetup === "headend_coax";
 
   function applyPrice(next: string) {
     setPrice(next);
@@ -1313,11 +1349,6 @@ function ProductForm({
               </option>
             ))}
           </SelectField>
-          {affectedCustomerCount > 0 ? (
-            <Field.HelperText>
-              Move customers off this package before changing apartment or shop.
-            </Field.HelperText>
-          ) : null}
         </Field.Root>
         <Field.Root required>
           <Field.Label>Price (KES, incl. VAT)</Field.Label>
@@ -1360,13 +1391,6 @@ function ProductForm({
           <Box gridColumn={{ md: "1 / -1" }} bg="orange.50" borderRadius="md" px={3} py={2}>
             <Text fontSize="sm" color="orange.800">
               One-off decoder fee: {formatCurrency(selectedCategory?.decoderFeeAmount || 2900)}. Applies to this building because it uses individual DSTV decoders.
-            </Text>
-          </Box>
-        )}
-        {showHeadendNoDecoderNotice && (
-          <Box gridColumn={{ md: "1 / -1" }} bg="bg.subtle" borderRadius="md" px={3} py={2}>
-            <Text fontSize="sm" color="fg.muted">
-              No decoder fee — {selectedBuilding?.name || "this building"} uses headend coax (shared DSTV), not individual decoders.
             </Text>
           </Box>
         )}

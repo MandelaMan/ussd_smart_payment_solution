@@ -70,6 +70,7 @@ function diffCustomerDetails(before, after, extra = {}) {
     ["shopLocation", "Shop location"],
     ["customerNumber", "Customer number"],
     ["dstvDecoderSerial", "DSTV decoder serial"],
+    ["dstvExtraDecoderSerials", "Extra decoder serials"],
     ["ppoeUsername", "PPPoE username"],
     ["paymentFrequency", "Payment frequency"],
     ["customPeriodDays", "Custom period (days)"],
@@ -115,9 +116,81 @@ function singleChange(field, label, from, to) {
   return changes;
 }
 
+/**
+ * Field-level audit rows for an apartment move's downstream systems.
+ * `applied === true` records old → new. `false` records that the system kept
+ * the previous value. `null` omits the system (DSTV-only TISP, B2B Zoho).
+ * @param {ActivityChange[]} changes
+ */
+function appendIntegrationMoveChanges(
+  changes,
+  {
+    previousNumber,
+    nextNumber,
+    tispApplied = null,
+    zohoCompanyApplied = null,
+    zohoRecurringApplied = null,
+    invoicesUpdated = 0,
+  } = {}
+) {
+  const prev = norm(previousNumber);
+  const next = norm(nextNumber);
+  const unchanged = (value) => (value ? `${value} (not updated)` : "Not updated");
+
+  if (tispApplied === true) {
+    pushChange(changes, "tispAccount", "TISP account", prev, next);
+  } else if (tispApplied === false) {
+    pushChange(changes, "tispAccount", "TISP account", prev, unchanged(prev));
+  }
+
+  if (zohoCompanyApplied === true) {
+    pushChange(changes, "zohoCompanyName", "Zoho company name", prev, next);
+  } else if (zohoCompanyApplied === false) {
+    pushChange(
+      changes,
+      "zohoCompanyName",
+      "Zoho company name",
+      prev,
+      unchanged(prev)
+    );
+  }
+
+  if (zohoRecurringApplied === true) {
+    pushChange(
+      changes,
+      "zohoRecurringReference",
+      "Zoho recurring reference",
+      prev,
+      next
+    );
+  } else if (zohoRecurringApplied === false) {
+    pushChange(
+      changes,
+      "zohoRecurringReference",
+      "Zoho recurring reference",
+      prev,
+      unchanged(prev)
+    );
+  }
+
+  const invoiceCount = Number(invoicesUpdated) || 0;
+  if (invoiceCount > 0 && prev && next) {
+    pushChange(
+      changes,
+      "zohoInvoiceReference",
+      "Zoho invoice reference",
+      prev,
+      `${next} (${invoiceCount} open)`
+    );
+  }
+
+  return changes;
+}
+
 module.exports = {
   pushChange,
   diffCustomerDetails,
   singleChange,
+  appendIntegrationMoveChanges,
   norm,
 };

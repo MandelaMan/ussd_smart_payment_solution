@@ -796,6 +796,7 @@ module.exports = {
   mapChannel,
   mapSubscription,
   matchUser,
+  findUser,
   isConfigured,
   publicStatus,
   resetAuthCache,

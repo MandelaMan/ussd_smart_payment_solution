@@ -577,7 +577,7 @@ export function PackageChangeForm({
                       selected={paymentMethod === "invoice"}
                       recommended={upgradeQuote.recommendedPaymentMethod === "invoice"}
                       title="Zoho invoice"
-                      description="Apply on payment received"
+                      description="Invoice difference & upgrade now"
                       onSelect={onPaymentMethodChange}
                       disabled={fieldsDisabled}
                     />
@@ -627,7 +627,7 @@ export function PackageChangeForm({
         >
           {needsPayment
             ? paymentMethod === "invoice"
-              ? "Review invoice"
+              ? "Review upgrade"
               : paymentMethod === "stk"
                 ? "Review STK"
                 : "Review"
@@ -661,7 +661,7 @@ export function PackageChangeForm({
         <Button colorPalette="brand" size="sm" loading={loading} onClick={onSubmit}>
           {needsPayment
             ? paymentMethod === "invoice"
-              ? "Create invoice"
+              ? "Invoice & upgrade"
               : paymentMethod === "stk"
                 ? "Send STK"
                 : "Confirm"

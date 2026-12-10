@@ -90,9 +90,11 @@ async function processCustomerSyncJob(job) {
             null;
           const previousStatus =
             customer.subscriptionStatus || customer.subscription_status;
+          const liveDue = integrationSnapshot.extractTispDueDate(result.raw);
           const normalized = subscriptionStatusAfterTispRefresh(
             previousStatus,
-            rawStatus
+            rawStatus,
+            { dueDate: liveDue }
           );
 
           await customerStore.updateCustomerSubscriptionStatus(
@@ -101,7 +103,11 @@ async function processCustomerSyncJob(job) {
           );
           try {
             const snapshotPayload = { ...(result.raw || {}) };
-            if (normalized === "Paused" || normalized === INDEFINITE_PAUSE_STATUS) {
+            if (
+              normalized === "Paused" ||
+              normalized === INDEFINITE_PAUSE_STATUS ||
+              normalized === "Suspended"
+            ) {
               snapshotPayload.status = normalized;
               snapshotPayload.Status = normalized;
             }

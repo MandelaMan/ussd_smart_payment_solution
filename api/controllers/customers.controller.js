@@ -15,11 +15,44 @@ const {
   shouldAllowTispCreateFallback,
 } = require("./tisp.controller");
 const store = require("../services/customerModuleStore");
+const equipmentPickup = require("../services/equipmentPickup");
+const { nairobiDateOnly } = require("../utils/equipmentHold");
 const {
   resolvePartnerAccessFromReq,
   partnerCanViewCustomer,
+  toPartnerSafeCustomer,
+  toPartnerSafeCustomerList,
 } = require("../rbac/partnerAccess");
 const { hasReqPermission } = require("../middleware/permissions");
+
+/** Strip DSTV IUC/serial values unless the caller may view them. */
+function canViewDstvSerial(req) {
+  return hasReqPermission(req, "customers.dstv_serial");
+}
+
+function redactCustomerDstvSerials(customer, req) {
+  if (!customer || canViewDstvSerial(req)) return customer;
+  const hadPrimary = Boolean(String(customer.dstvDecoderSerial || "").trim());
+  const extras = Array.isArray(customer.dstvExtraDecoderSerials)
+    ? customer.dstvExtraDecoderSerials
+    : [];
+  const hadExtras = extras.some((s) => Boolean(String(s || "").trim()));
+  return {
+    ...customer,
+    dstvDecoderSerial: null,
+    dstvExtraDecoderSerials: [],
+    dstvSerialRestricted: hadPrimary || hadExtras || Boolean(customer.dstvSerialRestricted),
+  };
+}
+
+function redactCustomerListDstvSerials(result, req) {
+  if (!result || canViewDstvSerial(req)) return result;
+  const data = Array.isArray(result.data)
+    ? result.data.map((row) => redactCustomerDstvSerials(row, req))
+    : result.data;
+  return { ...result, data };
+}
+
 const oltEmsService = require("../services/oltEmsService");
 const integrationSnapshot = require("../repositories/integrationSnapshot.repository");
 const { onboardNewCustomerBilling } = require("../services/customerBillingOnboarding");
@@ -45,8 +78,13 @@ const {
   computeTrialEndDate,
   computeInvoiceDueDate,
   computeServiceDueDate,
+  parsePaymentMadeOn,
+  parseNextPaymentDueDate,
+  resolveAdvancePaymentDueDate,
   computeSignupRecurringWindow,
   resolveRecurringStartForDueDateChange,
+  computeRecurringStartBeforeDue,
+  resolveFutureRecurringStartFromDue,
   resolveTispDueDateForEditBilling,
   resolveZohoPaymentTerms,
 } = require("../utils/billingPeriod");
@@ -74,6 +112,7 @@ const {
   updateRecurringInvoice_JS,
   markContactInactive_JS,
   invalidateZohoContactLookupCache,
+  invalidateZohoContactIdCache,
 } = require("./zoho.controller");
 const zohoEntityRepo = require("../repositories/zohoEntity.repository");
 const pendingUpgradeStore = require("../services/pendingUpgradeStore");
@@ -102,10 +141,13 @@ const {
 const {
   addCalendarDays,
   assertPauseDurationAllowed,
+  billingToday,
   computePauseCredit,
   computePauseCreditAmount,
   exhaustedPauseDaysMessage,
   nextRecurringStartAfterPause,
+  pauseAllowanceNote,
+  pauseServiceSwitchNotice,
   pauseStatusToRestore,
   resolvePauseBalance,
 } = require("../utils/pauseCredit");
@@ -130,6 +172,7 @@ const {
   filterInvoicesForCurrentTenant,
   uniquifyZohoContactDisplayName,
   zohoErrorText,
+  isZohoContactInaccessibleError,
 } = require("../utils/zohoCustomerScope");
 const {
   summarizeOverdueZohoInvoices,
@@ -188,6 +231,7 @@ async function findZohoContactForCustomer(customer, options = {}) {
     customer,
     identityFallback,
     previousCustomerNumber: prev || undefined,
+    excludeContactIds: options.excludeContactIds,
   });
 }
 
@@ -600,14 +644,28 @@ async function enforceZohoCompanyName(contactId, expectedCompanyName, getContact
     company_name: expected,
   });
 
-  contact = await getContactFull_JS(contactId);
-  const afterCompany = String(contact?.company_name || "").trim();
-  if (normalizeCustomerRef(afterCompany) !== expectedNorm) {
-    throw new Error(
-      `Zoho company_name did not update (expected "${expected}", got "${afterCompany || "(empty)"}")`
-    );
+  let afterCompany = "";
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (attempt > 0) {
+      await updateContact_JS(contactId, {
+        contact_type: "customer",
+        customer_sub_type: "business",
+        company_name: expected,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 400 * attempt));
+    }
+    contact = await getContactFull_JS(contactId);
+    afterCompany = String(contact?.company_name || "").trim();
+    if (normalizeCustomerRef(afterCompany) === expectedNorm) {
+      invalidateZohoContactLookupCache(currentCompany);
+      invalidateZohoContactLookupCache(expected);
+      invalidateZohoContactLookupCache(afterCompany);
+      return contact;
+    }
   }
-  return contact;
+  throw new Error(
+    `Zoho company_name did not update (expected "${expected}", got "${afterCompany || "(empty)"}")`
+  );
 }
 
 async function ensureZohoContactForCustomer(customer, options = {}) {
@@ -630,6 +688,7 @@ async function ensureZohoContactForCustomer(customer, options = {}) {
       .map((id) => String(id || "").trim())
       .filter(Boolean)
   );
+  let replacedInaccessibleContact = false;
   const thoroughMatch = options.thoroughMatch === true;
   const identityFallback =
     thoroughMatch ||
@@ -652,6 +711,13 @@ async function ensureZohoContactForCustomer(customer, options = {}) {
       if (options._retiredFormer) {
         Object.defineProperty(contact, "_retiredFormerTenant", {
           value: options._retiredFormer,
+          enumerable: false,
+          configurable: true,
+        });
+      }
+      if (replacedInaccessibleContact) {
+        Object.defineProperty(contact, "_replacedInaccessibleContact", {
+          value: true,
           enumerable: false,
           configurable: true,
         });
@@ -791,6 +857,49 @@ async function ensureZohoContactForCustomer(customer, options = {}) {
     }
   }
 
+  async function forgetInaccessibleZohoContact(contact) {
+    const id = String(contact?.contact_id || "").trim();
+    if (!id) return;
+    replacedInaccessibleContact = true;
+    excludeContactIds.add(id);
+    invalidateZohoContactLookupCache(contact.company_name);
+    invalidateZohoContactLookupCache(contact.contact_name);
+    invalidateZohoContactLookupCache(id);
+    invalidateZohoContactIdCache(id);
+    if (customer.id) {
+      try {
+        const snapId = await integrationSnapshot.getStoredZohoContactId(
+          customer.id
+        );
+        if (snapId && String(snapId) === id) {
+          await integrationSnapshot.clearZohoContact(customer.id);
+          invalidateCustomerZoho(customer.id);
+        }
+      } catch (err) {
+        console.warn(
+          "clear inaccessible Zoho contact failed:",
+          err.message || err
+        );
+      }
+    }
+    console.warn(
+      `Zoho contact ${id} could not be updated for ${
+        customer.customerNumber || customer.customer_number || customer.id
+      }; searching Zoho for the live contact with this customer number`
+    );
+  }
+
+  async function tryRefresh(existing) {
+    if (!existing?.contact_id || isExcludedContact(existing)) return null;
+    try {
+      return await refreshExisting(existing);
+    } catch (e) {
+      if (!isZohoContactInaccessibleError(e)) throw e;
+      await forgetInaccessibleZohoContact(existing);
+      return null;
+    }
+  }
+
   // Prefer stored Zoho contact id — works even when company_name is empty in Books.
   // B2B → C2B conversion skips this so we never refresh the agency contact.
   if (customer.id && !skipStoredContact) {
@@ -799,9 +908,9 @@ async function ensureZohoContactForCustomer(customer, options = {}) {
       if (snapId && !excludeContactIds.has(String(snapId))) {
         const byId = await loadContactForUpdate(snapId);
         if (byId?.contact_id && !isExcludedContact(byId)) {
-          const refreshed = await refreshExisting(byId);
+          const refreshed = await tryRefresh(byId);
           if (refreshed) return refreshed;
-          // Former tenant retired — fall through to create.
+          // Former tenant retired, or the stored contact is gone — fall through.
         }
       }
     } catch {
@@ -810,21 +919,30 @@ async function ensureZohoContactForCustomer(customer, options = {}) {
   }
 
   // Live lookup by previous number (apartment move) / customer number / email /
-  // phone / name — update if found, never duplicate (unless replacing tenant).
-  const existing = await findZohoContactForCustomer(customer, {
-    identityFallback,
-    previousCustomerNumber: previousCustomerNumber || undefined,
-  });
-  if (existing?.contact_id && !isExcludedContact(existing)) {
-    const refreshed = await refreshExisting(existing);
-    if (refreshed) return refreshed;
+  // phone / name — update the contact that is in Zoho. A saved id Zoho will
+  // not open must not hide another contact with the same customer number.
+  async function refreshResolvedContact(allowIdentity) {
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const found = await findZohoContactForCustomer(customer, {
+        identityFallback: allowIdentity,
+        previousCustomerNumber: previousCustomerNumber || undefined,
+        excludeContactIds,
+      });
+      if (!found?.contact_id || isExcludedContact(found)) return null;
+      const refreshed = await tryRefresh(found);
+      if (refreshed) return refreshed;
+    }
+    return null;
   }
+
+  const resolved = await refreshResolvedContact(identityFallback);
+  if (resolved) return resolved;
 
   if (thoroughMatch) {
     const { findExistingZohoContactThoroughly_JS } = require("./zoho.controller");
     const thorough = await findExistingZohoContactThoroughly_JS(customer);
     if (thorough?.contact_id && !isExcludedContact(thorough)) {
-      const refreshed = await refreshExisting(thorough);
+      const refreshed = await tryRefresh(thorough);
       if (refreshed) return refreshed;
     }
   }
@@ -835,15 +953,7 @@ async function ensureZohoContactForCustomer(customer, options = {}) {
   ).trim();
 
   async function recoverExisting(allowIdentity) {
-    const found = await findZohoContactForCustomer(customer, {
-      identityFallback: allowIdentity,
-      previousCustomerNumber: previousCustomerNumber || undefined,
-    });
-    if (found?.contact_id && !isExcludedContact(found)) {
-      const refreshed = await refreshExisting(found);
-      if (refreshed) return refreshed;
-    }
-    return null;
+    return refreshResolvedContact(allowIdentity);
   }
 
   async function persistCreated(createdContact) {
@@ -983,6 +1093,16 @@ async function fetchCustomerZohoInvoices(customer, options = {}) {
   return promise;
 }
 
+function suppressDismissedFormerTenantPrompt(result, customer) {
+  if (!result?.hasFormerTenantInvoices) return result;
+  if (!customer?.formerTenantPromptDismissedAt) return result;
+  return {
+    ...result,
+    hasFormerTenantInvoices: false,
+    formerTenantInvoiceCount: 0,
+  };
+}
+
 async function fetchCustomerZohoInvoicesNow(customer, options = {}) {
   const { loadEnv } = require("../config/env");
   const env = loadEnv();
@@ -992,7 +1112,7 @@ async function fetchCustomerZohoInvoicesNow(customer, options = {}) {
 
   if (customerId && !forceRefresh && !isB2BCustomer(customer)) {
     const cached = getCachedCustomerZoho(customerId);
-    if (cached) return cached;
+    if (cached) return suppressDismissedFormerTenantPrompt(cached, customer);
 
     try {
       const stored = await integrationSnapshot.loadCustomerBillingSnapshot(customerId, {
@@ -1049,7 +1169,8 @@ async function fetchCustomerZohoInvoicesNow(customer, options = {}) {
         const { overdueCount, totalOverdueBalance } =
           summarizeOverdueZohoInvoices(displayMapped);
         const creditBalance = Number(stored.creditBalance) || 0;
-        const result = {
+        const result = suppressDismissedFormerTenantPrompt(
+          {
           linked: true,
           zohoContactId: stored.zohoContactId,
           invoices: displayMapped,
@@ -1064,7 +1185,9 @@ async function fetchCustomerZohoInvoicesNow(customer, options = {}) {
           fromSnapshot: true,
           lastSyncedAt: stored.syncedAt,
           cacheFresh: true,
-        };
+        },
+          customer
+        );
         setCachedCustomerZoho(customerId, result);
         try {
           await store.reconcileZohoBillingStatus(customerId, {
@@ -1258,7 +1381,8 @@ async function fetchCustomerZohoInvoicesNow(customer, options = {}) {
   const creditBalance =
     Number.isFinite(receivable) && receivable < 0 ? Math.abs(receivable) : 0;
 
-  const result = {
+  const result = suppressDismissedFormerTenantPrompt(
+    {
     linked: true,
     zohoContactId: zohoContact.contact_id,
     invoices: displayInvoices,
@@ -1272,7 +1396,9 @@ async function fetchCustomerZohoInvoicesNow(customer, options = {}) {
       ? Math.max(0, mapped.length - displayInvoices.length)
       : 0,
     ...(isB2BCustomer(customer) ? b2bBillingMeta(customer, agency) : {}),
-  };
+  },
+    customer
+  );
 
   if (customerId) setCachedCustomerZoho(customerId, result);
 
@@ -1349,8 +1475,24 @@ async function refreshTispStatus(customer, options = {}) {
 
   try {
     let tisp;
+    const lookupNumber = customer.customerNumber || customer.customer_number;
+    const missingRetries = Math.max(0, Number(options.missingRetries) || 0);
     try {
-      tisp = await getTISPCustomer(customer.customerNumber);
+      let lastMissing = null;
+      for (let attempt = 0; attempt <= missingRetries; attempt += 1) {
+        try {
+          tisp = await getTISPCustomer(lookupNumber);
+          lastMissing = null;
+          break;
+        } catch (err) {
+          lastMissing = err;
+          if (!isTispAccountMissingError(err) || attempt === missingRetries) {
+            throw err;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
+        }
+      }
+      if (!tisp && lastMissing) throw lastMissing;
     } catch (err) {
       if (!customer?.id || !isTispAccountMissingError(err)) throw err;
       const lookupCtx = await store.getCustomerContext(customer.id);
@@ -1360,11 +1502,17 @@ async function refreshTispStatus(customer, options = {}) {
     }
     const status =
       tisp?.status ?? tisp?.Status ?? tisp?.subscriptionStatus ?? null;
-    const normalized = subscriptionStatusAfterTispRefresh(localStatus, status);
+    const liveDue = integrationSnapshot.extractTispDueDate(tisp);
+    // Client Status stays Active after the due date has passed. Use the date
+    // we trust (the one just pushed, otherwise the live date) so a refresh
+    // cannot turn a cut customer back to Active.
+    const statusDue = preferredDueDate || liveDue;
+    const normalized = subscriptionStatusAfterTispRefresh(localStatus, status, {
+      dueDate: statusDue,
+    });
     await store.updateCustomerSubscriptionStatus(customer.id, normalized);
     customer.subscriptionStatus = normalized;
 
-    const liveDue = integrationSnapshot.extractTispDueDate(tisp);
     const snapshotPayload = { ...tisp };
     // SetClientDetails can succeed before Client Status reflects the new due
     // date — prefer the date we just pushed so every customer stays accurate.
@@ -1372,7 +1520,7 @@ async function refreshTispStatus(customer, options = {}) {
       snapshotPayload.dueDate = preferredDueDate;
       snapshotPayload.duedate = preferredDueDate;
     }
-    if (preserveIndefinite || preservePaused) {
+    if (preserveIndefinite || preservePaused || normalized === "Suspended") {
       snapshotPayload.status = customer.subscriptionStatus;
       snapshotPayload.Status = customer.subscriptionStatus;
     }
@@ -1579,7 +1727,7 @@ function tispPayloadInput(ctx, buildingName, options = {}) {
     ipAddress: ctx.ip_address ?? ctx.ipAddress,
     email: resolveEffectiveCustomerEmail(tispContactCustomer, agencyContact),
     phone: resolveEffectiveCustomerPhone(tispContactCustomer, agencyContact),
-    // BillingCycle stays Monthly on TISP; frequency only uniquifies Package.
+    // BillingCycle follows selected frequency (yearly → Annually on TISP).
     paymentFrequency: ctx.payment_frequency ?? ctx.paymentFrequency,
     customPeriodDays: ctx.custom_period_days ?? ctx.customPeriodDays,
     isVatExempt: Boolean(ctx.is_vat_exempt ?? ctx.isVatExempt),
@@ -1782,6 +1930,11 @@ async function updateCustomerOnTisp(ctx, meta = {}) {
     packagePrice: input.price,
     paymentFrequency: input.paymentFrequency,
     customPeriodDays: input.customPeriodDays,
+    // Release / explicit opt-out must not create an account when UPDATE misses.
+    allowMissingAccountCreate:
+      meta.allowMissingAccountCreate !== false &&
+      meta.releaseNetwork !== true &&
+      meta.releaseIpOnly !== true,
   });
   if (meta.skipStatusRefresh !== true) {
     try {
@@ -1818,6 +1971,7 @@ async function readLiveTispStaticIp(accountNumber) {
  * TISP and local DB to previousIp so the next edit can detect ipChanged again.
  */
 async function reclaimCustomerIpOnTisp(ctx, previousIp, meta = {}) {
+  meta = { ...meta, allowMissingAccountCreate: false };
   const currentIp = String(
     meta.ipAddress || ctx.ip_address || ctx.ipAddress || ""
   ).trim();
@@ -1926,11 +2080,51 @@ async function reclaimCustomerIpOnTisp(ctx, previousIp, meta = {}) {
  * 3) INSERT the new account with the new AccountNumber and preserved due date
  * 4) re-assert DueDate on the new account (TISP INSERT can ignore DueDate)
  */
+async function assertMigratedTispAccount(accountNumber) {
+  const number = String(accountNumber || "")
+    .trim()
+    .toUpperCase();
+  let lastErr = null;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (attempt > 0) {
+      await new Promise((resolve) => setTimeout(resolve, 500 * attempt));
+    }
+    try {
+      const live = await getTISPCustomer(number);
+      const present = [
+        live?.AccountNumber,
+        live?.accountNumber,
+        live?.status,
+        live?.Status,
+        live?.package,
+        live?.Package,
+        live?.DueDate,
+        live?.dueDate,
+        live?.duedate,
+        live?.FirstName,
+        live?.firstName,
+        live?.StaticIPAddress,
+        live?.PppoeUsername,
+      ].some((value) => value != null && String(value).trim() !== "");
+      if (present) return live;
+      lastErr = new Error(`TISP Client Status for ${number} was empty`);
+    } catch (err) {
+      lastErr = err;
+      if (!isTispAccountMissingError(err)) break;
+    }
+  }
+  const detail = lastErr?.message ? `: ${lastErr.message}` : "";
+  throw new Error(
+    `TISP account ${number} was not found after the apartment move${detail}`
+  );
+}
+
 async function migrateTispAccountNumber(ctx, previousAccountNumber, meta = {}) {
+  const { tispReleaseUsername } = require("../utils/apartmentMoveSync");
   const previousNumber = String(previousAccountNumber || "")
     .trim()
     .toUpperCase();
-  const currentNumber = String(ctx.customer_number || "")
+  const currentNumber = String(ctx.customer_number || ctx.customerNumber || "")
     .trim()
     .toUpperCase();
   if (!previousNumber || !currentNumber || previousNumber === currentNumber) {
@@ -1944,11 +2138,11 @@ async function migrateTispAccountNumber(ctx, previousAccountNumber, meta = {}) {
     ) || null;
   const metaDue = integrationSnapshot.normalizeTispDueDateValue(meta.dueDate) || null;
   let preservedDueDate = metaDue || snapshotDue || null;
-  // Prefer live PPPoE username for release; else old account number (usual
-  // PPOE username) so we actually free the credential before INSERT.
-  let previousApartment =
-    meta.previousApartmentNumber || previousNumber || null;
-  let liveIpForCreate = String(ctx.ip_address || ctx.ipAddress || "").trim() || null;
+  const forcedIp = String(meta.ipAddress || "").trim();
+  let liveIpForCreate =
+    forcedIp || String(ctx.ip_address || ctx.ipAddress || "").trim() || null;
+  let livePppoe = null;
+  let oldAccountMissing = false;
   try {
     const live = await getTISPCustomer(previousNumber);
     preservedDueDate =
@@ -1956,21 +2150,18 @@ async function migrateTispAccountNumber(ctx, previousAccountNumber, meta = {}) {
     if (!liveIpForCreate) {
       liveIpForCreate = extractTispStaticIp(live);
     }
-    const livePppoe =
-      live?.PppoeUsername ||
-      live?.pppoeUsername ||
-      null;
-    if (livePppoe && String(livePppoe).trim()) {
-      previousApartment = String(livePppoe).trim();
-    } else if (!meta.previousApartmentNumber) {
-      previousApartment =
-        live?.ApartmentNumber ||
-        live?.apartmentNumber ||
-        previousNumber;
-    }
-  } catch {
-    /* keep meta / snapshot due date / previousNumber release base */
+    livePppoe = live?.PppoeUsername || live?.pppoeUsername || null;
+  } catch (err) {
+    if (isTispAccountMissingError(err)) oldAccountMissing = true;
+    /* otherwise keep meta / snapshot due date and still try to release */
   }
+
+  const releaseUsername = tispReleaseUsername({
+    livePppoe,
+    ipSetup: ctx.ip_setup || ctx.ipSetup,
+    previousApartmentNumber: meta.previousApartmentNumber,
+    previousAccountNumber: previousNumber,
+  });
 
   // Last resort: cycle default — never Date.now()/today.
   const dueForCreate =
@@ -1978,22 +2169,29 @@ async function migrateTispAccountNumber(ctx, previousAccountNumber, meta = {}) {
 
   // Free IP / PPPoE on the old AccountNumber so INSERT can claim them.
   // DueDate=today here is intentional for the OLD account only.
-  await updateCustomerOnTisp(ctx, {
-    accountNumber: previousNumber,
-    dueDate: new Date(),
-    releaseNetwork: true,
-    previousApartmentNumber: previousApartment,
-    skipStatusRefresh: true,
-    parentLogId: meta.parentLogId ?? null,
-  });
+  // A missing old account is fine — the new number is created below.
+  if (!oldAccountMissing) {
+    try {
+      await updateCustomerOnTisp(ctx, {
+        accountNumber: previousNumber,
+        dueDate: new Date(),
+        releaseNetwork: true,
+        previousApartmentNumber: releaseUsername,
+        skipStatusRefresh: true,
+        parentLogId: meta.parentLogId ?? null,
+      });
+    } catch (releaseErr) {
+      if (!isTispAccountMissingError(releaseErr)) throw releaseErr;
+    }
+  }
 
-  const createCtx =
-    liveIpForCreate && !String(ctx.ip_address || "").trim()
-      ? { ...ctx, ip_address: liveIpForCreate }
-      : ctx;
+  const createCtx = liveIpForCreate
+    ? { ...ctx, ip_address: liveIpForCreate, ipAddress: liveIpForCreate }
+    : ctx;
   const createMeta = {
     ...meta,
     dueDate: dueForCreate,
+    ipAddress: liveIpForCreate || meta.ipAddress,
     skipStatusRefresh: true,
   };
 
@@ -2013,6 +2211,7 @@ async function migrateTispAccountNumber(ctx, previousAccountNumber, meta = {}) {
               accountNumber: previousNumber,
               dueDate: preservedDueDate,
               skipStatusRefresh: true,
+              allowMissingAccountCreate: false,
               parentLogId: meta.parentLogId ?? null,
             }
           );
@@ -2025,29 +2224,35 @@ async function migrateTispAccountNumber(ctx, previousAccountNumber, meta = {}) {
   }
 
   // TISP INSERT sometimes ignores DueDate — force it on the new AccountNumber.
+  // Skip the status refresh here: a lagging Client Status used to stamp
+  // "Not on TISP" before the new account was visible.
   try {
     await updateCustomerOnTisp(createCtx, {
       ...createMeta,
       dueDate: dueForCreate,
-      skipStatusRefresh: meta.skipStatusRefresh === true,
+      skipStatusRefresh: true,
+      allowMissingAccountCreate: false,
     });
   } catch (reassertErr) {
     console.warn(
       "TISP due-date reassert after apartment migrate failed:",
       reassertErr.message || reassertErr
     );
-    if (meta.skipStatusRefresh !== true) {
-      try {
-        await refreshTispStatus(
-          {
-            id: ctx.id,
-            customerNumber: currentNumber,
-          },
-          { preferredDueDate: dueForCreate }
-        );
-      } catch {
-        /* best-effort */
-      }
+  }
+
+  await assertMigratedTispAccount(currentNumber);
+
+  if (meta.skipStatusRefresh !== true) {
+    try {
+      await refreshTispStatus(
+        {
+          id: ctx.id,
+          customerNumber: currentNumber,
+        },
+        { preferredDueDate: dueForCreate, missingRetries: 2 }
+      );
+    } catch {
+      /* account was verified above */
     }
   }
 
@@ -2069,7 +2274,9 @@ async function pushCustomerToTisp(ctx, meta = {}) {
     syncCooldown.assertSyncAllowed(ctx.id);
   }
 
-  const currentNumber = String(ctx.customer_number || "").trim().toUpperCase();
+  const currentNumber = String(ctx.customer_number || ctx.customerNumber || "")
+    .trim()
+    .toUpperCase();
   const previousNumber = meta.previousCustomerNumber
     ? String(meta.previousCustomerNumber).trim().toUpperCase()
     : null;
@@ -2128,11 +2335,11 @@ async function pushCustomerToTisp(ctx, meta = {}) {
       }
       if (lastErr && tryNumbers.length) throw lastErr;
     } else if (previousNumber && previousNumber !== currentNumber) {
-      // Apartment move: TISP does not rename AccountNumber — migrate old → new.
-      const onPrevious = await accountExistsOnTisp(previousNumber);
-      if (onPrevious) {
-        return await migrateTispAccountNumber(pushCtx, previousNumber, meta);
-      }
+      // Apartment move: TISP does not rename AccountNumber — always migrate
+      // old → new. Client Status often times out or omits the old account;
+      // skipping the migrate left the old TISP account in place while BIX
+      // already showed the new apartment.
+      return await migrateTispAccountNumber(pushCtx, previousNumber, meta);
     }
 
     const onCurrent = await accountExistsOnTisp(currentNumber);
@@ -2429,6 +2636,7 @@ async function getCustomerIntegrations(req, res, next) {
     let recurringCount = 0;
     let recurringStatus = null;
     let nextRecurringDate = null;
+    let nextRecurringAmount = null;
 
     if (presence.isB2B) {
       invoicesInSync = true;
@@ -2540,8 +2748,12 @@ async function getCustomerIntegrations(req, res, next) {
         if (hasActiveRecurring) {
           recurringStatus = String(activeRecurring[0].status || "active");
           nextRecurringDate = activeRecurring[0].nextInvoiceDate || null;
+          nextRecurringAmount =
+            activeRecurring[0].total != null ? activeRecurring[0].total : null;
         } else if ((recurring || []).length > 0) {
           recurringStatus = String(recurring[0].status || "stopped");
+          nextRecurringAmount =
+            recurring[0].total != null ? recurring[0].total : null;
         } else {
           recurringStatus = "missing";
         }
@@ -2549,6 +2761,8 @@ async function getCustomerIntegrations(req, res, next) {
         console.warn("Zoho integration enrich failed:", e.message);
       }
     }
+
+    const iptv = await resolveCustomerIptvPresence(ctx);
 
     return res.json({
       ...presence,
@@ -2561,9 +2775,136 @@ async function getCustomerIntegrations(req, res, next) {
       recurringCount,
       recurringStatus,
       nextRecurringDate,
+      nextRecurringAmount,
+      iptv,
     });
   } catch (err) {
     return next(err);
+  }
+}
+
+/**
+ * Live Startlyx / media-server presence for the customer Status tab.
+ * Best-effort — never blocks the integrations response on Startlyx errors.
+ */
+async function resolveCustomerIptvPresence(ctx) {
+  const categoryCode = ctx?.category_code || null;
+  const applicable = isApartonetCustomer(ctx);
+  const categoryLabel =
+    String(categoryCode || "").toLowerCase() === "internet_dstv_apartonet"
+      ? "Apartonet + DSTV"
+      : String(categoryCode || "").toLowerCase() === "internet_apartonet"
+        ? "Apartonet"
+        : null;
+  const storedUserId = ctx?.iptv_user_id ? String(ctx.iptv_user_id) : null;
+  const username =
+    store.liveCustomerNumber?.(ctx?.customer_number) ||
+    ctx?.customer_number ||
+    null;
+
+  const base = {
+    applicable,
+    categoryCode,
+    categoryLabel,
+    configured: false,
+    onMediaServer: false,
+    iptvUserId: storedUserId,
+    username,
+    accessStatus: null,
+    packageName: null,
+    packageId: null,
+    error: null,
+  };
+
+  if (!applicable) {
+    return { ...base, reason: "not_apartonet" };
+  }
+
+  let startlyx;
+  try {
+    startlyx = require("../services/startlyx/startlyxClient");
+  } catch {
+    return { ...base, reason: "iptv_unavailable", error: "IPTV client unavailable" };
+  }
+  if (!startlyx.isConfigured()) {
+    return {
+      ...base,
+      reason: "iptv_not_configured",
+      error: "Startlyx is not configured",
+    };
+  }
+  base.configured = true;
+
+  try {
+    let userId = storedUserId;
+    let user = null;
+    if (userId) {
+      user = await startlyx.getUser(userId).catch(() => null);
+      if (!user?.id) userId = null;
+    }
+    if (!userId) {
+      const email =
+        resolveEffectiveCustomerEmail(
+          {
+            email: ctx?.email,
+            customerType: ctx?.customer_type,
+            agencyEmail: ctx?.agency_email,
+          },
+          { email: ctx?.agency_email || null }
+        ) || null;
+      if (typeof startlyx.findUser === "function") {
+        user = await startlyx.findUser({ email, username });
+      } else if (typeof startlyx.listUsers === "function") {
+        const users = await startlyx.listUsers().catch(() => []);
+        user = startlyx.matchUser
+          ? startlyx.matchUser(users, { email, username })
+          : null;
+      }
+      userId = user?.id ? String(user.id) : null;
+      if (userId && userId !== storedUserId) {
+        try {
+          await store.updateCustomerIptvUserId(ctx.id, userId);
+        } catch {
+          /* best-effort */
+        }
+      }
+    }
+
+    if (!userId) {
+      return {
+        ...base,
+        onMediaServer: false,
+        reason: "no_iptv_user",
+        accessStatus: null,
+        error: null,
+      };
+    }
+
+    const subscriptions = await startlyx
+      .listUserSubscriptions(userId)
+      .catch(() => []);
+    const accessStatus = startlyx.accessStatusFromSubscriptions(subscriptions);
+    const latest = [...subscriptions].sort((a, b) =>
+      String(b.startDate || "").localeCompare(String(a.startDate || ""))
+    )[0];
+
+    return {
+      ...base,
+      onMediaServer: true,
+      iptvUserId: userId,
+      username: user?.username || username,
+      accessStatus,
+      packageName: latest?.packageName || null,
+      packageId: latest?.packageId || null,
+      reason: null,
+    };
+  } catch (e) {
+    return {
+      ...base,
+      onMediaServer: Boolean(storedUserId),
+      error: e.message || "Media server status lookup failed",
+      reason: "lookup_failed",
+    };
   }
 }
 
@@ -2616,8 +2957,40 @@ async function syncIntegrationsOnCustomerUpdate(customerId, options = {}) {
   const dstvOnly = isDstvOnlyRecord(ctx);
 
   let tisp = { ok: true };
+  const previousDueDate =
+    integrationSnapshot.normalizeTispDueDateValue(
+      presence?.tispDueDate || ctx.tisp_due_date || null
+    ) || null;
+  const editedDueDate = tispDueDate
+    ? integrationSnapshot.normalizeTispDueDateValue(tispDueDate) ||
+      String(tispDueDate).slice(0, 10)
+    : null;
+  // The form's due date wins over the billing-reset defaults (which recompute
+  // both TISP due and the Zoho next invoice from today) when the user changed
+  // it, or chose to (re)set recurring — even if the date is unchanged. A
+  // prefilled placeholder (no known due date, field untouched) never counts.
+  // The next Zoho invoice is 7 days before that due date. If that day is today
+  // or earlier, use the following cycle so the customer is not invoiced today.
+  const formDueIsReal = Boolean(
+    editedDueDate && (previousDueDate || options.tispDueDateEdited === true)
+  );
+  const recurringFromDueDate = options.recurringFromDueDate === true;
+  const dueChanged = formDueIsReal && editedDueDate !== previousDueDate;
+  const useFormDueDate =
+    (formDueIsReal && recurringFromDueDate) ||
+    (dueChanged &&
+      (!billingReset ||
+        (options.tispDueDateEdited === true && !createInitialInvoice)));
   let dueBasedRecurringStart = null;
-  let nextDueDate = null;
+  if (useFormDueDate) {
+    const scheduled = resolveFutureRecurringStartFromDue({
+      dueDate: editedDueDate,
+      paymentFrequency: ctx.payment_frequency || "monthly",
+      customPeriodDays: ctx.custom_period_days,
+    });
+    dueBasedRecurringStart = scheduled?.startDate || null;
+  }
+  let nextDueDate = useFormDueDate ? editedDueDate : null;
   if (dstvOnly) {
     await store.updateCustomerTispSync(customerId, "skipped", null);
     tisp = { ok: true, skipped: true, reason: "dstv_only" };
@@ -2631,7 +3004,7 @@ async function syncIntegrationsOnCustomerUpdate(customerId, options = {}) {
     // Signup invoice / recurring on edit: reset DueDate from today (Net 7/30 or
     // next service due), not the stale snapshot.
     let dueForSync =
-      (billingReset
+      (billingReset && !useFormDueDate
         ? resolveTispDueDateForEditBilling({
             customer: ctx,
             createInitialInvoice,
@@ -2653,19 +3026,18 @@ async function syncIntegrationsOnCustomerUpdate(customerId, options = {}) {
     if (!dueForSync) {
       dueForSync = ctx.tisp_due_date || TISP_STANDARD_DUE_DATE;
     }
-    const previousDueDate =
-      integrationSnapshot.normalizeTispDueDateValue(
-        presence?.tispDueDate || ctx.tisp_due_date || null
-      ) || null;
-    nextDueDate =
-      integrationSnapshot.normalizeTispDueDateValue(dueForSync) ||
-      String(dueForSync || "").slice(0, 10) ||
-      null;
-    // Billing reset already computes recurring from today; only follow an
-    // explicit due-date edit so pause-shifted profiles stay put otherwise.
-    dueBasedRecurringStart = billingReset
-      ? null
-      : resolveRecurringStartForDueDateChange(previousDueDate, nextDueDate);
+    if (!useFormDueDate && !billingReset) {
+      // Due resolved from TISP / snapshot moved (e.g. renumber recovery).
+      // Pause-shifted profiles stay put when nothing changed.
+      nextDueDate =
+        integrationSnapshot.normalizeTispDueDateValue(dueForSync) ||
+        String(dueForSync || "").slice(0, 10) ||
+        null;
+      dueBasedRecurringStart = resolveRecurringStartForDueDateChange(
+        previousDueDate,
+        nextDueDate
+      );
+    }
     const alreadyOnTisp =
       Boolean(presence?.onTisp) || hasLocalTispAccountEvidence(tispCtx);
     await pushCustomerToTisp(tispCtx, {
@@ -2754,9 +3126,21 @@ async function syncIntegrationsOnCustomerUpdate(customerId, options = {}) {
       if (createInitialInvoice) {
         invoice = await createSignupInvoice(customer, contact, {
           disregardExistingInvoices,
-          // Explicit edit action: email via Zoho API with Invoice CC addresses.
-          forceEmail: true,
+          // Apartment renumber must stay silent — never email the customer.
+          // Other explicit edit actions may email via Zoho with Invoice CC addresses.
+          forceEmail: !apartmentChanged,
+          skipEmail: apartmentChanged,
         });
+      }
+
+      let invoiceReferences = null;
+      if (apartmentChanged && previousCustomerNumber && contact?.contact_id) {
+        const { renameZohoInvoiceReferences } = require("../services/customerZohoSync");
+        invoiceReferences = await renameZohoInvoiceReferences(
+          contact.contact_id,
+          previousCustomerNumber,
+          customer.customerNumber
+        );
       }
 
       if (createRecurringInvoice || updateZohoRecurring || apartmentChanged) {
@@ -2768,10 +3152,13 @@ async function syncIntegrationsOnCustomerUpdate(customerId, options = {}) {
         recurring = await ensureRecurringSubscription(customer, contact, {
           // Apply a start date on update only when due date changed or
           // billing was explicitly reset — apartment moves must not shift it.
+          // A chosen create/update deletes the current profile and creates one
+          // new profile. The start date is after today, from the due date.
           startDate:
             dueBasedRecurringStart ||
             (billingReset ? recurringWindow.startDate : undefined),
           previousCustomerNumber: previousCustomerNumber || undefined,
+          recreateFromDueDate: recurringFromDueDate,
         });
       } else if (dueBasedRecurringStart) {
         recurring = await syncRecurringStartToDueDate(
@@ -2782,7 +3169,13 @@ async function syncIntegrationsOnCustomerUpdate(customerId, options = {}) {
         );
       }
 
-      if (billingReset && !dstvOnly && tisp.ok && tisp.skipped !== true) {
+      if (
+        billingReset &&
+        !useFormDueDate &&
+        !dstvOnly &&
+        tisp.ok &&
+        tisp.skipped !== true
+      ) {
         const dueAfterBilling = resolveTispDueDateForEditBilling({
           customer,
           createInitialInvoice,
@@ -2855,16 +3248,24 @@ async function syncIntegrationsOnCustomerUpdate(customerId, options = {}) {
 
       zoho = {
         ok: true,
-        created: !wasOnZoho,
-        updated: wasOnZoho,
+        created: !wasOnZoho || contact._wasCreated === true,
+        updated: wasOnZoho && contact._wasCreated !== true,
         contactUpdated: true,
         contactId: String(contact.contact_id),
+        companyName: contact.company_name || customer.customerNumber || null,
+        companyNameUpdated: Boolean(apartmentChanged),
+        replacedInaccessibleContact:
+          contact._replacedInaccessibleContact === true,
         invoice,
         recurring,
+        invoiceReferences,
       };
     } catch (e) {
-      const message =
+      let message =
         e.response?.data?.message || e.message || "Zoho sync failed";
+      if (isZohoContactInaccessibleError(e)) {
+        message = `${message} The linked Zoho contact could not be opened, and a replacement contact could not be created.`;
+      }
       try {
         await store.updateCustomerZohoBillingStatus(
           customerId,
@@ -3241,6 +3642,10 @@ async function listCustomers(req, res, next) {
       premiseType,
       sortBy,
       sortDir,
+      popId,
+      planId,
+      paymentFrequency,
+      productId,
     } = req.query;
     const listFilters = {
       accountStatus: status,
@@ -3250,17 +3655,24 @@ async function listCustomers(req, res, next) {
       page,
       limit,
       categoryId: categoryId ? Number(categoryId) : undefined,
+      popId: popId ? Number(popId) : undefined,
+      planId: planId ? Number(planId) : undefined,
+      productId: productId ? Number(productId) : undefined,
+      paymentFrequency: ["monthly", "quarterly", "yearly", "custom"].includes(paymentFrequency)
+        ? paymentFrequency
+        : undefined,
       customerType,
       premiseType,
       sortBy,
       sortDir,
     };
-    applyPartnerCustomerListFilters(req, listFilters);
+    const partnerAccess = applyPartnerCustomerListFilters(req, listFilters);
     let result = await store.listCustomers(listFilters);
 
     // Explicit refresh button only — never block search on live TISP/Zoho.
     // Search uses POST /customers/refresh-batch in the background after results render.
-    if (refresh === "true") {
+    // Partners do not trigger live refresh (metrics-only access).
+    if (refresh === "true" && !partnerAccess.isPartner) {
       const active = result.data.filter((c) => c.status === "active");
       const toRefresh = active
         .filter((c) => syncCooldown.getRemainingMs(c.id) <= 0)
@@ -3306,7 +3718,10 @@ async function listCustomers(req, res, next) {
       }
     }
 
-    return res.json(result);
+    if (partnerAccess.isPartner) {
+      return res.json(toPartnerSafeCustomerList(result, partnerAccess));
+    }
+    return res.json(redactCustomerListDstvSerials(result, req));
   } catch (err) {
     return next(err);
   }
@@ -3340,6 +3755,9 @@ const CUSTOMER_EXPORT_COLUMNS = [
   { key: "email", label: "Email" },
   { key: "status", label: "Account" },
   { key: "createdAt", label: "Created" },
+  { key: "lastInvoiceDate", label: "Last invoice date" },
+  { key: "dueDate", label: "Due date" },
+  { key: "nextRecurringDate", label: "Next recurring invoice date" },
 ];
 
 const REQUIRED_CUSTOMER_EXPORT_KEYS = new Set([
@@ -3364,10 +3782,18 @@ function resolveCustomerExportColumns(columnsParam) {
   return CUSTOMER_EXPORT_COLUMNS.filter((col) => requested.has(col.key));
 }
 
+function exportCustomerName(row) {
+  if (isB2BCustomer(row)) {
+    const agency = String(row.agencyName || "").trim();
+    if (agency) return agency;
+  }
+  return row.fullName || "";
+}
+
 function mapCustomerExportRow(row) {
   return {
     customerNumber: row.customerNumber,
-    fullName: row.fullName,
+    fullName: exportCustomerName(row),
     customerType: row.customerType,
     premiseType: row.premiseType || "apartment",
     buildingName: row.buildingName,
@@ -3378,13 +3804,123 @@ function mapCustomerExportRow(row) {
     productName: row.productName,
     paymentFrequency: row.paymentFrequency,
     subscriptionStatus: row.subscriptionStatus,
-    dstvDecoderSerial: row.dstvDecoderSerial || "",
+    dstvDecoderSerial: [row.dstvDecoderSerial, ...(row.dstvExtraDecoderSerials || [])]
+      .map((serial) => String(serial || "").trim())
+      .filter(Boolean)
+      .join(", "),
     packagePrice: row.packagePrice,
     phone: row.phone,
     email: row.email || "",
     status: row.status,
     createdAt: row.createdAt,
+    lastInvoiceDate: formatDateOnly(row.lastInvoiceDate) || "",
+    dueDate: exportDueDateCell(row.tispDueDate),
+    nextRecurringDate: formatDateOnly(row.nextRecurringDate) || "",
   };
+}
+
+function exportDueDateCell(value) {
+  const normalized = integrationSnapshot.normalizeTispDueDateValue(value);
+  if (!normalized) return "";
+  return formatDateOnly(normalized) || normalized;
+}
+
+/** Active Zoho recurring profiles, matching isActiveRecurring. */
+const ACTIVE_RECURRING_INVOICE_SQL = `
+  LOWER(
+    COALESCE(
+      NULLIF(
+        CASE
+          WHEN LOWER(TRIM(COALESCE(status, ''))) IN ('', 'unknown') THEN ''
+          ELSE TRIM(status)
+        END,
+        ''
+      ),
+      NULLIF(JSON_UNQUOTE(JSON_EXTRACT(raw_json, '$.recurrence_status')), 'null'),
+      NULLIF(JSON_UNQUOTE(JSON_EXTRACT(raw_json, '$.status')), 'null'),
+      'active'
+    )
+  ) NOT IN ('stopped', 'expired', 'inactive')
+`;
+
+async function attachCustomerExportBillingDates(rows, columns) {
+  const keys = new Set(columns.map((col) => col.key));
+  const needLast = keys.has("lastInvoiceDate");
+  const needNext = keys.has("nextRecurringDate");
+  if (!needLast && !needNext) return rows;
+
+  const ids = [
+    ...new Set(
+      (rows || [])
+        .map((row) => Number(row?.id))
+        .filter((id) => Number.isFinite(id) && id > 0)
+    ),
+  ];
+  if (!ids.length) return rows;
+
+  const lastById = new Map();
+  const nextById = new Map();
+  const today = billingToday();
+  const chunkSize = 1000;
+
+  for (let offset = 0; offset < ids.length; offset += chunkSize) {
+    const chunk = ids.slice(offset, offset + chunkSize);
+    const placeholders = chunk.map(() => "?").join(",");
+    const jobs = [];
+
+    if (needLast) {
+      jobs.push(
+        query(
+          `SELECT customer_id, MAX(invoice_date) AS last_invoice_date
+           FROM zoho_customer_invoices
+           WHERE customer_id IN (${placeholders})
+             AND invoice_date IS NOT NULL
+             AND LOWER(TRIM(COALESCE(status, ''))) <> 'draft'
+             AND LOWER(TRIM(COALESCE(status, ''))) NOT LIKE '%void%'
+           GROUP BY customer_id`,
+          chunk
+        ).then((dateRows) => {
+          for (const dateRow of dateRows) {
+            lastById.set(Number(dateRow.customer_id), dateRow.last_invoice_date);
+          }
+        })
+      );
+    }
+
+    if (needNext) {
+      jobs.push(
+        query(
+          `SELECT customer_id,
+                  COALESCE(
+                    MIN(CASE WHEN next_invoice_date >= ? THEN next_invoice_date END),
+                    MAX(next_invoice_date)
+                  ) AS next_invoice_date
+           FROM zoho_recurring_invoices
+           WHERE customer_id IN (${placeholders})
+             AND next_invoice_date IS NOT NULL
+             AND ${ACTIVE_RECURRING_INVOICE_SQL}
+           GROUP BY customer_id`,
+          [today, ...chunk]
+        ).then((dateRows) => {
+          for (const dateRow of dateRows) {
+            nextById.set(Number(dateRow.customer_id), dateRow.next_invoice_date);
+          }
+        })
+      );
+    }
+
+    await Promise.all(jobs);
+  }
+
+  return rows.map((row) => ({
+    ...row,
+    ...(needLast
+      ? { lastInvoiceDate: lastById.get(Number(row.id)) || null }
+      : {}),
+    ...(needNext
+      ? { nextRecurringDate: nextById.get(Number(row.id)) || null }
+      : {}),
+  }));
 }
 
 function toCustomersCsv(rows, columns = CUSTOMER_EXPORT_COLUMNS) {
@@ -3422,6 +3958,7 @@ async function exportCustomers(req, res, next) {
       format,
       scope,
       columns,
+      productId,
     } = req.query;
 
     const exportScope = String(scope || "view").toLowerCase();
@@ -3444,6 +3981,7 @@ async function exportCustomers(req, res, next) {
       categoryId: categoryId ? Number(categoryId) : undefined,
       customerType,
       premiseType,
+      productId: productId ? Number(productId) : undefined,
       sortBy,
       sortDir,
       forExport: exportScope === "all",
@@ -3454,8 +3992,15 @@ async function exportCustomers(req, res, next) {
     const safeFormat = String(format || "csv").toLowerCase();
     const scopeSuffix =
       exportScope === "all" ? "all-records" : "current-view";
-    const exportColumns = resolveCustomerExportColumns(columns);
-    const report = await buildCustomersExportReport(result.data, exportColumns);
+    let exportColumns = resolveCustomerExportColumns(columns);
+    if (!canViewDstvSerial(req)) {
+      exportColumns = exportColumns.filter((col) => col.key !== "dstvDecoderSerial");
+    }
+    const exportRows = await attachCustomerExportBillingDates(
+      result.data,
+      exportColumns
+    );
+    const report = await buildCustomersExportReport(exportRows, exportColumns);
     return sendTableExport(
       res,
       report,
@@ -3562,7 +4107,8 @@ async function getCustomer(req, res, next) {
     if (hideCustomerOutsidePartnerScope(req, customer)) {
       return res.status(404).json({ error: "Customer not found" });
     }
-    if (req.query.refresh === "true" && customer.status === "active") {
+    const partnerAccess = resolvePartnerAccessFromReq(req);
+    if (req.query.refresh === "true" && customer.status === "active" && !partnerAccess.isPartner) {
       await refreshTispStatusWithCooldown(customer);
       customer = await store.getCustomerById(id);
     }
@@ -3572,15 +4118,28 @@ async function getCustomer(req, res, next) {
       pendingUpgradeStore.getActivePendingUpgrade(id),
     ]);
 
-    const restored = pauseStatusToRestore(customer, events);
-    if (restored) {
-      await store.updateCustomerSubscriptionStatus(id, restored);
-      customer = await store.getCustomerById(id);
+    if (!partnerAccess.isPartner) {
+      const restored = pauseStatusToRestore(customer, events);
+      if (restored) {
+        await store.updateCustomerSubscriptionStatus(id, restored);
+        customer = await store.getCustomerById(id);
+      }
     }
 
     const customerWithDue = await attachTispDueDate(customer);
+    if (partnerAccess.isPartner) {
+      return res.json({
+        customer: toPartnerSafeCustomer(customerWithDue, partnerAccess),
+        events: [],
+        pendingUpgrade: null,
+      });
+    }
 
-    return res.json({ customer: customerWithDue, events, pendingUpgrade });
+    return res.json({
+      customer: redactCustomerDstvSerials(customerWithDue, req),
+      events,
+      pendingUpgrade,
+    });
   } catch (err) {
     return next(err);
   }
@@ -3640,6 +4199,27 @@ async function createCustomer(req, res, next) {
     }
 
     const paymentAlreadyMade = body.paymentAlreadyMade === true;
+    // Intake of a customer who already exists outside this system. Must be
+    // read from the body — an undeclared identifier throws before the contact
+    // is created. They are created on TISP and Zoho, not emailed, and not
+    // sent an onboarding invoice. Recurring billing uses nextPaymentDueDate.
+    const existingCustomer = body.existingCustomer === true;
+    let nextPaymentDueDate = null;
+    if (existingCustomer) {
+      if (paymentAlreadyMade || body.trialPeriod === true) {
+        return res.status(400).json({
+          error:
+            "Existing customers are not emailed and are not sent an onboarding invoice. Enter the next payment due date.",
+        });
+      }
+      const parsedDue = parseNextPaymentDueDate(
+        body.nextPaymentDueDate || body.serviceDueDate
+      );
+      if (!parsedDue.ok) {
+        return res.status(400).json({ error: parsedDue.error });
+      }
+      nextPaymentDueDate = parsedDue.date;
+    }
     const paymentMethod = String(body.paymentMethod || "")
       .trim()
       .toLowerCase();
@@ -3650,6 +4230,7 @@ async function createCustomer(req, res, next) {
     const bankReference = String(body.bankReference || "").trim();
     const paymentCoversInternet = body.paymentCoversInternet === true;
     const paymentCoversDecoder = body.paymentCoversDecoder === true;
+    let paymentDate = null;
 
     if (paymentAlreadyMade) {
       if (String(body.customerType).toUpperCase() !== "C2B") {
@@ -3677,6 +4258,13 @@ async function createCustomer(req, res, next) {
           error: "Enter the Paystack / Zoho payment REFERENCE#",
         });
       }
+      const parsedPaymentDate = parsePaymentMadeOn(
+        body.paymentDate || body.paymentMadeOn
+      );
+      if (!parsedPaymentDate.ok) {
+        return res.status(400).json({ error: parsedPaymentDate.error });
+      }
+      paymentDate = parsedPaymentDate.date;
 
       // Always check the selected package before create.
       const productId = Number(body.productId);
@@ -3763,7 +4351,8 @@ async function createCustomer(req, res, next) {
     try {
       if (
         String(body.customerType).toUpperCase() === "C2B" &&
-        body.trialPeriod !== true
+        body.trialPeriod !== true &&
+        !existingCustomer
       ) {
         const { attachCampaignOnOnboard } = require("../services/referralRewardService");
         campaignAttach = await attachCampaignOnOnboard(created.customerId, {
@@ -3803,25 +4392,32 @@ async function createCustomer(req, res, next) {
       console.warn("installation schedule on signup failed:", e.message);
     }
 
-    // TISP BillingCycle stays Monthly.
     // Signup due-date policy:
     // - Trial: due at trial end.
-    // - Prior payment made / C2B unpaid: due = today + 7 days (Net 7).
+    // - Prior payment covering the package: due = payment date + selected frequency.
+    // - Prior payment that does not cover the package: due = today + 7 days (Net 7).
+    // - C2B unpaid: due = today + 7 days (Net 7).
     // - B2B unpaid: due = today + 30 days (Net 30).
     //   Initial sync uses "today" as the invoice anchor; after Zoho creates the
     //   signup invoice we re-assert from the real invoice date when available.
-    // Recurring start (non-trial): 7 days before next service due
-    // (signup + payment frequency). e.g. created 14 Aug monthly → due 14 Sep → starts 7 Sep.
+    // Recurring start (non-trial): 7 days before next service due.
+    // Already paid monthly on 13 Oct → due 13 Nov → recurring starts 6 Nov.
     const paymentAnchor = new Date();
     let serviceDueDate;
     if (body.trialPeriod) {
       serviceDueDate = computeTrialEndDate(paymentAnchor);
+    } else if (existingCustomer) {
+      serviceDueDate = nextPaymentDueDate;
     } else if (paymentAlreadyMade) {
-      serviceDueDate = moment
-        .tz(DEFAULT_TZ)
-        .startOf("day")
-        .add(7, "days")
-        .format("YYYY-MM-DD");
+      serviceDueDate =
+        resolveAdvancePaymentDueDate({
+          paymentDate,
+          paymentFrequency: body.paymentFrequency,
+          customPeriodDays:
+            body.paymentFrequency === "custom" ? body.customPeriodDays : null,
+          coversPackage: paymentCoversInternet === true,
+        }) ||
+        moment.tz(DEFAULT_TZ).startOf("day").add(7, "days").format("YYYY-MM-DD");
     } else {
       serviceDueDate = computeInvoiceDueDate(
         { customerType: body.customerType || "C2B" },
@@ -3849,8 +4445,8 @@ async function createCustomer(req, res, next) {
         String(body.customerType).toUpperCase() === "C2B" &&
         body.trialPeriod !== true;
       // DSTV Only has no TISP account. New customers get a Zoho contact and
-      // signup invoice. Existing customers are matched in Zoho first and are
-      // not sent an onboarding invoice.
+      // signup invoice. Existing customers are created or linked in Zoho,
+      // are not emailed, and get a recurring invoice from the next due date.
       zoho = await onboardNewCustomerBilling(created.customerId, {
         forceBilling: existingCustomer
           ? false
@@ -3863,6 +4459,7 @@ async function createCustomer(req, res, next) {
         thoroughMatch: existingCustomer,
         replaceFormerTenant: !existingCustomer,
         paymentAlreadyMade,
+        paymentDate: paymentAlreadyMade ? paymentDate : undefined,
         paymentMethod: paymentAlreadyMade ? paymentMethod : undefined,
         mpesaCode:
           paymentAlreadyMade && paymentMethod === "mpesa" ? mpesaCode : undefined,
@@ -3925,41 +4522,87 @@ async function createCustomer(req, res, next) {
       zoho = { ok: false, error: e.message || "Zoho billing setup failed" };
     }
 
-    let welcomeEmail = { ok: false, skipped: true };
+    let iptv = { ok: true, skipped: true, reason: "not_apartonet" };
     try {
-      const { sendCustomerWelcomeEmail } = require("../services/customerWelcomeEmail");
-      const welcomeCustomer = await store.getCustomerById(created.customerId);
-      welcomeEmail = await sendCustomerWelcomeEmail(welcomeCustomer, {
-        createdBy: req.user?.id || null,
-        extraVars: emailVarsFromInstallation(installation),
-      });
+      iptv = await syncNewCustomerToMediaServer(created.customerId);
+      if (!iptv.ok && !iptv.skipped) {
+        console.warn(
+          `media server create on signup failed for ${created.customerNumber}:`,
+          iptv.error
+        );
+      }
     } catch (e) {
-      welcomeEmail = {
+      iptv = {
         ok: false,
-        error: e.message || "Welcome email failed",
+        skipped: false,
+        error: e.message || "Media server create failed",
       };
-      console.warn("welcome email on signup failed:", e.message);
+      console.warn(
+        `media server create on signup failed for ${created.customerNumber}:`,
+        e.message
+      );
+    }
+
+    let welcomeEmail = {
+      ok: true,
+      skipped: true,
+      reason: existingCustomer ? "existing_customer" : undefined,
+    };
+    if (!existingCustomer) {
+      try {
+        const { sendCustomerWelcomeEmail } = require("../services/customerWelcomeEmail");
+        const welcomeCustomer = await store.getCustomerById(created.customerId);
+        welcomeEmail = await sendCustomerWelcomeEmail(welcomeCustomer, {
+          createdBy: req.user?.id || null,
+          extraVars: emailVarsFromInstallation(installation),
+        });
+      } catch (e) {
+        welcomeEmail = {
+          ok: false,
+          error: e.message || "Welcome email failed",
+        };
+        console.warn("welcome email on signup failed:", e.message);
+      }
     }
 
     try {
+      const iptvFailed = iptv && iptv.ok === false && !iptv.skipped;
       await logActivity({
         eventType: tispError
           ? "customer_created_tisp_failed"
           : zoho.ok
-            ? "customer_created"
+            ? iptvFailed
+              ? "customer_created_iptv_failed"
+              : "customer_created"
             : "customer_created_zoho_failed",
         title: tispError
           ? "Customer created (TISP sync failed)"
           : zoho.ok
-            ? "New customer registered"
+            ? iptvFailed
+              ? "Customer created (media server failed)"
+              : existingCustomer
+                ? "Existing customer added"
+                : "New customer registered"
             : "Customer created (Zoho billing failed)",
         message: tispError
           ? `${created.customerNumber}: ${tispError}`
           : zoho.error
             ? `${created.customerNumber}: ${zoho.error}`
-            : `${created.customerName} (${created.customerNumber})`,
-        source: tispError ? "tisp" : zoho.ok ? "admin" : "zoho",
-        status: tispError || !zoho.ok ? "failed" : "success",
+            : iptvFailed
+              ? `${created.customerNumber}: ${iptv.error}`
+              : iptv?.skipped
+                ? `${created.customerName} (${created.customerNumber})`
+                : `${created.customerName} (${created.customerNumber})${
+                    iptv?.iptvUserId ? ` · IPTV ${iptv.iptvUserId}` : ""
+                  }`,
+        source: tispError
+          ? "tisp"
+          : zoho.ok
+            ? iptvFailed
+              ? "iptv"
+              : "admin"
+            : "zoho",
+        status: tispError || !zoho.ok || iptvFailed ? "failed" : "success",
         customerRef: created.customerNumber,
       });
     } catch (logErr) {
@@ -3989,6 +4632,7 @@ async function createCustomer(req, res, next) {
             trial: zoho.trial || null,
           }
         : { ok: false, error: zoho.error },
+      iptv,
       campaign: campaignAttach?.attached
         ? {
             attached: true,
@@ -4051,12 +4695,11 @@ async function resolveCustomerDueDateFromTisp(customerRow, billingContext) {
     const snap = await integrationSnapshot.getTispSnapshot(customerRow.id);
     if (snap) {
       dueDate = integrationSnapshot.dueDateFromTispSnapshotRow(snap);
-      if (snap.subscription_status) {
-        subscriptionStatus = subscriptionStatusAfterTispRefresh(
-          customerRow.subscriptionStatus,
-          snap.subscription_status
-        );
-      }
+      subscriptionStatus = subscriptionStatusAfterTispRefresh(
+        customerRow.subscriptionStatus,
+        snap.subscription_status || customerRow.subscriptionStatus,
+        { dueDate }
+      );
     }
   } catch {
     /* ignore snapshot read errors */
@@ -4077,7 +4720,8 @@ async function resolveCustomerDueDateFromTisp(customerRow, billingContext) {
     const tispStatus = tisp?.status ?? tisp?.Status ?? null;
     subscriptionStatus = subscriptionStatusAfterTispRefresh(
       customerRow.subscriptionStatus,
-      tispStatus
+      tispStatus,
+      { dueDate }
     );
     if (subscriptionStatus !== customerRow.subscriptionStatus) {
       await store.updateCustomerSubscriptionStatus(customerRow.id, subscriptionStatus);
@@ -4087,7 +4731,8 @@ async function resolveCustomerDueDateFromTisp(customerRow, billingContext) {
       const snapshotPayload = { ...tisp };
       if (
         subscriptionStatus === "Paused" ||
-        subscriptionStatus === INDEFINITE_PAUSE_STATUS
+        subscriptionStatus === INDEFINITE_PAUSE_STATUS ||
+        subscriptionStatus === "Suspended"
       ) {
         snapshotPayload.status = subscriptionStatus;
         snapshotPayload.Status = subscriptionStatus;
@@ -4446,14 +5091,8 @@ async function createUpgradeInvoice(customer, quote) {
     customer,
   });
 
-  if (isB2BCustomer(customer) && customer.agencyId) {
-    try {
-      const { refreshAgencyRecurring } = require("../services/agencyZohoBilling");
-      await refreshAgencyRecurring(customer.agencyId);
-    } catch (e) {
-      console.warn("agency recurring refresh after upgrade invoice failed:", e.message);
-    }
-  }
+  // Agency/C2B recurring is refreshed after the local package change in
+  // upgradePackage — not here, while the customer still has the old product.
 
   return {
     invoiceId: invoice?.invoice_id ? String(invoice.invoice_id) : null,
@@ -4539,6 +5178,140 @@ async function createDowngradeCreditNote(customer, quote) {
   };
 }
 
+/**
+ * After a local package change: refresh C2B Zoho recurring, or B2B agency recurring.
+ */
+async function syncRecurringAfterPackageChange(customerId, ctx, logLabel = "package change") {
+  let zoho = await runZohoSyncForCustomer(customerId, { syncRecurring: true });
+  if (isB2BCustomer({ customerType: ctx.customer_type }) && ctx.agency_id) {
+    try {
+      const { refreshAgencyRecurring } = require("../services/agencyZohoBilling");
+      const agencyZoho = await refreshAgencyRecurring(ctx.agency_id);
+      zoho = {
+        ok: agencyZoho?.ok !== false,
+        agencyRecurringRefreshed: true,
+        ...(agencyZoho?.error ? { error: agencyZoho.error } : {}),
+      };
+    } catch (e) {
+      zoho = { ok: false, error: e.message || "Agency recurring refresh failed" };
+      console.warn(
+        `agency recurring refresh after ${logLabel} failed for ${ctx.customer_number}:`,
+        e.message
+      );
+    }
+  }
+  return zoho;
+}
+
+/**
+ * Apply a quoted package upgrade locally and push TISP / Zoho recurring / IPTV.
+ * Used for no-top-up upgrades and for invoice upgrades (applied as soon as the
+ * difference invoice is created). STK upgrades still wait for payment.
+ */
+async function applyQuotedPackageUpgrade({
+  customerId,
+  productId,
+  paymentFrequency,
+  customPeriodDays,
+  current,
+  newProduct,
+  createdBy = null,
+  payment = null,
+}) {
+  if (paymentFrequency) {
+    await store.updateCustomerBillingCycle(
+      customerId,
+      paymentFrequency,
+      customPeriodDays
+    );
+  }
+
+  const beforeCategoryCode = current.category_code || null;
+  const { newProduct: product } = await store.changeCustomerProduct(
+    customerId,
+    Number(productId),
+    "upgrade"
+  );
+
+  const ctx = await store.getCustomerContext(customerId);
+  let tispError = null;
+  try {
+    await pushCustomerToTisp(ctx, { skipCooldown: true });
+  } catch (e) {
+    tispError = e.message;
+  }
+
+  const zoho = await syncRecurringAfterPackageChange(customerId, ctx, "upgrade");
+
+  const iptv = await syncCustomerMediaServerForPackageChange(customerId, {
+    beforeCategoryCode,
+  });
+  if (!iptv.ok && !iptv.skipped) {
+    console.warn(
+      `media server sync after upgrade failed for ${current.customer_number}:`,
+      iptv.error
+    );
+  }
+
+  const customer = await store.getCustomerById(customerId);
+  const invoiceSuffix =
+    payment?.method === "invoice" && payment?.invoiceNumber
+      ? ` · invoice ${payment.invoiceNumber}`
+      : payment?.method === "invoice" && payment?.invoiceId
+        ? ` · invoice created`
+        : "";
+
+  try {
+    await logActivity({
+      eventType: "customer_upgraded",
+      title: "Upgrade package",
+      message: `${customer?.customerNumber}: ${current.product_mbps} → ${newProduct.mbps} Mbps${invoiceSuffix}`,
+      source: payment?.method === "invoice" ? "zoho" : "tisp",
+      status: tispError || (zoho && zoho.ok === false) ? "failed" : "success",
+      customerRef: customer?.customerNumber,
+      amount: payment?.total != null ? Number(payment.total) : undefined,
+      referenceId: payment?.invoiceId || null,
+      metadata: {
+        changes: [
+          {
+            field: "package",
+            label: "Package",
+            from: `${current.product_name || current.product_mbps} (${current.product_mbps} Mbps)`,
+            to: `${newProduct.name || newProduct.mbps} (${newProduct.mbps} Mbps)`,
+          },
+        ],
+      },
+    });
+  } catch (logErr) {
+    console.error("activity log (upgrade) failed:", logErr.message);
+  }
+
+  try {
+    const { sendCustomerLifecycleEmail } = require("../services/customerWelcomeEmail");
+    await sendCustomerLifecycleEmail("upgrade", customer, {
+      createdBy,
+      extraVars: {
+        previousProductName: current.product_name || "",
+        previousMbps: current.product_mbps,
+        productName: newProduct.name || customer?.productName,
+        productMbps: newProduct.mbps,
+        packagePrice: customer?.packagePrice,
+        paymentFrequency: customer?.paymentFrequency,
+      },
+    });
+  } catch (e) {
+    console.warn("upgrade email failed:", e.message);
+  }
+
+  return {
+    customer,
+    product,
+    tisp: tispError ? { ok: false, error: tispError } : { ok: true },
+    zoho,
+    iptv,
+  };
+}
+
 async function upgradePackage(req, res, next) {
   try {
     const { productId, paymentMethod, paymentFrequency, customPeriodDays } =
@@ -4577,7 +5350,6 @@ async function upgradePackage(req, res, next) {
 
     const { quote, current, newProduct, customerRow } = built;
     let payment = null;
-    let pendingUpgrade = null;
 
     if (quote.paymentRequired) {
       const method = paymentMethod || quote.recommendedPaymentMethod;
@@ -4589,46 +5361,15 @@ async function upgradePackage(req, res, next) {
         });
       }
 
-      if (method === "invoice") {
-        let invoiceDetails;
-        try {
-          invoiceDetails = await createUpgradeInvoice(customerRow, quote);
-        } catch (e) {
-          return res.status(400).json({ error: e.message, quote });
-        }
-
-        payment = { method: "invoice", ...invoiceDetails };
-        pendingUpgrade = await pendingUpgradeStore.createPendingUpgrade({
-          customerId,
-          targetProductId: Number(productId),
-          paymentMethod: "invoice",
-          topUpAmount: quote.topUpAmount,
-          quote,
-          zohoInvoiceId: payment.invoiceId,
-          zohoInvoiceNumber: payment.invoiceNumber,
-        });
-
-        try {
-          await logActivity({
-            eventType: "zoho_invoice_created",
-            title: "Upgrade invoice created",
-            message: `${customerRow.customerNumber}: ${formatCurrency(quote.topUpAmount)} for ${quote.currentMbps} → ${quote.newMbps} Mbps — awaiting payment`,
-            source: "zoho",
-            status: "pending",
-            customerRef: customerRow.customerNumber,
-            referenceId: payment.invoiceId,
-          });
-        } catch (logErr) {
-          console.error("activity log (upgrade invoice) failed:", logErr.message);
-        }
-      } else if (method === "stk") {
+      // STK still waits for M-Pesa confirmation before changing the package.
+      if (method === "stk") {
         if (!customerRow.phone) {
           return res
             .status(400)
             .json({ error: "Customer phone number is required for STK push", quote });
         }
 
-        pendingUpgrade = await pendingUpgradeStore.createPendingUpgrade({
+        let pendingUpgrade = await pendingUpgradeStore.createPendingUpgrade({
           customerId,
           targetProductId: Number(productId),
           paymentMethod: "stk",
@@ -4664,109 +5405,81 @@ async function upgradePackage(req, res, next) {
           amount: quote.topUpAmount,
           phone: customerRow.phone,
         };
+
+        try {
+          await logActivity({
+            eventType: "upgrade_payment_pending",
+            title: "Upgrade awaiting payment",
+            message: `${customerRow.customerNumber}: ${quote.currentMbps} → ${quote.newMbps} Mbps · ${formatCurrency(quote.topUpAmount)} via stk`,
+            source: "mpesa",
+            status: "pending",
+            customerRef: customerRow.customerNumber,
+            amount: quote.topUpAmount,
+            referenceId: payment.checkoutRequestId || null,
+          });
+        } catch (logErr) {
+          console.error("activity log (upgrade pending) failed:", logErr.message);
+        }
+
+        const customer = await store.getCustomerById(customerId);
+        return res.json({
+          ok: true,
+          pending: true,
+          customer,
+          quote,
+          payment,
+          pendingUpgrade,
+        });
       }
+
+      // Invoice: create the difference invoice, then upgrade immediately
+      // (same pattern as downgrade + credit note).
+      let invoiceDetails;
+      try {
+        invoiceDetails = await createUpgradeInvoice(customerRow, quote);
+      } catch (e) {
+        return res.status(400).json({ error: e.message, quote });
+      }
+
+      payment = { method: "invoice", ...invoiceDetails };
 
       try {
         await logActivity({
-          eventType: "upgrade_payment_pending",
-          title: "Upgrade awaiting payment",
-          message: `${customerRow.customerNumber}: ${quote.currentMbps} → ${quote.newMbps} Mbps · ${formatCurrency(quote.topUpAmount)} via ${payment?.method}`,
-          source: payment?.method === "invoice" ? "zoho" : "mpesa",
-          status: "pending",
+          eventType: "zoho_invoice_created",
+          title: "Upgrade invoice created",
+          message: `${customerRow.customerNumber}: ${formatCurrency(quote.topUpAmount)} for ${quote.currentMbps} → ${quote.newMbps} Mbps — package applied`,
+          source: "zoho",
+          status: "success",
           customerRef: customerRow.customerNumber,
           amount: quote.topUpAmount,
-          referenceId:
-            payment?.invoiceId || payment?.checkoutRequestId || null,
+          referenceId: payment.invoiceId,
         });
       } catch (logErr) {
-        console.error("activity log (upgrade pending) failed:", logErr.message);
+        console.error("activity log (upgrade invoice) failed:", logErr.message);
       }
-
-      const customer = await store.getCustomerById(customerId);
-      return res.json({
-        ok: true,
-        pending: true,
-        customer,
-        quote,
-        payment,
-        pendingUpgrade,
-      });
     }
 
-    if (paymentFrequency) {
-      await store.updateCustomerBillingCycle(
-        customerId,
-        paymentFrequency,
-        customPeriodDays
-      );
-    }
-
-    const { newProduct: product } = await store.changeCustomerProduct(
+    const applied = await applyQuotedPackageUpgrade({
       customerId,
-      Number(productId),
-      "upgrade"
-    );
-
-    const ctx = await store.getCustomerContext(customerId);
-    let tispError = null;
-    try {
-      await pushCustomerToTisp(ctx, { skipCooldown: true });
-    } catch (e) {
-      tispError = e.message;
-    }
-    const zoho = await runZohoSyncForCustomer(customerId);
-
-    const customer = await store.getCustomerById(customerId);
-
-    try {
-      await logActivity({
-        eventType: "customer_upgraded",
-        title: "Upgrade package",
-        message: `${customer?.customerNumber}: ${current.product_mbps} → ${newProduct.mbps} Mbps`,
-        source: "tisp",
-        status: tispError ? "failed" : "success",
-        customerRef: customer?.customerNumber,
-        metadata: {
-          changes: [
-            {
-              field: "package",
-              label: "Package",
-              from: `${current.product_name || current.product_mbps} (${current.product_mbps} Mbps)`,
-              to: `${newProduct.name || newProduct.mbps} (${newProduct.mbps} Mbps)`,
-            },
-          ],
-        },
-      });
-    } catch (logErr) {
-      console.error("activity log (upgrade) failed:", logErr.message);
-    }
-
-    try {
-      const { sendCustomerLifecycleEmail } = require("../services/customerWelcomeEmail");
-      await sendCustomerLifecycleEmail("upgrade", customer, {
-        createdBy: req.user?.id || null,
-        extraVars: {
-          previousProductName: current.product_name || "",
-          previousMbps: current.product_mbps,
-          productName: newProduct.name || customer?.productName,
-          productMbps: newProduct.mbps,
-          packagePrice: customer?.packagePrice,
-          paymentFrequency: customer?.paymentFrequency,
-        },
-      });
-    } catch (e) {
-      console.warn("upgrade email failed:", e.message);
-    }
+      productId: Number(productId),
+      paymentFrequency,
+      customPeriodDays,
+      current,
+      newProduct,
+      createdBy: req.user?.id || null,
+      payment,
+    });
 
     return res.json({
       ok: true,
       pending: false,
-      customer,
-      product,
+      customer: applied.customer,
+      product: applied.product,
       quote,
       payment,
-      tisp: tispError ? { ok: false, error: tispError } : { ok: true },
-      zoho,
+      tisp: applied.tisp,
+      zoho: applied.zoho,
+      iptv: applied.iptv,
     });
   } catch (err) {
     if (err.message) return res.status(400).json({ error: err.message });
@@ -4817,12 +5530,15 @@ async function downgradePackage(req, res, next) {
       );
     }
 
+    const beforeCategoryCode = current.category_code || null;
     const { newProduct: product } = await store.changeCustomerProduct(
       customerId,
       Number(productId),
       "downgrade"
     );
 
+    // Credit note for unused period value, then sync recurring (same pattern as
+    // upgrade: settlement document + immediate package/recurring update).
     let creditNote = null;
     let creditNoteError = null;
     if ((quote.creditAmount || 0) > 0) {
@@ -4841,7 +5557,20 @@ async function downgradePackage(req, res, next) {
     } catch (e) {
       tispError = e.message;
     }
-    const zoho = await runZohoSyncForCustomer(customerId);
+    const zoho = await syncRecurringAfterPackageChange(
+      customerId,
+      ctx,
+      "downgrade"
+    );
+    const iptv = await syncCustomerMediaServerForPackageChange(customerId, {
+      beforeCategoryCode,
+    });
+    if (!iptv.ok && !iptv.skipped) {
+      console.warn(
+        `media server sync after downgrade failed for ${current.customer_number}:`,
+        iptv.error
+      );
+    }
 
     const customer = await store.getCustomerById(Number(req.params.id));
 
@@ -4859,7 +5588,10 @@ async function downgradePackage(req, res, next) {
               : ""
         }`,
         source: creditNote ? "zoho" : "tisp",
-        status: tispError || creditNoteError ? "failed" : "success",
+        status:
+          tispError || creditNoteError || (zoho && zoho.ok === false)
+            ? "failed"
+            : "success",
         customerRef: customer?.customerNumber,
         amount: (quote.creditAmount || 0) > 0 ? quote.creditAmount : undefined,
         referenceId: creditNote?.creditNoteId || null,
@@ -4883,7 +5615,7 @@ async function downgradePackage(req, res, next) {
         await logActivity({
           eventType: "zoho_credit_note_created",
           title: "Downgrade credit note created",
-          message: `${customer?.customerNumber}: ${formatCurrency(quote.creditAmount)} credit for ${quote.currentMbps} → ${quote.newMbps} Mbps`,
+          message: `${customer?.customerNumber}: ${formatCurrency(quote.creditAmount)} credit for ${quote.currentMbps} → ${quote.newMbps} Mbps — package applied`,
           source: "zoho",
           status: "success",
           customerRef: customer?.customerNumber,
@@ -4921,6 +5653,7 @@ async function downgradePackage(req, res, next) {
       creditNoteError: creditNoteError || undefined,
       tisp: tispError ? { ok: false, error: tispError } : { ok: true },
       zoho,
+      iptv,
     });
   } catch (err) {
     if (err.message) return res.status(400).json({ error: err.message });
@@ -5040,6 +5773,44 @@ async function changePaymentFrequency(req, res, next) {
   }
 }
 
+function apartmentMoveAuditChanges(previousNumber, nextNumber, tisp, zoho) {
+  const { appendIntegrationMoveChanges } = require("../lib/activityChanges");
+  const changes = [];
+  const zohoSkipped = zoho?.skipped === true;
+  const zohoFailed = zoho?.ok === false;
+  const companyApplied = zohoSkipped
+    ? null
+    : zohoFailed
+      ? false
+      : Boolean(
+          zoho?.companyNameUpdated ||
+            String(zoho?.companyName || "")
+              .trim()
+              .toUpperCase() ===
+              String(nextNumber || "")
+                .trim()
+                .toUpperCase()
+        );
+  const recurringApplied = zohoSkipped
+    ? null
+    : zohoFailed
+      ? false
+      : Boolean(
+          zoho?.recurring?.updated ||
+            zoho?.recurring?.created ||
+            zoho?.recurring?.renameOnly
+        );
+  appendIntegrationMoveChanges(changes, {
+    previousNumber,
+    nextNumber,
+    tispApplied: tisp?.skipped ? null : tisp?.ok === false ? false : true,
+    zohoCompanyApplied: companyApplied,
+    zohoRecurringApplied: recurringApplied,
+    invoicesUpdated: zoho?.invoiceReferences?.updated || 0,
+  });
+  return changes;
+}
+
 async function switchApartment(req, res, next) {
   try {
     const { apartmentNumber, ipAddress } = req.body || {};
@@ -5083,13 +5854,24 @@ async function switchApartment(req, res, next) {
 
       await pushCustomerToTisp(result.customer, {
         previousCustomerNumber: result.previousCustomerNumber,
-        // Prefer old account number for PPPoE release; live TISP read still wins.
-        previousApartmentNumber: result.previousCustomerNumber || result.oldApartment,
+        // Unit number (STATIC PPPoE username). Live TISP PPPoE still wins.
+        previousApartmentNumber: result.oldApartment,
+        ipAddress: result.ipAddress || result.customer?.ip_address || undefined,
         dueDate: preservedDueDate || undefined,
+        skipCooldown: true,
       });
       await store.updateCustomerTispSync(Number(req.params.id), "synced", null);
     } catch (e) {
       tispError = e.message;
+      try {
+        await store.updateCustomerTispSync(
+          Number(req.params.id),
+          "failed",
+          tispError
+        );
+      } catch {
+        /* keep the move; surface the TISP error on the response */
+      }
     }
 
     // ONU port is apartment-specific — clear so pause/disconnect cannot hit the old ONU.
@@ -5149,15 +5931,21 @@ async function switchApartment(req, res, next) {
           );
 
     try {
-      const zohoBits = [];
-      if (zoho?.skipped) zohoBits.push(`zoho skipped (${zoho.reason || "n/a"})`);
-      else if (zoho?.ok === false) zohoBits.push(`zoho failed: ${zoho.error || "unknown"}`);
+      const syncBits = [];
+      if (tispError) syncBits.push(`TISP not updated: ${tispError}`);
+      else syncBits.push("TISP account moved");
+      if (zoho?.skipped) syncBits.push(`zoho skipped (${zoho.reason || "n/a"})`);
+      else if (zoho?.ok === false) syncBits.push(`zoho failed: ${zoho.error || "unknown"}`);
       else {
-        if (zohoCompanyOk) zohoBits.push("Zoho company → new number");
+        if (zohoCompanyOk) syncBits.push("Zoho company → new number");
         if (zoho?.recurring?.updated || zoho?.recurring?.renameOnly) {
-          zohoBits.push("recurring renamed");
+          syncBits.push("recurring renamed");
         } else if (zoho?.recurring?.created) {
-          zohoBits.push("recurring created");
+          syncBits.push("recurring created");
+        }
+        const renamedInvoices = Number(zoho?.invoiceReferences?.updated || 0);
+        if (renamedInvoices > 0) {
+          syncBits.push(`Zoho invoice reference → new number (${renamedInvoices})`);
         }
       }
       await logActivity({
@@ -5166,7 +5954,7 @@ async function switchApartment(req, res, next) {
         message: `${customer?.customerNumber}: ${result.oldApartment} → ${result.newApartment}${
           result.ipAddress ? ` · IP ${result.ipAddress}` : ""
         }${oltCleared ? " · OLT ONU mapping cleared" : ""}${
-          zohoBits.length ? ` · ${zohoBits.join(", ")}` : ""
+          syncBits.length ? ` · ${syncBits.join(", ")}` : ""
         }`,
         source: "tisp",
         status: tispError || zoho?.ok === false ? "failed" : "success",
@@ -5203,6 +5991,12 @@ async function switchApartment(req, res, next) {
                   },
                 ]
               : []),
+            ...apartmentMoveAuditChanges(
+              result.previousCustomerNumber,
+              customer?.customerNumber,
+              tispError ? { ok: false, error: tispError } : { ok: true },
+              zoho
+            ),
           ],
         },
       });
@@ -5251,39 +6045,79 @@ async function switchApartment(req, res, next) {
   }
 }
 
-async function stopZohoRecurringForCustomer(contactId, customerNumber) {
-  if (!contactId || !customerNumber) return { stopped: 0 };
-  const list = await getRecurringInvoices_JS({
-    customer_id: contactId,
-    per_page: 50,
-  });
-  const ref = String(customerNumber).trim().toUpperCase();
-  const matches = (list || []).filter((row) => {
-    const status = String(row.status || row.recurrence_status || "").toLowerCase();
-    if (["stopped", "expired", "inactive"].includes(status)) return false;
-    const rowRef = String(row.reference_number || row.recurrence_name || "")
-      .trim()
-      .toUpperCase();
-    return rowRef === ref || rowRef.includes(ref);
-  });
+async function stopZohoRecurringForCustomer(contactId, customerNumber, extraIds = []) {
+  if (!contactId || !customerNumber) {
+    return { stopped: 0, matched: 0, failed: 0, recurringIds: [] };
+  }
+  const { selectRecurringProfilesToStop, recurringProfileId, isActiveRecurring } = require("../utils/zohoRecurrence");
+  let list;
+  try {
+    list = await getRecurringInvoices_JS({
+      customer_id: contactId,
+      per_page: 200,
+      filter_by: "Status.All",
+      throwOnError: true,
+    });
+  } catch (e) {
+    return {
+      stopped: 0,
+      matched: 0,
+      failed: 1,
+      recurringIds: [],
+      error: e.message || "Failed to list recurring invoices",
+    };
+  }
+
+  const matches = selectRecurringProfilesToStop(list || [], contactId, customerNumber);
+  const ids = [];
+  const seen = new Set();
+  for (const row of matches) {
+    const id = recurringProfileId(row);
+    if (!id || seen.has(id) || !isActiveRecurring(row)) continue;
+    seen.add(id);
+    ids.push(id);
+  }
+  for (const raw of extraIds || []) {
+    const id = String(raw || "").trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    ids.push(id);
+  }
 
   let stopped = 0;
+  let failed = 0;
   const recurringIds = [];
-  for (const row of matches) {
-    const id = row.recurring_invoice_id || row.recurringinvoice_id;
-    if (!id) continue;
+  const errors = [];
+  for (const id of ids) {
     try {
-      await stopRecurringInvoice_JS(String(id));
+      await stopRecurringInvoice_JS(id);
       stopped += 1;
-      recurringIds.push(String(id));
+      recurringIds.push(id);
     } catch (e) {
-      console.warn(
-        `stop recurring ${id} for ${customerNumber} failed:`,
-        e.message
-      );
+      const message = String(e?.response?.data?.message || e?.message || "");
+      const lower = message.toLowerCase();
+      if (
+        lower.includes("already stopped") ||
+        lower.includes("already been stopped") ||
+        lower.includes("is stopped") ||
+        (lower.includes("already") && lower.includes("stop"))
+      ) {
+        stopped += 1;
+        recurringIds.push(id);
+        continue;
+      }
+      failed += 1;
+      errors.push(message || `stop recurring ${id} failed`);
+      console.warn(`stop recurring ${id} for ${customerNumber} failed:`, message);
     }
   }
-  return { stopped, matched: matches.length, recurringIds };
+  return {
+    stopped,
+    matched: ids.length,
+    failed,
+    recurringIds,
+    error: errors[0] || null,
+  };
 }
 
 /**
@@ -5390,6 +6224,21 @@ function zohoVoidActivityBits(zoho) {
       : null,
     voidFailed > 0 ? `Zoho void failed ${voidFailed}` : null,
   ];
+}
+
+function pickupActivityBits(pickup) {
+  if (!pickup) return [];
+  if (pickup.dueDate && !pickup.error) {
+    const gear = Array.isArray(pickup.items) && pickup.items.length
+      ? pickup.items.join(" and ")
+      : "equipment";
+    return [`Collect ${gear} ${pickup.dueDate}`];
+  }
+  if (pickup.skipped && pickup.reason === "no_equipment") {
+    return ["No ONU or decoder to collect"];
+  }
+  if (pickup.error) return [`Pickup reminder failed (${pickup.error})`];
+  return [];
 }
 
 function zohoRecurringDeleteActivityBits(zoho) {
@@ -5726,6 +6575,7 @@ async function syncCancellationIntegrations(customerId, cancellationDate = new D
     tisp: { ok: true, skipped: true },
     zoho: { ok: true, skipped: true },
     olt: { ok: true, skipped: true },
+    iptv: { ok: true, skipped: true },
     cancellationDate: dueDateLabel,
   };
 
@@ -5735,6 +6585,7 @@ async function syncCancellationIntegrations(customerId, cancellationDate = new D
       await updateCustomerOnTisp(integrationCtx, {
         dueDate: cancellationDate,
         skipCooldown: true,
+        allowMissingAccountCreate: false,
       });
       result.tisp = { ok: true, dueDate: dueDateLabel };
       try {
@@ -5759,6 +6610,16 @@ async function syncCancellationIntegrations(customerId, cancellationDate = new D
       ok: false,
       skipped: false,
       error: e.message || "OLT deactivate failed",
+    };
+  }
+
+  try {
+    result.iptv = await stopIptvForCustomer(integrationCtx);
+  } catch (e) {
+    result.iptv = {
+      ok: false,
+      skipped: false,
+      error: e.message || "IPTV disconnect failed",
     };
   }
 
@@ -5900,18 +6761,17 @@ async function syncCancellationIntegrations(customerId, cancellationDate = new D
 
 async function cancelSubscription(req, res, next) {
   try {
-    const {
-      notes,
-      reason,
-      onuCollectedAt,
-      dstvDecoderCollectedAt,
-    } = req.body || {};
+    const { notes, reason } = req.body || {};
     const customerId = Number(req.params.id);
+    const cancelledOn = nairobiDateOnly();
     await store.cancelCustomer(customerId, {
       notes,
       reason: reason || notes,
-      onuCollectedAt,
-      dstvDecoderCollectedAt,
+      cancelledOn,
+    });
+    const pickup = await equipmentPickup.scheduleEquipmentPickup(customerId, {
+      actor: req.user,
+      cancelledOn,
     });
     const cancellationDate = new Date();
     const customer = await store.getCustomerById(customerId);
@@ -5953,6 +6813,7 @@ async function cancelSubscription(req, res, next) {
                 integrations.zoho?.contactInactivated ? "Zoho inactive" : null,
                 ...zohoRecurringDeleteActivityBits(integrations.zoho),
                 ...zohoVoidActivityBits(integrations.zoho),
+                ...pickupActivityBits(pickup),
                 integrations.olt?.ok && !integrations.olt?.skipped
                   ? "OLT ONU deactivated"
                   : null,
@@ -5966,6 +6827,7 @@ async function cancelSubscription(req, res, next) {
               status:
                 integrations.tisp?.ok !== false &&
                 integrations.zoho?.ok !== false &&
+                pickup?.ok !== false &&
                 (integrations.olt?.ok !== false || integrations.olt?.skipped)
                   ? "success"
                   : "failed",
@@ -5985,9 +6847,509 @@ async function cancelSubscription(req, res, next) {
 
     return res.json({
       ok: true,
-      customer,
+      customer: redactCustomerDstvSerials(customer, req),
       tisp: { ok: true, pending: true },
       zoho: { ok: true, pending: true },
+      pickup,
+    });
+  } catch (err) {
+    if (err.message) return res.status(400).json({ error: err.message });
+    return next(err);
+  }
+}
+
+function archivedCustomerNumber(ctx) {
+  const live =
+    store.liveCustomerNumber(ctx?.customer_number) || ctx?.customer_number || "";
+  if (/-CXL-/i.test(String(ctx?.customer_number || ""))) {
+    return String(ctx.customer_number).trim().toUpperCase();
+  }
+  return store.archiveCancelledCustomerNumber(live, ctx?.id);
+}
+
+function presentReinstateBilling(selection, extra = {}) {
+  const { reinstateBillingNote } = require("../utils/reinstateBilling");
+  const invoice = selection.invoice;
+  return {
+    needsNewInvoice: selection.needsNewInvoice === true,
+    dueDate: selection.dueDate || null,
+    openInvoiceCount: selection.openInvoiceCount || 0,
+    invoiceNumber: invoice?.invoice_number || invoice?.invoiceNumber || null,
+    invoiceId: invoice?.invoice_id || invoice?.invoiceId || null,
+    invoiceStatus: invoice?.status || null,
+    balance:
+      invoice?.balance != null && invoice?.balance !== ""
+        ? Number(invoice.balance)
+        : null,
+    note: reinstateBillingNote(selection),
+    ...extra,
+  };
+}
+
+/**
+ * Read Zoho before any due date is chosen. An open invoice keeps its due date.
+ * When nothing is open, a new invoice is required and the due date is Net 7/30.
+ */
+async function inspectReinstateZohoBilling(ctx) {
+  const { mapContextToCustomer } = require("../services/customerZohoSync");
+  const { invoiceMatchesCustomerRef } = require("../utils/mpesaInvoiceMatching");
+  const {
+    selectReinstateInvoice,
+  } = require("../utils/reinstateBilling");
+
+  const liveNumber =
+    store.liveCustomerNumber(ctx.customer_number) || ctx.customer_number;
+  const archived = archivedCustomerNumber(ctx);
+  const integrationCtx = { ...ctx, customer_number: liveNumber };
+  const mapped = mapContextToCustomer(integrationCtx);
+  const b2b = isB2BCustomer(mapped);
+
+  let contact = null;
+  let rawInvoices = [];
+  if (b2b) {
+    const agency = await resolveAgencyForCustomer(mapped, store);
+    if (!agency?.name) {
+      throw new Error("This agency customer has no agency on file");
+    }
+    contact = await getCustomerByCompanyName_JS(agency.name);
+    if (contact && typeof contact !== "string" && contact.contact_id) {
+      rawInvoices = await getInvoices_JS({
+        customer_id: contact.contact_id,
+        per_page: 200,
+        page: 1,
+      });
+    }
+  } else {
+    const loaded = await loadZohoContactForCustomer({
+      ...mapped,
+      id: ctx.id,
+      customerNumber: liveNumber,
+    });
+    contact =
+      loaded?.contact ||
+      (await findZohoContactForCustomer(mapped, {
+        previousCustomerNumber: archived,
+      }));
+    if (contact?.contact_id) {
+      rawInvoices = await getInvoices_JS({
+        customer_id: contact.contact_id,
+        per_page: 200,
+        page: 1,
+      });
+    }
+  }
+
+  const invoices = b2b
+    ? (rawInvoices || []).filter(
+        (inv) =>
+          invoiceMatchesCustomerRef(inv, liveNumber) ||
+          invoiceMatchesCustomerRef(inv, archived)
+      )
+    : rawInvoices || [];
+  const selection = selectReinstateInvoice(invoices, mapped);
+  if (!selection.dueDate) {
+    throw new Error("Zoho did not return a due date for this customer");
+  }
+  return {
+    ...presentReinstateBilling(selection, {
+      contactFound: Boolean(contact?.contact_id),
+      b2b,
+    }),
+    contact,
+    mapped,
+    liveNumber,
+    previousCustomerNumber: archived,
+  };
+}
+
+function reinstateInvoiceOptions() {
+  return {
+    disregardExistingInvoices: true,
+    packageDiscountPercent: 0,
+    skipDecoderFee: true,
+    forceEmail: true,
+    notes: "Invoice created when the customer was reinstated.",
+  };
+}
+
+async function syncReinstatementIntegrations(
+  customerId,
+  previousCustomerNumber,
+  { createInvoice = false } = {}
+) {
+  const ctx = await store.getCustomerContext(customerId);
+  if (!ctx) {
+    return {
+      tisp: { ok: false, error: "Customer not found" },
+      zoho: { ok: false, error: "Customer not found" },
+      olt: { ok: false, error: "Customer not found" },
+    };
+  }
+
+  const liveNumber =
+    store.liveCustomerNumber(ctx.customer_number) || ctx.customer_number;
+  const integrationCtx = { ...ctx, customer_number: liveNumber };
+  const result = {
+    tisp: { ok: true, skipped: true },
+    zoho: { ok: true, skipped: true },
+    olt: { ok: true, skipped: true },
+    dueDate: null,
+    billing: null,
+  };
+
+  let dueDate = null;
+  let billing = null;
+  let invoiceReady = false;
+  try {
+    billing = await inspectReinstateZohoBilling(ctx);
+    dueDate = billing.dueDate;
+    invoiceReady = billing.needsNewInvoice !== true;
+    result.billing = presentReinstateBilling(billing);
+  } catch (e) {
+    result.zoho = { ok: false, error: e.message || "Zoho invoice check failed" };
+    result.tisp = {
+      ok: false,
+      skipped: true,
+      reason: "zoho_check_failed",
+      error: "Due date was not set because Zoho could not be checked",
+    };
+    return result;
+  }
+
+  try {
+    const { ensureRecurringSubscription } = require("../services/customerZohoSync");
+    const mapped = billing.mapped;
+    const archived = previousCustomerNumber || billing.previousCustomerNumber;
+    if (billing.b2b) {
+      const agency = await resolveAgencyForCustomer(mapped, store);
+      if (!agency?.id) {
+        result.zoho = { ok: true, skipped: true, reason: "b2b_no_agency" };
+      } else {
+        let contact = billing.contact;
+        if (billing.needsNewInvoice && !createInvoice) {
+          invoiceReady = false;
+          dueDate = null;
+          result.zoho = {
+            ok: false,
+            needsNewInvoice: true,
+            error: "No Zoho invoice was found. Create and send an invoice to reinstate service.",
+          };
+        } else if (billing.needsNewInvoice) {
+          if (!contact?.contact_id) {
+            const { ensureZohoContactForAgency } = require("./agencies.controller");
+            contact = await ensureZohoContactForAgency(agency);
+          }
+          if (!contact?.contact_id) {
+            throw new Error("Agency Zoho contact was not found");
+          }
+          const { createSignupInvoice } = require("../services/customerBillingOnboarding");
+          const created = await createSignupInvoice(
+            mapped,
+            contact,
+            reinstateInvoiceOptions()
+          );
+          if (created?.invoiceId) invoiceReady = true;
+          if (created?.dueDate) dueDate = created.dueDate;
+          result.zoho = {
+            ok: Boolean(created?.invoiceId),
+            skipped: false,
+            needsNewInvoice: true,
+            invoiceCreated: created?.created === true,
+            invoiceNumber: created?.invoiceNumber || null,
+            invoiceEmailed: created?.emailed === true,
+            dueDate,
+          };
+        } else {
+          result.zoho = {
+            ok: true,
+            skipped: false,
+            needsNewInvoice: false,
+            invoiceNumber: billing.invoiceNumber,
+            dueDate,
+          };
+        }
+        const { refreshAgencyRecurring } = require("../services/agencyZohoBilling");
+        const refreshed = await refreshAgencyRecurring(agency.id);
+        invalidateCustomerZoho(customerId);
+        result.zoho = {
+          ...result.zoho,
+          ok: result.zoho?.ok !== false,
+          reason: "b2b_agency_recurring_refreshed",
+          recurring: refreshed?.recurring || null,
+        };
+      }
+    } else {
+      const contact = await ensureZohoContactForCustomer(mapped, {
+        previousCustomerNumber: archived,
+      });
+      if (!contact?.contact_id) {
+        result.zoho = { ok: false, error: "Zoho contact was not found" };
+        invoiceReady = false;
+        dueDate = null;
+      } else if (billing.needsNewInvoice && !createInvoice) {
+        result.zoho = {
+          ok: false,
+          needsNewInvoice: true,
+          error: "No Zoho invoice was found. Create and send an invoice to reinstate service.",
+        };
+        invoiceReady = false;
+        dueDate = null;
+      } else if (billing.needsNewInvoice) {
+        const { createSignupInvoice } = require("../services/customerBillingOnboarding");
+        const created = await createSignupInvoice(
+          mapped,
+          contact,
+          reinstateInvoiceOptions()
+        );
+        if (!created?.invoiceId) {
+          throw new Error("Zoho invoice was not created");
+        }
+        invoiceReady = true;
+        if (created.dueDate) dueDate = created.dueDate;
+        const recurring = await ensureRecurringSubscription(mapped, contact, {
+          startDate: computeRecurringStartBeforeDue(dueDate),
+          previousCustomerNumber: archived,
+        });
+        invalidateCustomerZoho(customerId);
+        result.zoho = {
+          ok: true,
+          skipped: false,
+          contactReactivated: true,
+          needsNewInvoice: true,
+          invoiceCreated: created.created === true,
+          invoiceNumber: created.invoiceNumber || null,
+          invoiceEmailed: created.emailed === true,
+          zohoContactId: contact.contact_id,
+          dueDate,
+          recurringCreated: Boolean(recurring?.created),
+          recurringUpdated: Boolean(recurring?.updated),
+        };
+      } else {
+        const recurring = await ensureRecurringSubscription(mapped, contact, {
+          startDate: computeRecurringStartBeforeDue(dueDate),
+          previousCustomerNumber: archived,
+        });
+        invalidateCustomerZoho(customerId);
+        result.zoho = {
+          ok: true,
+          skipped: false,
+          contactReactivated: true,
+          needsNewInvoice: false,
+          invoiceNumber: billing.invoiceNumber,
+          zohoContactId: contact.contact_id,
+          dueDate,
+          recurringCreated: Boolean(recurring?.created),
+          recurringUpdated: Boolean(recurring?.updated),
+        };
+      }
+    }
+  } catch (e) {
+    result.zoho = { ok: false, error: e.message || "Zoho reinstatement failed" };
+    if (!invoiceReady) dueDate = null;
+  }
+
+  result.dueDate = dueDate ? formatTispDueDate(dueDate) : null;
+  result.billing = {
+    ...(result.billing || {}),
+    needsNewInvoice: billing.needsNewInvoice,
+    dueDate: result.dueDate,
+    invoiceNumber: result.zoho?.invoiceNumber || billing.invoiceNumber || null,
+  };
+
+  if (!dueDate) {
+    result.tisp = {
+      ok: false,
+      skipped: true,
+      reason: "invoice_not_ready",
+      error: "Due date was not set because the Zoho invoice was not ready",
+    };
+  } else if (isDstvOnlyRecord(integrationCtx)) {
+    result.tisp = { ok: true, skipped: true, reason: "dstv_only", dueDate: result.dueDate };
+    try {
+      await store.updateCustomerTispSync(customerId, "skipped", null);
+    } catch {
+      /* ignore */
+    }
+  } else {
+    try {
+      await updateCustomerOnTisp(integrationCtx, {
+        dueDate,
+        skipCooldown: true,
+        allowMissingAccountCreate: true,
+      });
+      result.tisp = { ok: true, dueDate: result.dueDate };
+      try {
+        await store.updateCustomerTispSync(customerId, "synced", null);
+      } catch {
+        /* ignore */
+      }
+    } catch (e) {
+      const error = formatTispError(e);
+      result.tisp = { ok: false, error };
+      try {
+        await store.updateCustomerTispSync(customerId, "failed", error);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  if (dueDate) {
+    try {
+      result.olt = await oltEmsService.activateOnuForCustomer(integrationCtx, {
+        customerId: ctx.id,
+        customerNumber: liveNumber,
+      });
+    } catch (e) {
+      result.olt = {
+        ok: false,
+        skipped: false,
+        error: e.message || "OLT activate failed",
+      };
+    }
+  }
+
+  return result;
+}
+
+async function previewReinstateBilling(req, res, next) {
+  try {
+    const customerId = Number(req.params.id);
+    const ctx = await store.getCustomerContext(customerId);
+    if (!ctx) return res.status(404).json({ error: "Customer not found" });
+    if (ctx.status !== "cancelled") {
+      return res.status(400).json({ error: "Only a cancelled customer can be reinstated" });
+    }
+    const billing = await inspectReinstateZohoBilling(ctx);
+    return res.json({
+      ok: true,
+      needsNewInvoice: billing.needsNewInvoice,
+      dueDate: billing.dueDate,
+      openInvoiceCount: billing.openInvoiceCount,
+      invoiceNumber: billing.invoiceNumber,
+      invoiceStatus: billing.invoiceStatus,
+      balance: billing.balance,
+      note: billing.note,
+      contactFound: billing.contactFound,
+    });
+  } catch (err) {
+    if (err.message) return res.status(400).json({ error: err.message });
+    return next(err);
+  }
+}
+
+async function reinstateSubscription(req, res, next) {
+  try {
+    const customerId = Number(req.params.id);
+    const ctx = await store.getCustomerContext(customerId);
+    if (!ctx) return res.status(404).json({ error: "Customer not found" });
+    if (ctx.status !== "cancelled") {
+      return res.status(400).json({ error: "Only a cancelled customer can be reinstated" });
+    }
+    const createInvoice = req.body?.createInvoice === true;
+    const billing = await inspectReinstateZohoBilling(ctx);
+    if (billing.needsNewInvoice && !createInvoice) {
+      return res.status(400).json({
+        error: "No Zoho invoice was found. Create and send an invoice to reinstate service.",
+      });
+    }
+    const restored = await store.reinstateCustomer(customerId, {
+      dueDate: billing.dueDate,
+      billingNote: billing.note,
+    });
+    const customer = restored.customer;
+    const liveNumber =
+      customer?.customerNumber || restored.liveCustomerNumber || "";
+
+    setImmediate(() => {
+      syncReinstatementIntegrations(
+        customerId,
+        restored.previousCustomerNumber,
+        { createInvoice: billing.needsNewInvoice && createInvoice }
+      )
+        .then(async (integrations) => {
+          try {
+            await logActivity({
+              eventType: "customer_reinstated",
+              title: "Reinstate customer",
+              message: [
+                liveNumber,
+                integrations.tisp?.dueDate
+                  ? `TISP due ${integrations.tisp.dueDate}`
+                  : integrations.tisp?.skipped
+                    ? "TISP skipped"
+                    : null,
+                integrations.zoho?.contactReactivated ? "Zoho active" : null,
+                integrations.zoho?.needsNewInvoice
+                  ? integrations.zoho?.invoiceCreated
+                    ? `New invoice ${integrations.zoho.invoiceNumber || ""} ${
+                        integrations.zoho.invoiceEmailed ? "emailed" : "created"
+                      }`.trim()
+                    : "New Zoho invoice"
+                  : integrations.zoho?.invoiceNumber
+                    ? `Invoice ${integrations.zoho.invoiceNumber} kept`
+                    : null,
+                integrations.zoho?.recurringCreated
+                  ? "Recurring invoice created"
+                  : integrations.zoho?.recurringUpdated
+                    ? "Recurring invoice updated"
+                    : integrations.zoho?.reason === "b2b_agency_recurring_refreshed"
+                      ? "Agency recurring refreshed"
+                      : null,
+                integrations.zoho?.error || null,
+                integrations.tisp?.error || null,
+                restored.pickup?.released
+                  ? "Collection reminder closed"
+                  : null,
+                integrations.olt?.ok && !integrations.olt?.skipped
+                  ? "OLT ONU activated"
+                  : null,
+                integrations.olt?.skipped
+                  ? `OLT skipped (${integrations.olt.reason})`
+                  : null,
+                integrations.olt?.error || null,
+              ]
+                .filter(Boolean)
+                .join(" · "),
+              source: "admin",
+              status:
+                integrations.tisp?.ok !== false &&
+                integrations.zoho?.ok !== false &&
+                (integrations.olt?.ok !== false || integrations.olt?.skipped)
+                  ? "success"
+                  : "failed",
+              customerRef: liveNumber,
+            });
+          } catch (logErr) {
+            console.error("activity log (reinstate) failed:", logErr.message);
+          }
+        })
+        .catch((err) => {
+          console.error(
+            `[reinstateSubscription] background sync failed for ${customerId}:`,
+            err?.message || err
+          );
+        });
+    });
+
+    return res.json({
+      ok: true,
+      customer: redactCustomerDstvSerials(customer, req),
+      dueDate: billing.dueDate,
+      billing: {
+        needsNewInvoice: billing.needsNewInvoice,
+        dueDate: billing.dueDate,
+        invoiceNumber: billing.invoiceNumber,
+        invoiceStatus: billing.invoiceStatus,
+        balance: billing.balance,
+        note: billing.note,
+        openInvoiceCount: billing.openInvoiceCount,
+      },
+      tisp: { ok: true, pending: true },
+      zoho: { ok: true, pending: true },
+      pickup: restored.pickup,
+      dstvSerialsRestored: restored.dstvSerialsRestored,
+      dstvSerialsSkipped: restored.dstvSerialsSkipped,
     });
   } catch (err) {
     if (err.message) return res.status(400).json({ error: err.message });
@@ -6009,6 +7371,7 @@ async function stopTispServiceToday(ctx) {
       await updateCustomerOnTisp(ctx, {
         dueDate: stopDate,
         skipCooldown: true,
+        allowMissingAccountCreate: false,
       });
       tisp.ok = true;
       tisp.skipped = false;
@@ -6046,6 +7409,7 @@ async function extendTispDueDateForCustomer(ctx, dueDate) {
     await updateCustomerOnTisp(ctx, {
       dueDate: nextDue,
       skipCooldown: true,
+      allowMissingAccountCreate: false,
     });
     tisp.ok = true;
     tisp.skipped = false;
@@ -6067,7 +7431,50 @@ async function extendTispDueDateForCustomer(ctx, dueDate) {
   return tisp;
 }
 
-async function stopIptvForIndefinitePause(ctx) {
+const APARTONET_CATEGORY_CODES = new Set([
+  "internet_apartonet",
+  "internet_dstv_apartonet",
+]);
+
+function isApartonetCustomer(ctx) {
+  const code = String(ctx?.category_code || ctx?.categoryCode || "")
+    .trim()
+    .toLowerCase();
+  return APARTONET_CATEGORY_CODES.has(code);
+}
+
+function durationMonthsFromPaymentFrequency(ctx) {
+  const freq = String(ctx?.payment_frequency || ctx?.paymentFrequency || "")
+    .trim()
+    .toLowerCase();
+  if (freq === "quarterly") return 3;
+  if (freq === "yearly") return 12;
+  if (freq === "custom") {
+    const days = Number(ctx?.custom_period_days ?? ctx?.customPeriodDays);
+    if (Number.isFinite(days) && days > 0) {
+      return Math.max(1, Math.round(days / 30));
+    }
+  }
+  return 1;
+}
+
+function mediaServerAddressForCustomer(ctx) {
+  const parts = [
+    ctx?.building_name || ctx?.buildingName,
+    ctx?.apartment_number || ctx?.apartmentNumber,
+    ctx?.shop_location || ctx?.shopLocation,
+    ctx?.block,
+  ]
+    .map((part) => String(part || "").trim())
+    .filter(Boolean);
+  return parts.join(" · ") || undefined;
+}
+
+/**
+ * Disconnect the customer's Startlyx / media-server account when present.
+ * Prefers the stored iptv_user_id, then pause-scoped id, then email/username lookup.
+ */
+async function stopIptvForCustomer(ctx) {
   let startlyx;
   try {
     startlyx = require("../services/startlyx/startlyxClient");
@@ -6077,18 +7484,465 @@ async function stopIptvForIndefinitePause(ctx) {
   if (!startlyx.isConfigured()) {
     return { ok: true, skipped: true, reason: "iptv_not_configured" };
   }
-  const email = ctx?.email || null;
-  const username = ctx?.customer_number || null;
-  if (!email && !username) {
-    return { ok: true, skipped: true, reason: "no_iptv_lookup" };
-  }
+
+  const storedId =
+    ctx?.iptv_user_id ||
+    ctx?.iptvUserId ||
+    ctx?.indefinite_pause_iptv_user_id ||
+    null;
+  const agency = {
+    email: ctx?.agency_email || null,
+    phone: ctx?.agency_phone || null,
+  };
+  const email =
+    resolveEffectiveCustomerEmail(
+      {
+        email: ctx?.email,
+        customerType: ctx?.customer_type || ctx?.customerType,
+        agencyEmail: ctx?.agency_email,
+      },
+      agency
+    ) || null;
+  const username =
+    store.liveCustomerNumber?.(ctx?.customer_number) ||
+    ctx?.customer_number ||
+    null;
+
   try {
-    const user = await startlyx.findUser({ email, username });
-    if (!user?.id) return { ok: true, skipped: true, reason: "no_iptv_user" };
-    await startlyx.disconnectUser(user.id);
-    return { ok: true, skipped: false, userId: String(user.id) };
+    let userId = storedId ? String(storedId).trim() : "";
+    if (!userId) {
+      if (!email && !username) {
+        return { ok: true, skipped: true, reason: "no_iptv_lookup" };
+      }
+      const user = await startlyx.findUser({ email, username });
+      if (!user?.id) return { ok: true, skipped: true, reason: "no_iptv_user" };
+      userId = String(user.id);
+    }
+    await startlyx.disconnectUser(userId);
+    return { ok: true, skipped: false, userId };
   } catch (e) {
     return { ok: false, skipped: false, error: e.message || "IPTV disconnect failed" };
+  }
+}
+
+/** @deprecated Prefer stopIptvForCustomer — kept for indefinite-pause call sites. */
+async function stopIptvForIndefinitePause(ctx) {
+  return stopIptvForCustomer(ctx);
+}
+
+/**
+ * Resolve the Startlyx package for an Apartonet category.
+ * internet_dstv_apartonet prefers defaultPackageIdDstv, then defaultPackageId.
+ */
+async function resolveDefaultMediaServerPackageId(categoryCode) {
+  const appSettingsStore = require("../services/appSettingsStore");
+  const settings = await appSettingsStore.getStartlyxSettings().catch(() => null);
+  const code = String(categoryCode || "")
+    .trim()
+    .toLowerCase();
+  if (code === "internet_dstv_apartonet") {
+    const dstvPkg = String(settings?.defaultPackageIdDstv || "").trim();
+    if (dstvPkg) return dstvPkg;
+  }
+  const configured = String(settings?.defaultPackageId || "").trim();
+  if (configured) return configured;
+
+  let startlyx;
+  try {
+    startlyx = require("../services/startlyx/startlyxClient");
+  } catch {
+    return null;
+  }
+  if (!startlyx.isConfigured()) return null;
+
+  const packages = await startlyx.listPackages().catch(() => []);
+  const active = (Array.isArray(packages) ? packages : []).filter(
+    (pkg) => pkg && pkg.id && pkg.active !== false
+  );
+  if (active.length === 1) return String(active[0].id);
+  const named = active.find((pkg) =>
+    /apartonet|\bapt\b/i.test(String(pkg.name || ""))
+  );
+  if (named?.id) return String(named.id);
+  return null;
+}
+
+/**
+ * After local signup: create a real media-server account for Apartonet customers.
+ * Non-fatal — returns a result object like TISP sync.
+ */
+async function syncNewCustomerToMediaServer(customerId) {
+  const ctx = await store.getCustomerContext(customerId);
+  if (!ctx) {
+    return { ok: false, skipped: true, reason: "customer_not_found" };
+  }
+  if (!isApartonetCustomer(ctx)) {
+    return { ok: true, skipped: true, reason: "not_apartonet" };
+  }
+
+  try {
+    const packageId = await resolveDefaultMediaServerPackageId(ctx.category_code);
+    if (!packageId) {
+      return {
+        ok: false,
+        skipped: true,
+        reason: "no_default_package",
+        error:
+          "No Startlyx default package configured. Set one under IPTV → Settings.",
+      };
+    }
+    const result = await provisionCustomerOnMediaServer(customerId, { packageId });
+    return {
+      ok: true,
+      skipped: false,
+      created: result.created,
+      subscriptionCreated: result.subscriptionCreated,
+      reusedExistingUser: result.reusedExistingUser,
+      iptvUserId: result.iptvUserId,
+      packageId,
+      categoryCode: ctx.category_code || null,
+    };
+  } catch (e) {
+    return {
+      ok: false,
+      skipped: false,
+      error: e.message || "Media server create failed",
+    };
+  }
+}
+
+/**
+ * Keep media-server access tied to Apartonet package membership.
+ * - leaving apartonet → disconnect
+ * - entering / staying on apartonet or apartonet+dstv → create or refresh
+ *   entitlement for the matching Startlyx package
+ */
+async function syncCustomerMediaServerForPackageChange(
+  customerId,
+  { beforeCategoryCode } = {}
+) {
+  const ctx = await store.getCustomerContext(customerId);
+  if (!ctx) {
+    return { ok: false, skipped: true, reason: "customer_not_found" };
+  }
+
+  const beforeCode = String(beforeCategoryCode || "")
+    .trim()
+    .toLowerCase();
+  const afterCode = String(ctx.category_code || "")
+    .trim()
+    .toLowerCase();
+  const beforeApartonet = isApartonetCustomer({ category_code: beforeCode });
+  const afterApartonet = isApartonetCustomer(ctx);
+
+  if (beforeApartonet && !afterApartonet) {
+    const stopped = await stopIptvForCustomer(ctx);
+    return {
+      ...stopped,
+      action: "disconnect",
+      beforeCategoryCode: beforeCode || null,
+      categoryCode: afterCode || null,
+    };
+  }
+
+  if (!afterApartonet) {
+    return {
+      ok: true,
+      skipped: true,
+      reason: "not_apartonet",
+      action: "none",
+      beforeCategoryCode: beforeCode || null,
+      categoryCode: afterCode || null,
+    };
+  }
+
+  try {
+    const packageId = await resolveDefaultMediaServerPackageId(afterCode);
+    if (!packageId) {
+      return {
+        ok: false,
+        skipped: true,
+        reason: "no_default_package",
+        action: "none",
+        error:
+          "No Startlyx default package configured. Set one under IPTV → Settings.",
+        beforeCategoryCode: beforeCode || null,
+        categoryCode: afterCode || null,
+      };
+    }
+
+    // Apartonet ↔ Apartonet+DSTV: drop old entitlement so Startlyx gets the
+    // package that matches the new category.
+    const categoryChanged =
+      beforeApartonet && beforeCode && afterCode && beforeCode !== afterCode;
+    if (categoryChanged) {
+      await stopIptvForCustomer(ctx);
+    }
+
+    const result = await provisionCustomerOnMediaServer(customerId, { packageId });
+    return {
+      ok: true,
+      skipped: false,
+      action: beforeApartonet ? (categoryChanged ? "update" : "ensure") : "create",
+      created: result.created,
+      subscriptionCreated: result.subscriptionCreated,
+      reusedExistingUser: result.reusedExistingUser,
+      iptvUserId: result.iptvUserId,
+      packageId,
+      beforeCategoryCode: beforeCode || null,
+      categoryCode: afterCode || null,
+    };
+  } catch (e) {
+    return {
+      ok: false,
+      skipped: false,
+      action: "error",
+      error: e.message || "Media server package sync failed",
+      beforeCategoryCode: beforeCode || null,
+      categoryCode: afterCode || null,
+    };
+  }
+}
+
+/**
+ * Create (or reuse) a real Startlyx account for an Apartonet customer.
+ * Uses customer_number as username — never the IPTVTEST- prefix.
+ */
+async function provisionCustomerOnMediaServer(customerId, options = {}) {
+  const ctx = await store.getCustomerContext(customerId);
+  if (!ctx) {
+    const err = new Error("Customer not found");
+    err.statusCode = 404;
+    throw err;
+  }
+
+  let packageId = String(options.packageId || options.package_id || "").trim();
+  if (!packageId) {
+    packageId = String(
+      (await resolveDefaultMediaServerPackageId(ctx.category_code)) || ""
+    ).trim();
+  }
+  if (!packageId) {
+    const err = new Error(
+      "packageId is required (or set a default Startlyx package under IPTV settings)"
+    );
+    err.statusCode = 400;
+    throw err;
+  }
+  if (ctx.status === "cancelled") {
+    const err = new Error("Cannot create a media-server account for a cancelled customer");
+    err.statusCode = 400;
+    throw err;
+  }
+  if (ctx.status !== "active") {
+    const err = new Error("Customer is not active");
+    err.statusCode = 400;
+    throw err;
+  }
+  if (!isApartonetCustomer(ctx)) {
+    const err = new Error(
+      "Only Apartonet or Apartonet + DSTV customers can be created on the media server"
+    );
+    err.statusCode = 400;
+    throw err;
+  }
+
+  let startlyx;
+  try {
+    startlyx = require("../services/startlyx/startlyxClient");
+  } catch {
+    const err = new Error("IPTV / Startlyx client is unavailable");
+    err.statusCode = 503;
+    throw err;
+  }
+  if (!startlyx.isConfigured()) {
+    const err = new Error("Startlyx is not configured. Set admin credentials under IPTV settings.");
+    err.statusCode = 503;
+    throw err;
+  }
+
+  const agency = {
+    email: ctx.agency_email || null,
+    phone: ctx.agency_phone || null,
+  };
+  const email = resolveEffectiveCustomerEmail(
+    {
+      email: ctx.email,
+      customerType: ctx.customer_type,
+      agencyEmail: ctx.agency_email,
+    },
+    agency
+  );
+  if (!email || !email.includes("@")) {
+    const err = new Error("Customer email is required to create a media-server account");
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const username = String(
+    store.liveCustomerNumber?.(ctx.customer_number) || ctx.customer_number || ""
+  ).trim();
+  if (!username) {
+    const err = new Error("Customer number is required as the media-server username");
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const phone = resolveEffectiveCustomerPhone(
+    {
+      phone: ctx.phone,
+      customerType: ctx.customer_type,
+      agencyPhone: ctx.agency_phone,
+    },
+    agency
+  );
+  const durationMonths =
+    options.durationMonths != null || options.duration_months != null
+      ? Number(options.durationMonths ?? options.duration_months)
+      : durationMonthsFromPaymentFrequency(ctx);
+
+  const result = await startlyx.simulateCustomer({
+    email,
+    username,
+    phone_number: phone || undefined,
+    address: mediaServerAddressForCustomer(ctx),
+    package_id: packageId,
+    duration_months:
+      Number.isFinite(durationMonths) && durationMonths > 0
+        ? Math.floor(durationMonths)
+        : undefined,
+  });
+
+  const userId = result?.user?.id ? String(result.user.id) : null;
+  if (userId) {
+    try {
+      await store.updateCustomerIptvUserId(customerId, userId);
+    } catch (e) {
+      console.warn("persist iptv_user_id failed:", e.message || e);
+    }
+  }
+
+  const customer = await store.getCustomerById(customerId);
+  return {
+    ok: true,
+    created: Boolean(result.userCreated),
+    subscriptionCreated: Boolean(result.subscriptionCreated),
+    reusedExistingUser: Boolean(result.reusedExistingUser),
+    iptvUserId: userId,
+    user: result.user || null,
+    subscription: result.subscription || null,
+    customer,
+  };
+}
+
+async function createOnMediaServerHandler(req, res, next) {
+  try {
+    const id = Number(req.params.id);
+    const body = req.body || {};
+    const result = await provisionCustomerOnMediaServer(id, {
+      packageId: body.packageId || body.package_id,
+      durationMonths: body.durationMonths ?? body.duration_months,
+    });
+
+    await logActivity({
+      eventType: "customer_iptv_created",
+      title: result.created ? "Created on media server" : "Updated on media server",
+      message: [
+        result.customer?.customerNumber || "",
+        result.iptvUserId ? `Startlyx ${result.iptvUserId}` : null,
+        result.reusedExistingUser ? "reused existing user" : null,
+      ]
+        .filter(Boolean)
+        .join(" · "),
+      source: "admin",
+      status: "success",
+      customerRef: result.customer?.customerNumber,
+    });
+
+    return res.status(result.created || result.subscriptionCreated ? 201 : 200).json(result);
+  } catch (err) {
+    if (err.statusCode === 404) {
+      return res.status(404).json({ error: err.message });
+    }
+    if (err.statusCode === 400 || err.statusCode === 503) {
+      return res.status(err.statusCode).json({ error: err.message });
+    }
+    try {
+      const startlyx = require("../services/startlyx/startlyxClient");
+      if (err instanceof startlyx.StartlyxError) {
+        return res.status(startlyx.clientStatusFromError(err)).json({
+          error: err.message || "Startlyx request failed",
+        });
+      }
+    } catch {
+      /* ignore */
+    }
+    if (err.message && !err.statusCode) {
+      return res.status(400).json({ error: err.message });
+    }
+    return next(err);
+  }
+}
+
+async function bulkCreateOnMediaServerHandler(req, res, next) {
+  try {
+    const body = req.body || {};
+    const packageId = String(body.packageId || body.package_id || "").trim();
+    if (!packageId) {
+      return res.status(400).json({ error: "packageId is required" });
+    }
+    if (!Array.isArray(body.ids) || body.ids.length === 0) {
+      return res.status(400).json({ error: "ids array is required" });
+    }
+
+    const uniqueIds = [
+      ...new Set(
+        body.ids.map((id) => Number(id)).filter((id) => Number.isFinite(id) && id > 0)
+      ),
+    ];
+    if (!uniqueIds.length) {
+      return res.status(400).json({ error: "No valid customer ids provided" });
+    }
+
+    const results = [];
+    for (const id of uniqueIds) {
+      try {
+        const result = await provisionCustomerOnMediaServer(id, {
+          packageId,
+          durationMonths: body.durationMonths ?? body.duration_months,
+        });
+        results.push({
+          id,
+          ok: true,
+          created: result.created,
+          subscriptionCreated: result.subscriptionCreated,
+          reusedExistingUser: result.reusedExistingUser,
+          customerNumber: result.customer?.customerNumber || null,
+          iptvUserId: result.iptvUserId,
+        });
+      } catch (e) {
+        results.push({
+          id,
+          ok: false,
+          error: e.message || "Media server create failed",
+        });
+      }
+    }
+
+    const succeeded = results.filter((r) => r.ok).length;
+    return res.json({
+      ok: true,
+      total: results.length,
+      succeeded,
+      failed: results.length - succeeded,
+      created: results.filter((r) => r.ok && r.created).length,
+      reused: results.filter((r) => r.ok && r.reusedExistingUser).length,
+      packageId,
+      results,
+    });
+  } catch (err) {
+    if (err.message) return res.status(400).json({ error: err.message });
+    return next(err);
   }
 }
 
@@ -6161,16 +8015,49 @@ async function stopRecurringForIndefinitePause(customerId) {
   if (!contact?.contact_id) {
     return { ok: true, skipped: true, reason: "no_zoho_contact", b2b: false, stopped: 0, recurringIds: [] };
   }
-  const stopped = await stopZohoRecurringForCustomer(contact.contact_id, ctx.customer_number);
+  let storedIds = [];
+  try {
+    const stored = await integrationSnapshot.listRecurringInvoices(customerId);
+    const { isActiveRecurring } = require("../utils/zohoRecurrence");
+    storedIds = (stored || [])
+      .filter((row) => isActiveRecurring(row))
+      .map((row) => row.id)
+      .filter(Boolean);
+  } catch (e) {
+    console.warn("indefinite pause recurring snapshot read failed:", e.message);
+  }
+  const stopped = await stopZohoRecurringForCustomer(
+    contact.contact_id,
+    ctx.customer_number,
+    storedIds
+  );
   invalidateCustomerZoho(customerId);
+  if (stopped.recurringIds?.length) {
+    try {
+      const ids = stopped.recurringIds.map((id) => String(id));
+      await query(
+        `UPDATE zoho_recurring_invoices
+         SET status = 'stopped', synced_at = NOW()
+         WHERE customer_id = ? AND recurring_invoice_id IN (${ids.map(() => "?").join(",")})`,
+        [customerId, ...ids]
+      );
+    } catch (e) {
+      console.warn("indefinite pause recurring snapshot update failed:", e.message);
+    }
+  }
+  const matched = Number(stopped.matched) || 0;
+  const stoppedCount = Number(stopped.stopped) || 0;
   return {
-    ok: Number(stopped.stopped) === Number(stopped.matched) || Number(stopped.matched) === 0,
-    skipped: false,
+    ok: !stopped.error && stoppedCount === matched,
+    skipped: matched === 0 && !stopped.error,
+    reason: matched === 0 && !stopped.error ? "no_active_recurring" : null,
     b2b: false,
     contactId: contact.contact_id,
-    stopped: stopped.stopped,
-    matched: stopped.matched,
+    stopped: stoppedCount,
+    matched,
+    failed: stopped.failed || 0,
     recurringIds: stopped.recurringIds || [],
+    error: stopped.error || null,
   };
 }
 
@@ -6280,6 +8167,8 @@ async function disconnectCustomer(req, res, next) {
       customerNumber: ctx.customer_number,
     });
 
+    const iptv = await stopIptvForCustomer(ctx);
+
     await store.disconnectCustomer(customerId, notes);
 
     try {
@@ -6315,11 +8204,21 @@ async function disconnectCustomer(req, res, next) {
         tisp.error || null,
         olt.skipped ? null : olt.ok ? "OLT ONU deactivated" : olt.error,
         olt.skipped ? `OLT skipped (${olt.reason})` : null,
+        iptv.skipped
+          ? iptv.reason
+            ? `IPTV skipped (${iptv.reason})`
+            : null
+          : iptv.ok
+            ? "IPTV disconnected on media server"
+            : iptv.error,
       ]
         .filter(Boolean)
         .join(" · "),
       source: "admin",
-      status: tisp.ok && (olt.ok || olt.skipped) ? "success" : "failed",
+      status:
+        tisp.ok && (olt.ok || olt.skipped) && (iptv.ok || iptv.skipped)
+          ? "success"
+          : "failed",
       customerRef: customer?.customerNumber,
     });
 
@@ -6337,11 +8236,45 @@ async function disconnectCustomer(req, res, next) {
       customer,
       tisp,
       olt,
+      iptv,
     });
   } catch (err) {
     if (err.message) return res.status(400).json({ error: err.message });
     return next(err);
   }
+}
+
+/** Dates and pause-policy lines for the customer pause email. */
+function pauseEmailSchedule({
+  pauseStart,
+  pauseEnd,
+  paymentFrequency,
+  customPeriodDays = null,
+  allowanceDays = null,
+  daysRemaining = null,
+  indefinite = false,
+} = {}) {
+  const serviceOffDate = billingToday();
+  const serviceOnDate = indefinite
+    ? "when you ask us to restart"
+    : pauseEnd || "";
+  return {
+    serviceOffDate,
+    serviceOnDate,
+    serviceSwitchNote: pauseServiceSwitchNotice({
+      offDate: serviceOffDate,
+      onDate: indefinite ? null : pauseEnd,
+      pauseStart,
+      indefinite,
+    }),
+    pauseAllowanceNote: pauseAllowanceNote({
+      paymentFrequency,
+      customPeriodDays,
+      allowanceDays,
+      daysRemaining,
+      indefinite,
+    }),
+  };
 }
 
 /**
@@ -6594,6 +8527,14 @@ async function pauseCustomer(req, res, next) {
           pauseCreditedDueDate: pauseCredit.creditedDueDate || "",
           pauseCreditAmount: creditAmountLabel,
           pauseCreditNote,
+          ...pauseEmailSchedule({
+            pauseStart,
+            pauseEnd,
+            paymentFrequency,
+            customPeriodDays,
+            allowanceDays: pauseBalance.allowance,
+            daysRemaining: remainingAfter,
+          }),
         },
       });
       if (!email?.ok) {
@@ -6700,92 +8641,21 @@ async function syncRecurringInvoiceToServiceDue(customerId, dueDate) {
 async function resumeCustomer(req, res, next) {
   try {
     const customerId = Number(req.params.id);
-    const ctx = await store.getCustomerContext(customerId);
-    if (!ctx) {
-      return res.status(404).json({ error: "Customer not found" });
+    const { resumeDatedPause } = require("../services/resumeDatedPause");
+    const result = await resumeDatedPause(customerId, { source: "admin" });
+    if (result.error === "Customer not found") {
+      return res.status(404).json({ error: result.error });
     }
-    if (ctx.status === "cancelled") {
-      return res.status(400).json({ error: "Cannot resume a cancelled customer" });
+    if (result.ok === false && !result.customer) {
+      return res.status(400).json({ error: result.error || "Resume failed" });
     }
-    const subscriptionStatus = normalizeSubscriptionStatus(
-      ctx.subscription_status
-    );
-    if (subscriptionStatus !== "Paused") {
-      return res.status(400).json({ error: "Customer is not paused" });
-    }
-
-    const originalDueDate =
-      formatDateOnly(
-        ctx.pause_original_due_date || ctx.tisp_due_date || ctx.tispDueDate
-      ) || null;
-    const tisp = originalDueDate
-      ? await extendTispDueDateForCustomer(ctx, originalDueDate)
-      : { ok: true, skipped: true, reason: "missing_due_date" };
-
-    const olt = await oltEmsService.activateOnuForCustomer(ctx, {
-      customerId: ctx.id,
-      customerNumber: ctx.customer_number,
-    });
-
-    let zoho = { ok: true, skipped: true };
-    try {
-      zoho = await syncRecurringInvoiceToServiceDue(customerId, originalDueDate);
-    } catch (e) {
-      zoho = { ok: false, error: e.message || "Zoho recurring update failed" };
-    }
-
-    await store.resumeCustomer(customerId);
-
-    try {
-      await store.updateCustomerTispSync(
-        customerId,
-        tisp.ok ? "synced" : "failed",
-        tisp.ok ? null : tisp.error || "TISP resume failed"
-      );
-    } catch {
-      /* best-effort */
-    }
-
-    const customer = await store.getCustomerById(customerId);
-    const pauseBalance = resolvePauseBalance(customer);
-
-    await logActivity({
-      eventType: "customer_resumed",
-      title: "Resume service",
-      message: [
-        customer?.customerNumber || "",
-        originalDueDate ? `TISP due restored ${originalDueDate}` : null,
-        zoho.skipped
-          ? null
-          : zoho.updated
-            ? `Zoho recurring updated (${zoho.updated})`
-            : "Zoho recurring unchanged",
-        zoho.error || null,
-        pauseBalance.remaining > 0
-          ? `${pauseBalance.remaining} of ${pauseBalance.allowance} pause days remaining`
-          : exhaustedPauseDaysMessage(pauseBalance),
-        tisp.error || null,
-        olt.skipped ? null : olt.ok ? "OLT ONU activated" : olt.error,
-        olt.skipped ? `OLT skipped (${olt.reason})` : null,
-      ]
-        .filter(Boolean)
-        .join(" · "),
-      source: "admin",
-      status: tisp.ok && zoho.ok !== false && (olt.ok || olt.skipped) ? "success" : "failed",
-      customerRef: customer?.customerNumber,
-    });
-
     return res.json({
       ok: true,
-      customer,
-      pause: {
-        allowanceDays: pauseBalance.allowance,
-        daysUsed: pauseBalance.used,
-        daysRemaining: pauseBalance.remaining,
-      },
-      tisp,
-      olt,
-      zoho,
+      customer: result.customer,
+      pause: result.pause,
+      tisp: result.tisp,
+      olt: result.olt,
+      zoho: result.zoho,
     });
   } catch (err) {
     if (err.message) return res.status(400).json({ error: err.message });
@@ -6889,9 +8759,11 @@ async function pauseCustomerIndefinitely(req, res, next) {
           ? "Agency recurring refreshed without this house"
           : zoho.stopped
             ? `Zoho recurring stopped (${zoho.stopped})`
-            : zoho.skipped
-              ? null
-              : "Zoho recurring unchanged",
+            : zoho.error
+              ? "Zoho recurring was not stopped"
+              : zoho.skipped
+                ? null
+                : "Zoho recurring unchanged",
         zoho.error || null,
       ]
         .filter(Boolean)
@@ -6907,10 +8779,15 @@ async function pauseCustomerIndefinitely(req, res, next) {
     let email = { ok: false, skipped: true };
     try {
       const { sendCustomerLifecycleEmail } = require("../services/customerWelcomeEmail");
+      const schedule = pauseEmailSchedule({
+        paymentFrequency: ctx.payment_frequency,
+        customPeriodDays: ctx.custom_period_days,
+        indefinite: true,
+      });
       email = await sendCustomerLifecycleEmail("pause", saved || customer, {
         createdBy: req.user?.id || null,
         extraVars: {
-          pauseStartDate: formatDateOnly(new Date().toISOString()) || "",
+          pauseStartDate: schedule.serviceOffDate,
           pauseEndDate: "until restarted",
           pauseReason,
           pauseCreditDays: "0",
@@ -6918,6 +8795,7 @@ async function pauseCustomerIndefinitely(req, res, next) {
           pauseCreditAmount: "",
           pauseCreditNote:
             "Service is paused indefinitely. Internet and other services are stopped, and recurring invoices are stopped, until you ask us to restart.",
+          ...schedule,
         },
       });
     } catch (e) {
@@ -7110,7 +8988,7 @@ async function deleteCustomerPermanently(req, res, next) {
 
 async function bulkCancelSubscriptions(req, res, next) {
   try {
-    const { ids, notes, reason, onuCollectedAt, dstvDecoderCollectedAt } = req.body || {};
+    const { ids, notes, reason } = req.body || {};
     if (!Array.isArray(ids) || ids.length === 0) {
       return res.status(400).json({ error: "ids array is required" });
     }
@@ -7124,18 +9002,24 @@ async function bulkCancelSubscriptions(req, res, next) {
       return res.status(400).json({ error: "No valid customer ids provided" });
     }
 
+    const cancelledOn = nairobiDateOnly();
     const cancelPayload = {
       notes,
       reason: reason || notes,
-      onuCollectedAt,
-      dstvDecoderCollectedAt,
+      cancelledOn,
     };
 
     const results = [];
     const cancelledIds = [];
+    const pickups = new Map();
     for (const id of uniqueIds) {
       try {
         await store.cancelCustomer(id, cancelPayload);
+        const pickup = await equipmentPickup.scheduleEquipmentPickup(id, {
+          actor: req.user,
+          cancelledOn,
+        });
+        pickups.set(id, pickup);
         const customer = await store.getCustomerById(id);
         const liveNumber =
           store.liveCustomerNumber(customer?.customerNumber) ||
@@ -7148,6 +9032,7 @@ async function bulkCancelSubscriptions(req, res, next) {
           customerNumber: liveNumber,
           tisp: { ok: true, pending: true },
           zoho: { ok: true, pending: true },
+          pickup,
         });
       } catch (e) {
         results.push({
@@ -7185,13 +9070,15 @@ async function bulkCancelSubscriptions(req, res, next) {
                   integrations.zoho?.contactInactivated ? "Zoho inactive" : null,
                   ...zohoRecurringDeleteActivityBits(integrations.zoho),
                   ...zohoVoidActivityBits(integrations.zoho),
+                  ...pickupActivityBits(pickups.get(id)),
                 ]
                   .filter(Boolean)
                   .join(" · "),
                 source: "admin",
                 status:
                   integrations.tisp?.ok !== false &&
-                  integrations.zoho?.ok !== false
+                  integrations.zoho?.ok !== false &&
+                  pickups.get(id)?.ok !== false
                     ? "success"
                     : "failed",
                 customerRef: liveNumber,
@@ -7569,6 +9456,12 @@ async function updateCustomer(req, res, next) {
       ? String(body.tispDueDate).trim()
       : null;
 
+    // Without DSTV serial permission, keep existing IUC values — never clear from a redacted form.
+    if (!canViewDstvSerial(req)) {
+      delete body.dstvDecoderSerial;
+      delete body.dstvExtraDecoderSerials;
+    }
+
     const presenceBefore = await resolveCustomerIntegrationPresence(id);
     if (presenceBefore && !presenceBefore.onTisp && !tispDueDate) {
       return res.status(400).json({
@@ -7576,11 +9469,15 @@ async function updateCustomer(req, res, next) {
       });
     }
 
+    const beforeCtx = await store.getCustomerContext(id);
+    const beforeCategoryCode = beforeCtx?.category_code || null;
+
     const {
       customer: updated,
       packageChanged,
       apartmentChanged,
       previousCustomerNumber,
+      previousApartmentNumber,
       ipChanged,
       previousIp,
       changes: fieldChanges,
@@ -7612,6 +9509,7 @@ async function updateCustomer(req, res, next) {
         productId: body.productId,
         ipAddress: body.ipAddress,
         dstvDecoderSerial: body.dstvDecoderSerial,
+        dstvExtraDecoderSerials: body.dstvExtraDecoderSerials,
         ppoeUsername: body.ppoeUsername,
         ppoePassword: body.ppoePassword,
         tispPassword: body.tispPassword,
@@ -7626,26 +9524,48 @@ async function updateCustomer(req, res, next) {
 
     let tisp = { ok: true, skipped: true };
     let zoho = { ok: true, skipped: true };
+    let oltCleared = false;
 
     if (updated?.status === "active") {
       const syncResult = await syncIntegrationsOnCustomerUpdate(id, {
-        createInitialInvoice,
-        createRecurringInvoice,
+        // Apartment renumber syncs Zoho/TISP only — never create/email signup invoices.
+        createInitialInvoice: apartmentChanged ? false : createInitialInvoice,
+        createRecurringInvoice: apartmentChanged ? false : createRecurringInvoice,
         updateZohoRecurring:
+          apartmentChanged ||
           updateZohoRecurring ||
           Boolean(tvCountChanged) ||
           Boolean(extraDecoderCountChanged),
         disregardExistingInvoices,
         tispDueDate: tispDueDate || undefined,
+        tispDueDateEdited: body.tispDueDateEdited === true,
+        recurringFromDueDate: apartmentChanged
+          ? false
+          : body.recurringFromDueDate === true,
         apartmentChanged: Boolean(apartmentChanged),
         previousCustomerNumber: previousCustomerNumber || undefined,
+        previousApartmentNumber: previousApartmentNumber || undefined,
         previousIp: ipChanged ? previousIp || undefined : undefined,
-        newIp: ipChanged
+        newIp: apartmentChanged
           ? updated?.ipAddress || body.ipAddress || undefined
-          : undefined,
+          : ipChanged
+            ? updated?.ipAddress || body.ipAddress || undefined
+            : undefined,
       });
       tisp = syncResult.tisp;
       zoho = syncResult.zoho;
+
+      if (apartmentChanged) {
+        // ONU port is apartment-specific — clear so pause/disconnect cannot hit the old ONU.
+        try {
+          oltCleared = await store.clearCustomerOnuMapping(id);
+        } catch (e) {
+          console.warn(
+            "OLT mapping clear after apartment edit failed:",
+            e.message
+          );
+        }
+      }
 
       if (
         (tvCountChanged || extraDecoderCountChanged) &&
@@ -7680,6 +9600,19 @@ async function updateCustomer(req, res, next) {
       }
     }
 
+    let iptv = { ok: true, skipped: true, reason: "package_unchanged" };
+    if (packageChanged) {
+      iptv = await syncCustomerMediaServerForPackageChange(id, {
+        beforeCategoryCode,
+      });
+      if (!iptv.ok && !iptv.skipped) {
+        console.warn(
+          `media server sync after package edit failed for customer ${id}:`,
+          iptv.error
+        );
+      }
+    }
+
     const customer = await attachTispDueDate(await store.getCustomerById(id));
 
     notifyCustomersChanged(id, "updated");
@@ -7701,21 +9634,55 @@ async function updateCustomer(req, res, next) {
           : "";
       await logActivity({
         eventType: "customer_updated",
-        title: "Edit customer details",
+        title: apartmentChanged ? "Edit customer apartment" : "Edit customer details",
         message: `${customer?.firstName || ""} ${customer?.lastName || ""} (${
           customer?.customerNumber || id
-        })${detail}`.trim(),
+        })${detail}${
+          apartmentChanged && previousCustomerNumber
+            ? ` · ${previousCustomerNumber} → ${customer?.customerNumber || ""}`
+            : ""
+        }${oltCleared ? " · OLT ONU mapping cleared" : ""}${
+          apartmentChanged && tisp?.ok === false
+            ? ` · TISP not updated: ${tisp.error || "failed"}`
+            : apartmentChanged && tisp?.skipped !== true
+              ? " · TISP account moved"
+              : ""
+        }${
+          apartmentChanged && zoho?.ok === false
+            ? ` · Zoho not updated: ${zoho.error || "failed"}`
+            : apartmentChanged && zoho?.skipped !== true && zoho?.companyNameUpdated
+              ? " · Zoho company → new number"
+              : ""
+        }`.trim(),
         source: "admin",
-        status: "success",
+        status: tisp?.ok === false || zoho?.ok === false ? "failed" : "success",
         customerRef: customer?.customerNumber || null,
         referenceId: String(id),
         metadata: {
           packageChanged: Boolean(packageChanged),
           apartmentChanged: Boolean(apartmentChanged),
+          previousCustomerNumber: apartmentChanged
+            ? previousCustomerNumber || null
+            : null,
+          previousApartmentNumber: apartmentChanged
+            ? previousApartmentNumber || null
+            : null,
+          notifyCustomer: false,
           ipChanged: Boolean(ipChanged),
           previousIp: ipChanged ? previousIp || null : null,
-          newIp: ipChanged ? customer?.ipAddress || null : null,
-          changes: changeList,
+          newIp: ipChanged || apartmentChanged ? customer?.ipAddress || null : null,
+          oltCleared: Boolean(oltCleared),
+          changes: apartmentChanged
+            ? [
+                ...changeList,
+                ...apartmentMoveAuditChanges(
+                  previousCustomerNumber,
+                  customer?.customerNumber,
+                  tisp,
+                  zoho
+                ),
+              ]
+            : changeList,
         },
       });
     } catch (logErr) {
@@ -7723,10 +9690,16 @@ async function updateCustomer(req, res, next) {
     }
     return res.json({
       ok: true,
-      customer,
+      customer: redactCustomerDstvSerials(customer, req),
       tisp: tisp.ok === false ? { ok: false, error: tisp.error } : { ok: true, ...tisp },
       zoho,
+      iptv,
       packageChanged: Boolean(packageChanged),
+      apartmentChanged: Boolean(apartmentChanged),
+      previousCustomerNumber: apartmentChanged
+        ? previousCustomerNumber || null
+        : null,
+      olt: apartmentChanged ? { clearedMapping: Boolean(oltCleared) } : undefined,
     });
   } catch (err) {
     if (err.message && !err.statusCode) {
@@ -7736,29 +9709,276 @@ async function updateCustomer(req, res, next) {
   }
 }
 
+function noteError(res, err, next) {
+  if (err.statusCode) return res.status(err.statusCode).json({ error: err.message });
+  if (err.message) return res.status(400).json({ error: err.message });
+  return next(err);
+}
+
 async function listCustomerNotes(req, res, next) {
   try {
-    const { search, buildingId, subscriptionStatus, page, limit } = req.query;
+    const access = resolvePartnerAccessFromReq(req);
+    if (access.isPartner) {
+      return res.status(403).json({ error: "Notes are not available for partner accounts." });
+    }
+    const { search, buildingId, subscriptionStatus, noteStatus, page, limit } = req.query;
     const filters = {
       search,
       buildingId: buildingId ? Number(buildingId) : undefined,
       subscriptionStatus: subscriptionStatus || undefined,
+      noteStatus: noteStatus || undefined,
       page,
       limit,
     };
     applyPartnerCustomerListFilters(req, filters);
-    const result = await store.listCustomerNotes(filters);
-    const actionItems = require("../services/actionItemStore");
-    const followUps = await actionItems.openNoteFollowUpsForCustomers(
-      (result.data || []).map((customer) => customer.id)
-    );
-    result.data = (result.data || []).map((customer) => ({
-      ...customer,
-      noteFollowUp: followUps.get(customer.id) || null,
-    }));
+    const noteStore = require("../services/customerNoteStore");
+    const result = await noteStore.listNotes(filters);
     return res.json(result);
   } catch (err) {
-    return next(err);
+    return noteError(res, err, next);
+  }
+}
+
+async function assertCustomerForNotes(req, customerId) {
+  const customer = await store.getCustomerById(customerId);
+  if (!customer || hideCustomerOutsidePartnerScope(req, customer)) {
+    const err = new Error("Customer not found");
+    err.statusCode = 404;
+    throw err;
+  }
+  return customer;
+}
+
+async function listCustomerNoteItems(req, res, next) {
+  try {
+    const id = Number(req.params.id);
+    await assertCustomerForNotes(req, id);
+    const noteStore = require("../services/customerNoteStore");
+    const notes = await noteStore.listForCustomer(id);
+    return res.json({ ok: true, notes });
+  } catch (err) {
+    return noteError(res, err, next);
+  }
+}
+
+function readNoteAction(body) {
+  const action = body?.action;
+  if (!action || !action.typeKey) return null;
+  const priority = ["low", "normal", "high", "urgent"].includes(action.priority)
+    ? action.priority
+    : "normal";
+  const taggedUserIds = Array.isArray(action.taggedUserIds)
+    ? action.taggedUserIds
+    : Array.isArray(action.assigneeIds)
+      ? action.assigneeIds
+      : [];
+  return {
+    typeKey: String(action.typeKey || "").trim(),
+    dueDate: action.dueDate || null,
+    priority,
+    taggedUserIds,
+    notifyCustomer: action.notifyCustomer === true,
+  };
+}
+
+async function startNoteAction(req, customerId, note, action) {
+  if (!action?.typeKey) throw new Error("Choose an action for this note");
+  if (!hasReqPermission(req, "action_items.create")) {
+    const err = new Error("You don't have permission to start an action");
+    err.statusCode = 403;
+    throw err;
+  }
+  if (!action.taggedUserIds.length) {
+    throw new Error("Tag at least one user to handle the action");
+  }
+  const noteStore = require("../services/customerNoteStore");
+  if (note.status === "resolved") {
+    throw new Error("Reopen the note before starting an action");
+  }
+  if (noteStore.actionStillOpen(note)) {
+    throw new Error("This note already has an open action");
+  }
+  const actionItems = require("../services/actionItemStore");
+  const item = await actionItems.createActionItem(
+    {
+      typeKey: action.typeKey,
+      customerId,
+      description: String(note.body || "").slice(0, 2000),
+      dueDate: action.dueDate || null,
+      priority: action.priority,
+      assigneeIds: action.taggedUserIds,
+      notifyCustomer: action.notifyCustomer === true,
+    },
+    { actor: req.user }
+  );
+  const updated = await noteStore.linkAction(customerId, note.id, item.id, {
+    markActioned: true,
+    actorId: req.user?.id,
+  });
+  let staffEmail = { sent: 0, skipped: true };
+  try {
+    const reminders = require("../services/noteFollowUpReminderEmails");
+    staffEmail = await reminders.emailTaggedNoteAssignees(item);
+  } catch (emailErr) {
+    console.warn("note action email failed:", emailErr?.message || emailErr);
+  }
+  return { note: updated, actionItem: item, staffEmailed: Number(staffEmail?.sent || 0) };
+}
+
+async function createCustomerNoteItem(req, res, next) {
+  try {
+    const id = Number(req.params.id);
+    const customer = await assertCustomerForNotes(req, id);
+    const noteStore = require("../services/customerNoteStore");
+    let note = await noteStore.createNote(id, {
+      body: req.body?.body ?? req.body?.notes,
+      actorId: req.user?.id,
+    });
+    let actionItem = null;
+    let actionError = null;
+    let staffEmailed = 0;
+    const action = readNoteAction(req.body);
+    if (action) {
+      try {
+        const started = await startNoteAction(req, id, note, action);
+        note = started.note;
+        actionItem = started.actionItem;
+        staffEmailed = started.staffEmailed || 0;
+      } catch (actionErr) {
+        actionError = actionErr.message || "Could not start the action";
+      }
+    }
+    notifyCustomersChanged(id, "updated");
+    try {
+      await logActivity({
+        eventType: "customer_updated",
+        title: actionItem ? "Customer note actioned" : "Customer note",
+        message: actionItem
+          ? `${customer.customerNumber || id}: ${actionItem.typeName || "Action"} started from a note`
+          : `${customer.customerNumber || id} note added`,
+        source: "admin",
+        status: "success",
+        customerRef: customer.customerNumber || null,
+        referenceId: String(id),
+        actor: req.user,
+      });
+    } catch (logErr) {
+      console.error("activity log (customer note) failed:", logErr.message);
+    }
+    const fresh = await store.getCustomerById(id);
+    return res.status(201).json({
+      ok: true,
+      note,
+      customer: fresh,
+      actionItem: actionItem
+        ? {
+            id: actionItem.id,
+            title: actionItem.title,
+            status: actionItem.status,
+            dueDate: actionItem.dueDate,
+            typeKey: actionItem.typeKey,
+            typeName: actionItem.typeName,
+          }
+        : null,
+      staffEmailed,
+      actionError,
+    });
+  } catch (err) {
+    return noteError(res, err, next);
+  }
+}
+
+async function updateCustomerNoteItem(req, res, next) {
+  try {
+    const id = Number(req.params.id);
+    const noteId = Number(req.params.noteId);
+    const customer = await assertCustomerForNotes(req, id);
+    const noteStore = require("../services/customerNoteStore");
+    const note = await noteStore.setStatus(id, noteId, req.body?.status, req.user?.id);
+    const label =
+      note.status === "resolved" ? "resolved" : note.status === "actioned" ? "actioned" : "reopened";
+    try {
+      await logActivity({
+        eventType: "customer_updated",
+        title: "Customer note",
+        message: `${customer.customerNumber || id} note ${label}`,
+        source: "admin",
+        status: "success",
+        customerRef: customer.customerNumber || null,
+        referenceId: String(id),
+        actor: req.user,
+      });
+    } catch (logErr) {
+      console.error("activity log (customer note status) failed:", logErr.message);
+    }
+    return res.json({ ok: true, note });
+  } catch (err) {
+    return noteError(res, err, next);
+  }
+}
+
+async function actionCustomerNoteItem(req, res, next) {
+  try {
+    const id = Number(req.params.id);
+    const noteId = Number(req.params.noteId);
+    const customer = await assertCustomerForNotes(req, id);
+    const noteStore = require("../services/customerNoteStore");
+    const existing = await noteStore.getForCustomer(id, noteId);
+    if (!existing) return res.status(404).json({ error: "Note not found" });
+    const started = await startNoteAction(req, id, existing, {
+      typeKey: req.body?.typeKey,
+      dueDate: req.body?.dueDate || null,
+      priority: ["low", "normal", "high", "urgent"].includes(req.body?.priority)
+        ? req.body.priority
+        : "normal",
+      taggedUserIds: Array.isArray(req.body?.taggedUserIds) ? req.body.taggedUserIds : [],
+      notifyCustomer: req.body?.notifyCustomer === true,
+    });
+    notifyCustomersChanged(id, "updated");
+    try {
+      await logActivity({
+        eventType: "customer_updated",
+        title: "Customer note actioned",
+        message: `${customer.customerNumber || id}: ${started.actionItem.typeName || "Action"} started from a note`,
+        source: "admin",
+        status: "success",
+        customerRef: customer.customerNumber || null,
+        referenceId: String(id),
+        actor: req.user,
+      });
+    } catch (logErr) {
+      console.error("activity log (customer note action) failed:", logErr.message);
+    }
+    return res.status(201).json({
+      ok: true,
+      note: started.note,
+      actionItem: {
+        id: started.actionItem.id,
+        title: started.actionItem.title,
+        status: started.actionItem.status,
+        dueDate: started.actionItem.dueDate,
+        typeKey: started.actionItem.typeKey,
+        typeName: started.actionItem.typeName,
+      },
+      staffEmailed: started.staffEmailed || 0,
+    });
+  } catch (err) {
+    return noteError(res, err, next);
+  }
+}
+
+async function deleteCustomerNoteItem(req, res, next) {
+  try {
+    const id = Number(req.params.id);
+    const noteId = Number(req.params.noteId);
+    await assertCustomerForNotes(req, id);
+    const noteStore = require("../services/customerNoteStore");
+    await noteStore.deleteNote(id, noteId);
+    notifyCustomersChanged(id, "updated");
+    const customer = await store.getCustomerById(id);
+    return res.json({ ok: true, customer });
+  } catch (err) {
+    return noteError(res, err, next);
   }
 }
 
@@ -7772,11 +9992,24 @@ async function getCustomerNoteFollowUp(req, res, next) {
   }
 }
 
+async function listNoteTaggableUsers(_req, res, next) {
+  try {
+    const actionItems = require("../services/actionItemStore");
+    const users = await actionItems.listAssignableUsers();
+    return res.json({
+      ok: true,
+      users: users.map(({ id, name, jobTitle }) => ({ id, name, jobTitle })),
+    });
+  } catch (err) {
+    return next(err);
+  }
+}
+
 async function updateCustomerNotes(req, res, next) {
   try {
     const id = Number(req.params.id);
     const customer = await attachTispDueDate(
-      await store.updateCustomerNotes(id, req.body?.notes)
+      await store.updateCustomerNotes(id, req.body?.notes, req.user?.id)
     );
     notifyCustomersChanged(id, "updated");
     try {
@@ -7804,11 +10037,15 @@ async function updateCustomerNotes(req, res, next) {
         const priority = ["low", "normal", "high", "urgent"].includes(requested?.priority)
           ? requested.priority
           : "normal";
+        const taggedUserIds = Array.isArray(requested?.taggedUserIds)
+          ? requested.taggedUserIds
+          : null;
         if (existing) {
           const patch = { description: noteText.slice(0, 2000) };
           if (requested) {
             patch.dueDate = requested.dueDate || null;
             patch.priority = priority;
+            if (taggedUserIds?.length) patch.assigneeIds = taggedUserIds;
           }
           const item = await actionItems.updateActionItem(existing.id, patch, {
             actor: req.user,
@@ -7830,8 +10067,11 @@ async function updateCustomerNotes(req, res, next) {
               description: noteText.slice(0, 2000),
               dueDate: requested.dueDate || null,
               priority,
-              assigneeIds:
-                canSeeReminders && req.user?.id ? [Number(req.user.id)] : [],
+              assigneeIds: taggedUserIds?.length
+                ? taggedUserIds
+                : canSeeReminders && req.user?.id
+                  ? [Number(req.user.id)]
+                  : [],
               notifyCustomer: false,
             },
             { actor: req.user }
@@ -7844,6 +10084,8 @@ async function updateCustomerNotes(req, res, next) {
             status: item.status,
             created: true,
           };
+          const noteStore = require("../services/customerNoteStore");
+          await noteStore.attachActionToNewestWithoutOne(id, item.id);
         }
       } catch (followErr) {
         followUp = {
@@ -8315,12 +10557,38 @@ async function getCustomerPayments(req, res, next) {
 
 async function getCustomerInvoices(req, res, next) {
   try {
-    const customer = await store.getCustomerById(Number(req.params.id));
+    let customer = await store.getCustomerById(Number(req.params.id));
     if (!customer) {
       return res.status(404).json({ error: "Customer not found" });
     }
 
     const zoho = await fetchCustomerZohoInvoices(customer);
+
+    let overdueAlign = null;
+    // Invariant: never leave Active on TISP/dashboard when Zoho is overdue.
+    // Run for any non-cancelled customer with unpaid Books invoices — align
+    // itself skips when there is nothing overdue or nothing to cut.
+    if (Number(zoho?.unpaidCount) > 0 && customer.status !== "cancelled") {
+      try {
+        customer = await attachTispDueDate(customer);
+        const {
+          alignCustomerFromLiveBilling,
+        } = require("../services/overdueTispEnforcement");
+        overdueAlign = await alignCustomerFromLiveBilling({
+          customerId: customer.id,
+          customer,
+          invoices: zoho.invoices || [],
+          tispDueDate: customer.tispDueDate || null,
+        });
+      } catch (e) {
+        console.warn(
+          `overdue TISP align on invoice load failed for ${customer.customerNumber}:`,
+          e.message
+        );
+        overdueAlign = { ok: false, error: e.message || "align failed" };
+      }
+    }
+
     return res.json({
       invoices: zoho.invoices,
       zohoLinked: zoho.linked,
@@ -8334,6 +10602,7 @@ async function getCustomerInvoices(req, res, next) {
       creditBalance: Number(zoho.creditBalance) > 0 ? Number(zoho.creditBalance) : 0,
       hasFormerTenantInvoices: zoho.hasFormerTenantInvoices === true,
       formerTenantInvoiceCount: Number(zoho.formerTenantInvoiceCount) || 0,
+      overdueAlign,
     });
   } catch (err) {
     return next(err);
@@ -8384,6 +10653,8 @@ async function retryBillingOnboarding(req, res, next) {
         : body.paymentCoversDecoder === false
           ? false
           : undefined;
+    let paymentDate = null;
+    let serviceDueDate = null;
 
     if (paymentAlreadyMade) {
       if (!["mpesa", "paystack", "bank"].includes(paymentMethod)) {
@@ -8416,6 +10687,19 @@ async function retryBillingOnboarding(req, res, next) {
             (coverage.hasDstv ? ", and/or DSTV decoder)" : ")"),
         });
       }
+      const parsedPaymentDate = parsePaymentMadeOn(
+        body.paymentDate || body.paymentMadeOn
+      );
+      if (!parsedPaymentDate.ok) {
+        return res.status(400).json({ error: parsedPaymentDate.error });
+      }
+      paymentDate = parsedPaymentDate.date;
+      serviceDueDate = resolveAdvancePaymentDueDate({
+        paymentDate,
+        paymentFrequency: customer.paymentFrequency,
+        customPeriodDays: customer.customPeriodDays,
+        coversPackage: coverage.includePackage === true,
+      });
     }
 
     syncCooldown.assertSyncAllowed(id);
@@ -8428,6 +10712,8 @@ async function retryBillingOnboarding(req, res, next) {
         skipEmail: paymentAlreadyMade,
         replaceFormerTenant: true,
         paymentAlreadyMade,
+        paymentDate: paymentAlreadyMade ? paymentDate : undefined,
+        serviceDueDate: serviceDueDate || undefined,
         paymentMethod: paymentAlreadyMade ? paymentMethod : undefined,
         mpesaCode:
           paymentAlreadyMade && paymentMethod === "mpesa" ? mpesaCode : undefined,
@@ -8452,6 +10738,20 @@ async function retryBillingOnboarding(req, res, next) {
           error: billing.error || "Billing onboarding failed",
           billing,
         });
+      }
+
+      if (serviceDueDate && !isDstvOnlyRecord(customer)) {
+        const dueSyncError = await syncNewCustomerToTisp(
+          id,
+          customer.customerNumber,
+          { dueDate: serviceDueDate, preferUpdate: true }
+        );
+        if (dueSyncError) {
+          console.warn(
+            "advance payment due date sync failed:",
+            dueSyncError
+          );
+        }
       }
 
       const updatedCustomer = await store.getCustomerById(id);
@@ -8498,6 +10798,8 @@ async function retryBillingOnboarding(req, res, next) {
                   mpesaCode || paystackReference || bankReference
                     ? ` ${mpesaCode || paystackReference || bankReference}`
                     : ""
+                }${paymentDate ? ` on ${paymentDate}` : ""}${
+                  serviceDueDate ? ` · due ${serviceDueDate}` : ""
                 }`
               : invoice.emailed
                 ? "emailed"
@@ -8653,6 +10955,7 @@ async function refreshCustomerStatus(req, res, next) {
                     dueDate:
                       ctx.tisp_due_date || TISP_STANDARD_DUE_DATE,
                     preferUpdate: true,
+                    allowMissingAccountCreate: false,
                   });
                   tispMigrated = true;
                   await store.updateCustomerTispSync(id, "synced", null);
@@ -8682,6 +10985,32 @@ async function refreshCustomerStatus(req, res, next) {
 
       customer = await attachTispDueDate(await store.getCustomerById(id));
 
+      let overdueAlign = null;
+      try {
+        const {
+          alignCustomerFromLiveBilling,
+        } = require("../services/overdueTispEnforcement");
+        overdueAlign = await alignCustomerFromLiveBilling({
+          customerId: id,
+          customer,
+          invoices: zoho?.invoices || [],
+          tispDueDate: customer.tispDueDate || null,
+        });
+        if (
+          overdueAlign &&
+          (overdueAlign.locallySuspended === true ||
+            (overdueAlign.ok && !overdueAlign.skipped))
+        ) {
+          customer = await attachTispDueDate(await store.getCustomerById(id));
+        }
+      } catch (e) {
+        console.warn(
+          `overdue TISP align on refresh failed for customer ${id}:`,
+          e.message
+        );
+        overdueAlign = { ok: false, error: e.message || "align failed" };
+      }
+
       return res.json({
         customer,
         events,
@@ -8691,11 +11020,134 @@ async function refreshCustomerStatus(req, res, next) {
           refreshed: tispRefreshed,
           migrated: tispMigrated,
           dueDate: customer.tispDueDate || null,
+          overdueAlign,
         },
       });
     } finally {
       syncCooldown.recordSync(id);
     }
+  } catch (err) {
+    return next(err);
+  }
+}
+
+async function confirmAdvancePayment(req, res, next) {
+  try {
+    const method = String(req.body?.method || "").trim().toLowerCase();
+    const reference = String(req.body?.reference || "").trim();
+    if (!["mpesa", "paystack", "bank"].includes(method)) {
+      return res.status(400).json({ error: "Payment method is required" });
+    }
+    if (!reference) {
+      return res.json({
+        found: false,
+        reference: "",
+        mpesa: { found: false },
+        zoho: { found: false },
+      });
+    }
+
+    const key = reference.toUpperCase();
+    const { findCustomerPaymentByReference_JS } = require("./zoho.controller");
+
+    const [mpesaRows, zohoRows, zohoLive] = await Promise.all([
+      query(
+        `SELECT id, amount, mpesa_receipt, account_reference, status, transaction_date
+         FROM payment_transactions
+         WHERE status = 'SUCCESS'
+           AND (
+             UPPER(TRIM(mpesa_receipt)) = ?
+             OR UPPER(TRIM(account_reference)) = ?
+           )
+         ORDER BY id DESC
+         LIMIT 1`,
+        [key, key]
+      ).catch((err) => {
+        console.warn("Advance payment M-Pesa lookup failed:", err.message);
+        return [];
+      }),
+      query(
+        `SELECT payment_id, amount, reference_number, payment_date
+         FROM zoho_customer_payments
+         WHERE UPPER(TRIM(reference_number)) = ?
+         ORDER BY synced_at DESC
+         LIMIT 1`,
+        [key]
+      ).catch((err) => {
+        console.warn("Advance payment Zoho snapshot lookup failed:", err.message);
+        return [];
+      }),
+      findCustomerPaymentByReference_JS(reference).catch((err) => {
+        console.warn("Advance payment Zoho lookup failed:", err.message);
+        return null;
+      }),
+    ]);
+
+    const mpesa = mpesaRows[0] || null;
+    const zohoStored = zohoRows[0] || null;
+    const zohoHit = zohoLive?.payment_id ? zohoLive : null;
+    const zohoFound = Boolean(zohoStored || zohoHit);
+    const found = Boolean(mpesa) || zohoFound;
+    const amount =
+      mpesa?.amount != null
+        ? Number(mpesa.amount)
+        : zohoHit?.amount != null
+          ? Number(zohoHit.amount)
+          : zohoStored?.amount != null
+            ? Number(zohoStored.amount)
+            : null;
+
+    return res.json({
+      found,
+      reference,
+      amount: Number.isFinite(amount) ? amount : null,
+      mpesa: {
+        found: Boolean(mpesa),
+        receipt: mpesa?.mpesa_receipt || null,
+        amount: mpesa?.amount != null ? Number(mpesa.amount) : null,
+      },
+      zoho: {
+        found: zohoFound,
+        paymentId: zohoHit?.payment_id || zohoStored?.payment_id || null,
+        amount:
+          zohoHit?.amount != null
+            ? Number(zohoHit.amount)
+            : zohoStored?.amount != null
+              ? Number(zohoStored.amount)
+              : null,
+      },
+    });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+async function checkCustomerIp(req, res, next) {
+  try {
+    const ip = String(req.query.ip || "").trim();
+    if (!ip) return res.status(400).json({ error: "ip is required" });
+    const result = await store.checkCustomerIpAvailability(ip);
+    return res.json(result);
+  } catch (err) {
+    return next(err);
+  }
+}
+
+async function suggestCustomerIp(req, res, next) {
+  try {
+    const buildingId = Number(req.query.buildingId);
+    if (!Number.isInteger(buildingId) || buildingId <= 0) {
+      return res.status(400).json({ error: "buildingId is required" });
+    }
+    const building = await store.getBuildingById(buildingId);
+    if (!building) {
+      return res.status(404).json({ error: "Building not found" });
+    }
+    const plan = await store.suggestNextCustomerIps(building, {
+      prefix: req.query.prefix,
+      limit: req.query.limit,
+    });
+    return res.json(plan);
   } catch (err) {
     return next(err);
   }
@@ -8734,6 +11186,36 @@ async function previewShopCustomerNumber(req, res, next) {
   }
 }
 
+async function dismissFormerTenantPrompt(req, res, next) {
+  try {
+    const id = Number(req.params.id);
+    const customer = await store.getCustomerById(id);
+    if (!customer) {
+      return res.status(404).json({ error: "Customer not found" });
+    }
+
+    const updated = await store.dismissFormerTenantPrompt(id);
+    invalidateCustomerZoho(id);
+
+    try {
+      await logActivity({
+        eventType: "former_tenant_prompt_dismissed",
+        title: "Former-tenant Zoho warning dismissed",
+        message: `${customer.customerNumber} — Zoho contact was updated directly in Zoho Books`,
+        source: "admin",
+        status: "success",
+        customerRef: customer.customerNumber,
+      });
+    } catch (e) {
+      console.error("dismiss former tenant prompt activity log failed:", e.message);
+    }
+
+    return res.json({ ok: true, customer: updated });
+  } catch (err) {
+    return next(err);
+  }
+}
+
 async function getCustomerTransactions(req, res, next) {
   try {
     const customer = await store.getCustomerById(Number(req.params.id));
@@ -8750,21 +11232,31 @@ async function getCustomerTransactions(req, res, next) {
 module.exports = {
   listCustomers,
   listCustomerNotes,
+  listCustomerNoteItems,
+  createCustomerNoteItem,
+  updateCustomerNoteItem,
+  actionCustomerNoteItem,
+  deleteCustomerNoteItem,
   lookupCustomerByNumber,
   exportCustomers,
   getCustomer,
   previewShopCustomerNumber,
+  suggestCustomerIp,
+  checkCustomerIp,
+  confirmAdvancePayment,
   getCustomerTransactions,
   getCustomerInvoices,
   getCustomerPayments,
   refreshCustomerStatus,
   refreshCustomersBatch,
   retryBillingOnboarding,
+  dismissFormerTenantPrompt,
   getUpgradeQuote,
   getDowngradeQuote,
   createCustomer,
   updateCustomer,
   updateCustomerNotes,
+  listNoteTaggableUsers,
   getCustomerNoteFollowUp,
   updateCustomerTvCount,
   convertCustomerType: convertCustomerTypeHandler,
@@ -8774,17 +11266,30 @@ module.exports = {
   changePaymentFrequency,
   switchApartment,
   cancelSubscription,
+  previewReinstateBilling,
+  reinstateSubscription,
   disconnectCustomer,
   pauseCustomer,
   resumeCustomer,
   pauseCustomerIndefinitely,
   restartIndefinitePause,
+  syncRecurringInvoiceToServiceDue,
   extendTispDueDateForCustomer,
+  updateCustomerOnTisp,
+  stopTispServiceToday,
   linkCustomerOlt,
   deleteCustomerPermanently,
   bulkCancelSubscriptions,
   createOnTisp: createOnTispHandler,
   bulkCreateOnTisp: bulkCreateOnTispHandler,
+  createOnMediaServer: createOnMediaServerHandler,
+  bulkCreateOnMediaServer: bulkCreateOnMediaServerHandler,
+  /** Exported for unit tests — disconnect/cancel IPTV media-server stop. */
+  stopIptvForCustomer,
+  isApartonetCustomer,
+  syncNewCustomerToMediaServer,
+  syncCustomerMediaServerForPackageChange,
+  resolveDefaultMediaServerPackageId,
   apartmentHistory,
   downloadImportTemplate,
   importCustomers,

@@ -16,6 +16,7 @@
     "db:cleanup-enaki-test": "node scripts/cleanup-enaki-test-customers.js",
     "db:backfill-activity": "node scripts/backfill-activity.js",
     "db:import-logs": "node scripts/import-logs-to-mysql.js",
+    "logs:archive": "node jobs/archiveLogs.js",
     "build:admin": "cd admin && npm install && npm run build",
     "build": "yarn build:admin",
     "dev:admin": "cd admin && yarn dev",

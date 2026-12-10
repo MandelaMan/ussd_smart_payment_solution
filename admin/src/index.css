@@ -5,7 +5,11 @@
 :root {
   --app-height: 100svh;
   --app-top: 0px;
-  --app-bottom-inset: max(0px, calc(100dvh - var(--app-height, 100dvh)));
+  --app-safe-top: env(safe-area-inset-top, 0px);
+  --app-safe-bottom: env(safe-area-inset-bottom, 0px);
+  /* Distance from the layout-viewport bottom to the visible safe bottom. */
+  --app-fixed-bottom: var(--app-safe-bottom);
+  --app-bottom-inset: var(--app-fixed-bottom);
   --list-page-sticky-top: 0px;
 }
 
@@ -117,7 +121,9 @@ input[disabled],
   cursor: not-allowed;
 }
 
-@media (max-width: 47.99em) {
+/* Chakra `lg` is 1024px. Below that the sidebar is off-canvas, so the
+   bottom nav and fixed page header must stay visible (not only under 768px). */
+@media (max-width: 1023px) {
   /*
    * iOS Safari zooms the page when focused controls are < 16px.
    * Chakra token styles beat a plain font-size rule, so force 16px.
@@ -137,11 +143,12 @@ input[disabled],
   }
 
   /*
-   * Floating pill sits 8px from the visible bottom. Safe-area as `bottom`
-   * opened the dead strip under the pill; the shell is locked to the visual
-   * viewport instead. Class is versioned (v5) so stale SW CSS cannot restore it.
+   * Floating pill sits 8px above the shell's safe bottom. The shell itself is
+   * the visual viewport, so this is not a safe-area offset (that painted a
+   * dead strip). Class is versioned (v6) so a stale stylesheet cannot
+   * restore the old position or hide the bar below 1024px.
    */
-  .sul-mobile-nav-v5 {
+  .sul-mobile-nav-v6 {
     position: absolute !important;
     left: 0 !important;
     right: 0 !important;
@@ -160,17 +167,19 @@ input[disabled],
     transform: none !important;
   }
 
-  .sul-mobile-nav-v5 nav {
+  .sul-mobile-nav-v6 nav {
     pointer-events: auto !important;
     margin: 0 12px !important;
   }
 
-  /* Keep the floating pill from covering modal/sheet footers. */
-  body:has([aria-modal="true"]) .sul-mobile-nav-v5 {
+  /* Hide the pill only while a dialog is actually open, not while a closed
+     or kept-alive dialog node is still in the document. */
+  body:has([aria-modal="true"]:not([hidden])) .sul-mobile-nav-v6 {
     display: none !important;
   }
 
   /* Legacy selectors — neutralize any cached stylesheet still targeting them. */
+  .sul-mobile-nav-v5,
   .sul-mobile-nav-v4,
   .sul-mobile-nav-v3,
   .sul-mobile-nav-v2,
@@ -180,7 +189,7 @@ input[disabled],
 
   .mobile-page-header {
     position: fixed !important;
-    top: 0 !important;
+    top: var(--app-top, 0px) !important;
     left: 0 !important;
     right: 0 !important;
     z-index: 40 !important;
@@ -190,7 +199,8 @@ input[disabled],
   }
 }
 
-@media (min-width: 48em) {
+@media (min-width: 1024px) {
+  .sul-mobile-nav-v6,
   .sul-mobile-nav-v5,
   .sul-mobile-nav-v4,
   .sul-mobile-nav-v3,

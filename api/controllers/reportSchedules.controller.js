@@ -1,5 +1,14 @@
 const store = require("../services/reportScheduleStore");
 
+async function listScheduleRecipients(req, res, next) {
+  try {
+    const recipients = await store.listRecipientChoices();
+    return res.json({ recipients });
+  } catch (err) {
+    return next(err);
+  }
+}
+
 async function listReportSchedules(req, res, next) {
   try {
     const schedules = await store.listSchedules();
@@ -59,6 +68,7 @@ async function listReportScheduleRuns(req, res, next) {
 }
 
 module.exports = {
+  listScheduleRecipients,
   listReportSchedules,
   createReportSchedule,
   updateReportScheduleActive,

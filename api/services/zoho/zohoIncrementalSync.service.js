@@ -213,6 +213,18 @@ async function syncZohoModule(moduleKey, options = {}) {
     },
   });
 
+  if (moduleKey === "customerpayments" && !pausedForBudget) {
+    try {
+      const { repairMpesaPaystackDeposits_JS } = require("../../controllers/zoho.controller");
+      await repairMpesaPaystackDeposits_JS();
+    } catch (err) {
+      syncLog.warn("mpesa_deposit_repair_failed", {
+        error: err.message,
+        correlationId,
+      });
+    }
+  }
+
   const durationMs = Date.now() - started;
   const result = {
     ok: true,

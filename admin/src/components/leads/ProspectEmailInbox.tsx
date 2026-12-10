@@ -20,7 +20,7 @@ import {
   FiSend,
   FiX,
 } from "react-icons/fi";
-import { useDebouncedValue } from "../../hooks/useDebouncedValue";
+import { DeferredSearchInput } from "../ui/DeferredSearchInput";
 import { useMobileViewport } from "../../hooks/useMobileViewport";
 import { useVisibilityRefresh } from "../../hooks/useVisibilityRefresh";
 import {
@@ -142,8 +142,7 @@ export function ProspectEmailInbox({ initialLeadId = null }: Props) {
   const isMobile = useMobileViewport();
   const [prospects, setProspects] = useState<Lead[]>([]);
   const [loading, setLoading] = useState(true);
-  const [searchInput, setSearchInput] = useState("");
-  const search = useDebouncedValue(searchInput);
+  const [search, setSearch] = useState("");
   const [selectedId, setSelectedId] = useState<number | null>(initialLeadId);
   const [selected, setSelected] = useState<Lead | null>(null);
   const [messages, setMessages] = useState<CustomerEmailMessage[]>([]);
@@ -256,9 +255,9 @@ export function ProspectEmailInbox({ initialLeadId = null }: Props) {
           res.lead.email ||
           ""
         ).trim();
-        setTo(emailAddr);
 
         if (!opts?.silent) {
+          setTo(emailAddr);
           const last = res.messages[res.messages.length - 1];
           setSubject(
             last?.subject
@@ -288,8 +287,8 @@ export function ProspectEmailInbox({ initialLeadId = null }: Props) {
   });
 
   useEffect(() => {
-    if (initialLeadId) void openChat(initialLeadId);
-  }, [initialLeadId, openChat]);
+    if (initialLeadId && initialLeadId !== selectedId) void openChat(initialLeadId);
+  }, [initialLeadId, selectedId, openChat]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -422,11 +421,11 @@ export function ProspectEmailInbox({ initialLeadId = null }: Props) {
                   </Button>
                 ) : null}
               </Flex>
-              <Input
+              <DeferredSearchInput
                 size="sm"
                 placeholder="Search name or email…"
-                value={searchInput}
-                onChange={(e) => setSearchInput(e.target.value)}
+                value={search}
+                onChange={setSearch}
                 borderRadius="md"
                 bg={fieldControlStyles.bg}
                 boxShadow={fieldControlStyles.boxShadow}
@@ -790,9 +789,6 @@ export function ProspectEmailInbox({ initialLeadId = null }: Props) {
           <Dialog.Title>Add email prospect</Dialog.Title>
         </Dialog.Header>
         <Dialog.Body>
-          <Text fontSize="sm" color="fg.muted" mb={3}>
-            Minimal details for someone who is not a customer yet.
-          </Text>
           <Stack gap={3}>
             <Field.Root required>
               <Field.Label>Name</Field.Label>

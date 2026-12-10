@@ -26,16 +26,7 @@ type Column =
   | "action";
 
 const MODULE_COLUMNS: Record<string, Column[]> = {
-  "billing-gaps": [
-    "issueType",
-    "frequency",
-    "lastInvoice",
-    "lastPayment",
-    "tispDue",
-    "outstanding",
-    "issue",
-    "action",
-  ],
+  "billing-gaps": ["issueType", "issue", "outstanding", "action"],
   "manual-review": ["issue", "action"],
 };
 
@@ -84,9 +75,10 @@ export function BillingModulePage() {
     >
       {module.id === "billing-gaps" && (
         <Text fontSize="xs" color="fg.muted" mb={1} display={{ base: "none", lg: "block" }}>
-          Browse is limited to 10 local records to protect Zoho API limits. Search a customer to
-          live-check Zoho invoices, payments, and TISP connection — mismatches are flagged; “No gaps”
-          confirms they are up to date.
+          Each row says what is out of sync. Fix suspends or restores service, creates the missing
+          invoice, links Zoho, applies an M-Pesa payment, or emails the customer. Expand a row for
+          dates and the other steps. Browse is limited to 10 local records; search a customer to
+          live-check Zoho and TISP.
         </Text>
       )}
       <BillingCustomerTable

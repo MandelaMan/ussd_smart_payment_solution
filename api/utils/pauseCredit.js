@@ -198,6 +198,72 @@ function pauseFrequencyLabel(paymentFrequency) {
   return "monthly";
 }
 
+function billingToday(timeZone = DEFAULT_TZ) {
+  return moment.tz(timeZone).format("YYYY-MM-DD");
+}
+
+/** Standing pause allowance, included in the customer pause email. */
+const PAUSE_POLICY_TEXT =
+  "Each paid period you may pause for up to 1 week on a monthly plan, 2 weeks on a quarterly plan, or 1 month on a yearly plan. Those days can be used in shorter stays until the allowance for that period is finished. A new allowance starts after your next payment. Days you are away are credited to your next subscription.";
+
+function pausePlanLabel(paymentFrequency) {
+  const plan = pauseFrequencyLabel(paymentFrequency);
+  if (plan === "custom-period") return "custom-period";
+  return plan;
+}
+
+/**
+ * Customer-facing note of this plan's allowance and what remains after the stay.
+ * Open-ended pauses do not draw on the day allowance.
+ */
+function pauseAllowanceNote({
+  paymentFrequency,
+  customPeriodDays = null,
+  allowanceDays = null,
+  daysRemaining = null,
+  indefinite = false,
+} = {}) {
+  if (indefinite) {
+    return "This pause is open-ended and does not use your pause-day allowance. Internet and other services stay switched off, and recurring invoices stay stopped, until you ask us to restart.";
+  }
+  const allowance = Math.max(0, Number(allowanceDays) || 0);
+  if (allowance <= 0) return "";
+  const max = pauseMaxDuration(paymentFrequency, customPeriodDays);
+  const remaining = Math.max(0, Number(daysRemaining) || 0);
+  return `Your ${pausePlanLabel(paymentFrequency)} plan allows ${max.label} (${allowance} day${
+    allowance === 1 ? "" : "s"
+  }) per paid period. After this stay you have ${remaining} pause day${
+    remaining === 1 ? "" : "s"
+  } remaining.`;
+}
+
+/**
+ * When internet is switched off and when it is switched back on.
+ * Service stops on the day the pause is applied, even if the away period starts later.
+ */
+function pauseServiceSwitchNotice({
+  offDate,
+  onDate,
+  pauseStart = null,
+  indefinite = false,
+  timeZone = DEFAULT_TZ,
+} = {}) {
+  const off = formatDateOnly(offDate) || billingToday(timeZone);
+  if (indefinite) {
+    return `Your internet service will be switched off on ${off} and switched back on when you ask us to restart.`;
+  }
+  const on = formatDateOnly(onDate);
+  if (!on) {
+    return `Your internet service will be switched off on ${off}.`;
+  }
+  const start = formatDateOnly(pauseStart);
+  let sentence = `Your internet service will be switched off on ${off} and switched back on ${on}.`;
+  if (start && start > off) {
+    sentence += ` Internet stops on ${off}, even though the away period starts on ${start}.`;
+  }
+  return sentence;
+}
+
 function assertPauseDurationAllowed({
   pauseStart,
   pauseEnd,
@@ -289,6 +355,24 @@ function computePauseCredit({
     originalDueDate: originalDue,
     creditedDueDate,
   };
+}
+
+/**
+ * Due date to push to TISP/Zoho when a dated pause ends.
+ * Prefer the pre-pause original due. If that day has already passed
+ * (staff forgot to resume), use today so service actually comes back.
+ * Never use the TISP snapshot due from during the pause — that is often
+ * the forced stop day. Pending pause credit still applies on next payment.
+ */
+function resolveResumeDueDate(customer = {}, asOfDate = null) {
+  const today = formatDateOnly(asOfDate) || billingToday();
+  const original = formatDateOnly(
+    customer.pauseOriginalDueDate ||
+      customer.pause_original_due_date ||
+      null
+  );
+  if (original) return maxDateOnly(original, today) || today;
+  return today;
 }
 
 function resolveStoredPauseCredit(customer = {}) {
@@ -409,6 +493,11 @@ module.exports = {
   computePauseCreditAmount,
   computePauseCredit,
   resolveStoredPauseCredit,
+  resolveResumeDueDate,
   pauseStatusToRestore,
   nextRecurringStartAfterPause,
+  billingToday,
+  PAUSE_POLICY_TEXT,
+  pauseAllowanceNote,
+  pauseServiceSwitchNotice,
 };

@@ -182,3 +182,41 @@ export function canCreateCustomerOnTisp(customer: {
   }
   return !customer.tispDueDate;
 }
+
+const APARTONET_CATEGORY_CODES = new Set([
+  "internet_apartonet",
+  "internet_dstv_apartonet",
+]);
+
+export function isApartonetCustomer(customer: {
+  categoryCode?: string | null;
+}): boolean {
+  return APARTONET_CATEGORY_CODES.has(
+    String(customer.categoryCode || "").trim().toLowerCase()
+  );
+}
+
+/**
+ * Active Apartonet / Apartonet+DSTV customers that can be provisioned as real
+ * (non-test) accounts on the Startlyx media server.
+ */
+export function canCreateCustomerOnMediaServer(customer: {
+  status: "active" | "cancelled";
+  categoryCode?: string | null;
+  email?: string | null;
+  agencyEmail?: string | null;
+  customerType?: "C2B" | "B2B" | string | null;
+  iptvUserId?: string | null;
+}): boolean {
+  if (customer.status !== "active") return false;
+  if (!isApartonetCustomer(customer)) return false;
+  const email = String(customer.email || "").trim();
+  if (email.includes("@")) return true;
+  if (
+    String(customer.customerType || "").toUpperCase() === "B2B" &&
+    String(customer.agencyEmail || "").trim().includes("@")
+  ) {
+    return true;
+  }
+  return false;
+}

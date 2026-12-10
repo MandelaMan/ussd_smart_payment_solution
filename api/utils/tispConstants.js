@@ -8,10 +8,45 @@ const TISP_STANDARD_DUE_DATE = String(
 ).trim();
 
 /**
- * TISP SetClientDetails BillingCycle — always Monthly on INSERT and UPDATE.
- * Dashboard payment frequency (yearly/quarterly/custom) must never change this.
+ * TISP SetClientDetails BillingCycle values (dropdown on TISP):
+ * Monthly | Daily | Weekly | Quarterly | Annually
  */
 const TISP_BILLING_CYCLE = "Monthly";
+
+const TISP_BILLING_CYCLE_BY_FREQUENCY = {
+  daily: "Daily",
+  weekly: "Weekly",
+  monthly: "Monthly",
+  quarterly: "Quarterly",
+  yearly: "Annually",
+  annually: "Annually",
+  annual: "Annually",
+};
+
+const TISP_BILLING_CYCLE_WIRE_VALUES = [
+  "Daily",
+  "Weekly",
+  "Monthly",
+  "Quarterly",
+  "Annually",
+];
+
+/**
+ * Map dashboard payment frequency → TISP BillingCycle wire value.
+ * `yearly` becomes `Annually` (TISP label). Unknown / custom → Monthly.
+ */
+function mapTispBillingCycle(paymentFrequency) {
+  const raw = String(paymentFrequency || "").trim();
+  if (!raw) return TISP_BILLING_CYCLE;
+  const freq = raw.toLowerCase();
+  if (TISP_BILLING_CYCLE_BY_FREQUENCY[freq]) {
+    return TISP_BILLING_CYCLE_BY_FREQUENCY[freq];
+  }
+  const wire = TISP_BILLING_CYCLE_WIRE_VALUES.find(
+    (value) => value.toLowerCase() === freq
+  );
+  return wire || TISP_BILLING_CYCLE;
+}
 
 /**
  * TISP rejects blank StaticIPAddress ("StaticIPAddress Missing.").
@@ -40,6 +75,9 @@ function isTispPlaceholderIp(ip) {
 module.exports = {
   TISP_STANDARD_DUE_DATE,
   TISP_BILLING_CYCLE,
+  TISP_BILLING_CYCLE_BY_FREQUENCY,
+  TISP_BILLING_CYCLE_WIRE_VALUES,
+  mapTispBillingCycle,
   TISP_RELEASE_PLACEHOLDER_IP,
   TISP_PPOE_PLACEHOLDER_STATIC_IP,
   TISP_PPOE_PACKAGE_IP_POOL,

@@ -214,6 +214,17 @@ async function authenticate(req, res, next) {
     return res.status(401).json({ error: "Invalid or expired session" });
   }
 
+  const stagingBlock = require("../utils/stagingStaffGate").stagingStaffBlock(user);
+  if (stagingBlock) {
+    try {
+      await revokeAllSessionsForUser(user.id);
+    } catch {
+      /* still end the cookie session */
+    }
+    clearAllAuthCookies(res);
+    return res.status(401).json(stagingBlock.body);
+  }
+
   let impersonator = null;
   if (decoded.imp) {
     try {

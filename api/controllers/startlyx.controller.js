@@ -39,6 +39,10 @@ async function updateIptvSettings(req, res, next) {
         baseUrl: req.body?.baseUrl,
         adminEmail: req.body?.adminEmail,
         adminPassword: req.body?.adminPassword,
+        defaultPackageId:
+          req.body?.defaultPackageId ?? req.body?.default_package_id,
+        defaultPackageIdDstv:
+          req.body?.defaultPackageIdDstv ?? req.body?.default_package_id_dstv,
       },
       req.user?.id || null
     );
@@ -112,6 +116,36 @@ async function simulateIptvCustomer(req, res, next) {
   }
 }
 
+async function updateIptvUser(req, res, next) {
+  try {
+    const body = req.body || {};
+    const patch = {};
+    if (Object.prototype.hasOwnProperty.call(body, "email")) {
+      patch.email = body.email;
+    }
+    if (Object.prototype.hasOwnProperty.call(body, "username")) {
+      patch.username = body.username;
+    }
+    if (Object.prototype.hasOwnProperty.call(body, "phoneNumber")) {
+      patch.phone_number = body.phoneNumber;
+    } else if (Object.prototype.hasOwnProperty.call(body, "phone_number")) {
+      patch.phone_number = body.phone_number;
+    }
+    if (Object.prototype.hasOwnProperty.call(body, "address")) {
+      patch.address = body.address;
+    }
+    let user = await startlyx.updateUser(req.params.id, patch);
+    // Some Startlyx builds return an empty PATCH body — re-read so the UI gets fields.
+    if (!user?.email && !user?.username) {
+      user = await startlyx.getUser(req.params.id).catch(() => user);
+    }
+    return res.json({ ok: true, user });
+  } catch (err) {
+    if (err instanceof startlyx.StartlyxError) return sendStartlyxError(res, err);
+    return next(err);
+  }
+}
+
 async function disconnectIptvUser(req, res, next) {
   try {
     const result = await startlyx.disconnectUser(req.params.id);
@@ -144,6 +178,7 @@ module.exports = {
   listIptvPackages,
   listIptvUsers,
   simulateIptvCustomer,
+  updateIptvUser,
   disconnectIptvUser,
   reconnectIptvUser,
 };

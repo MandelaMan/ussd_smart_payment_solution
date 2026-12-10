@@ -36,16 +36,41 @@
           window.navigator.standalone === true;
         if (isPwa) document.documentElement.classList.add("sul-pwa");
       })();
-      /* Pin --app-height to the visible viewport before CSS/React (iOS PWA 100dvh bug). */
+      /* Pin the shell to the visible viewport before CSS/React (iOS PWA 100dvh bug). */
       (function () {
+        var probe = document.createElement("div");
+        probe.id = "sul-safe-probe";
+        probe.setAttribute("aria-hidden", "true");
+        probe.style.cssText =
+          "position:fixed;top:0;left:0;visibility:hidden;pointer-events:none;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);";
+        document.documentElement.appendChild(probe);
         var apply = function () {
           var vv = window.visualViewport;
-          var h = Math.round((vv && vv.height) || window.innerHeight);
-          document.documentElement.style.setProperty("--app-height", h + "px");
+          var offsetTop = vv ? vv.offsetTop : 0;
+          var height = Math.round((vv && vv.height) || window.innerHeight);
+          if (height < 1) height = 1;
+          var cs = getComputedStyle(probe);
+          var safeTop = parseFloat(cs.paddingTop) || 0;
+          var safeBottom = parseFloat(cs.paddingBottom) || 0;
+          var layoutHeight = window.innerHeight;
+          var visualBottom = offsetTop + height;
+          var topInset = Math.max(0, Math.round(safeTop - offsetTop));
+          var bottomInset = Math.max(0, Math.round(visualBottom - (layoutHeight - safeBottom)));
+          var belowVisual = Math.max(0, Math.round(layoutHeight - visualBottom));
+          var root = document.documentElement;
+          root.style.setProperty("--app-top", Math.round(offsetTop) + "px");
+          root.style.setProperty("--app-height", height + "px");
+          root.style.setProperty("--app-safe-top", topInset + "px");
+          root.style.setProperty("--app-safe-bottom", bottomInset + "px");
+          root.style.setProperty("--app-fixed-bottom", belowVisual + bottomInset + "px");
         };
         apply();
         window.addEventListener("resize", apply);
-        if (window.visualViewport) window.visualViewport.addEventListener("resize", apply);
+        window.addEventListener("orientationchange", apply);
+        if (window.visualViewport) {
+          window.visualViewport.addEventListener("resize", apply);
+          window.visualViewport.addEventListener("scroll", apply);
+        }
       })();
       /* Emergency SW/cache bust when a prior shell left the app blank. */
       (function () {
@@ -85,6 +110,10 @@
     <style>
       :root {
         --app-height: 100svh;
+        --app-top: 0px;
+        --app-safe-top: env(safe-area-inset-top, 0px);
+        --app-safe-bottom: env(safe-area-inset-bottom, 0px);
+        --app-fixed-bottom: var(--app-safe-bottom);
       }
       html,
       body {
@@ -97,7 +126,7 @@
       }
       #root {
         position: fixed;
-        top: 0;
+        top: var(--app-top, 0px);
         left: 0;
         right: 0;
         width: 100%;
@@ -172,9 +201,11 @@
           transition: none;
         }
       }
-      /* Critical mobile nav — survives a brief moment before the main CSS bundle. */
-      @media (max-width: 47.99em) {
-        .sul-mobile-nav-v5 {
+      /* Critical mobile nav — survives a brief moment before the main CSS bundle.
+         Breakpoint matches Chakra lg (1024px). 768px hid the nav while the
+         sidebar was still off-canvas, so there was no menu. */
+      @media (max-width: 1023px) {
+        .sul-mobile-nav-v6 {
           position: absolute !important;
           left: 0 !important;
           right: 0 !important;
@@ -192,10 +223,11 @@
           max-height: none !important;
           transform: none !important;
         }
-        .sul-mobile-nav-v5 nav {
+        .sul-mobile-nav-v6 nav {
           pointer-events: auto !important;
           margin: 0 12px !important;
         }
+        .sul-mobile-nav-v5,
         .sul-mobile-nav-v4,
         .sul-mobile-nav-v3,
         .sul-mobile-nav-v2,

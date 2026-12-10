@@ -1,6 +1,7 @@
 const { describe, it } = require("node:test");
 const { assert } = require("../helpers");
 const {
+  preferLiveZohoContacts,
   zohoContactMatchesDashboardCustomer,
   invoicesPredateCustomer,
   zohoContactLooksReusedByFormerTenant,
@@ -8,6 +9,7 @@ const {
   filterInvoicesForCurrentTenant,
   isZohoContactOlderThanCustomer,
   isZohoDuplicateContactError,
+  isZohoContactInaccessibleError,
   uniquifyZohoContactDisplayName,
 } = require("../../api/utils/zohoCustomerScope");
 const {
@@ -238,5 +240,44 @@ describe("scoreExistingZohoContact", () => {
       customer
     );
     assert.equal(samePerson.accept, true);
+  });
+});
+
+describe("isZohoContactInaccessibleError", () => {
+  const zohoMessage =
+    "The Contact is not accessible. It may have been deleted, or you may not have permission to access it based on your organization's settings.";
+
+  it("matches Zoho's contact 1002 message", () => {
+    const error = { response: { data: { code: 1002, message: zohoMessage } } };
+    assert.equal(isZohoContactInaccessibleError(error), true);
+    assert.equal(isZohoContactInaccessibleError(new Error(zohoMessage)), true);
+  });
+
+  it("does not treat unrelated Zoho failures as a missing contact", () => {
+    assert.equal(
+      isZohoContactInaccessibleError({
+        response: { data: { code: 3062, message: "The contact name already exists." } },
+      }),
+      false
+    );
+    assert.equal(
+      isZohoContactInaccessibleError(new Error("Zoho contact creation failed")),
+      false
+    );
+  });
+});
+
+describe("preferLiveZohoContacts", () => {
+  it("keeps the active contact ahead of an inactive former tenant", () => {
+    const inactive = { contact_id: "old", company_name: "ET-H302", status: "inactive" };
+    const active = { contact_id: "live", company_name: "ET-H302", status: "active" };
+    const picked = preferLiveZohoContacts([inactive, active]);
+    assert.equal(picked[0].contact_id, "live");
+    assert.equal(picked.length, 1);
+  });
+
+  it("keeps an inactive contact when it is the only match", () => {
+    const inactive = { contact_id: "old", status: "inactive" };
+    assert.equal(preferLiveZohoContacts([inactive])[0].contact_id, "old");
   });
 });

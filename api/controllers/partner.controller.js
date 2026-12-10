@@ -8,6 +8,7 @@ async function getDashboard(req, res, next) {
     const dashboard = await getPartnerDashboard({
       months,
       customerScope: access.customerScope,
+      partnerType: access.type || "internet",
     });
     res.json({
       ...dashboard,

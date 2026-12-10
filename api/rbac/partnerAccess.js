@@ -63,9 +63,11 @@ function typeFromMarkers(perms, slugs) {
   const dstv =
     perms.has(PARTNER_TYPE_PERMISSIONS.dstv) || slugs.has(PARTNER_TYPE_GROUPS.dstv);
 
+  // Prefer explicit type markers: investor > dstv > internet.
+  // DSTV must beat customer-relations / partner.internet if both are present.
   if (investor) return PARTNER_TYPES.INVESTOR;
-  if (internet) return PARTNER_TYPES.INTERNET;
   if (dstv) return PARTNER_TYPES.DSTV;
+  if (internet) return PARTNER_TYPES.INTERNET;
   return PARTNER_TYPES.INTERNET;
 }
 
@@ -92,18 +94,15 @@ function resolvePartnerAccess(user) {
   }
 
   const type = typeFromMarkers(perms, slugs);
-  const widened =
-    type === PARTNER_TYPES.INVESTOR ||
-    type === PARTNER_TYPES.INTERNET ||
-    perms.has(PARTNER_TYPE_PERMISSIONS.internet) ||
-    slugs.has(PARTNER_TYPE_GROUPS.internet) ||
-    perms.has(PARTNER_TYPE_PERMISSIONS.investor) ||
-    slugs.has(PARTNER_TYPE_GROUPS.investor);
+  // Scope follows resolved type only — DSTV stays DSTV-scoped even if a
+  // legacy internet group/permission is also attached.
+  const customerScope =
+    type === PARTNER_TYPES.DSTV ? "dstv" : "all";
 
   return {
     isPartner: true,
     type,
-    customerScope: widened ? "all" : "dstv",
+    customerScope,
   };
 }
 
@@ -173,6 +172,69 @@ function kpiFiltersForPartnerScope() {
   return { hasDstv: true };
 }
 
+/**
+ * Partner-safe customer projection: operational metrics only.
+ * Strips personal identity (name, phone, email, notes, credentials).
+ */
+function toPartnerSafeCustomer(customer, access = null) {
+  if (!customer) return customer;
+  const scope = access?.customerScope || "all";
+  // IUC/serial is partner-DSTV only — never expose to internet/investor partner scopes.
+  const includeIuc = scope === "dstv";
+  return {
+    id: customer.id,
+    customerNumber: customer.customerNumber,
+    // DSTV partners do not use C2B/B2B — omit commercial typing for that scope.
+    customerType: scope === "dstv" ? null : customer.customerType,
+    premiseType: customer.premiseType,
+    buildingId: customer.buildingId,
+    buildingName: customer.buildingName,
+    popId: customer.popId ?? null,
+    popName: customer.popName ?? null,
+    productId: customer.productId,
+    productName: customer.productName,
+    productMbps: customer.productMbps,
+    hasDstv: Boolean(customer.hasDstv),
+    status: customer.status,
+    subscriptionStatus: customer.subscriptionStatus,
+    paymentFrequency: customer.paymentFrequency,
+    packagePrice: customer.packagePrice,
+    lastPaymentDate: customer.lastPaymentDate ?? null,
+    tispDueDate: customer.tispDueDate ?? null,
+    apartmentNumber: customer.apartmentNumber ?? null,
+    block: customer.block ?? null,
+    createdAt: customer.createdAt,
+    updatedAt: customer.updatedAt,
+    catalogPackageMissing: Boolean(customer.catalogPackageMissing),
+    dstvSerialRequired: Boolean(customer.dstvSerialRequired),
+    dstvSerialMissing: includeIuc ? Boolean(customer.dstvSerialMissing) : false,
+    dstvDecoderSerial: includeIuc ? customer.dstvDecoderSerial || null : null,
+    dstvExtraDecoderSerials: includeIuc
+      ? customer.dstvExtraDecoderSerials || []
+      : [],
+    extraDecoderCount: includeIuc ? Number(customer.extraDecoderCount || 0) : 0,
+    tvCount: includeIuc ? Number(customer.tvCount || 1) : null,
+    // Intentionally omitted: first/middle/last name, phone, email, staff notes,
+    // passwords, agency contact, OLT credentials, IP / PPOE identifiers.
+    fullName: null,
+    firstName: null,
+    middleName: null,
+    lastName: null,
+    phone: null,
+    email: null,
+    businessName: null,
+    partnerSafe: true,
+  };
+}
+
+function toPartnerSafeCustomerList(result, access) {
+  if (!result || !Array.isArray(result.data)) return result;
+  return {
+    ...result,
+    data: result.data.map((row) => toPartnerSafeCustomer(row, access)),
+  };
+}
+
 module.exports = {
   PARTNER_TYPES,
   PARTNER_TYPE_PERMISSIONS,
@@ -187,4 +249,6 @@ module.exports = {
   dstvProductSql,
   dstvPaymentSql,
   kpiFiltersForPartnerScope,
+  toPartnerSafeCustomer,
+  toPartnerSafeCustomerList,
 };

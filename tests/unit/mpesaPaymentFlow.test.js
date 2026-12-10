@@ -2,6 +2,7 @@ const { describe, it } = require("node:test");
 const { assert, assertOutcome } = require("../helpers");
 const {
   findTargetOpenInvoice,
+  allocatePaymentAcrossInvoices,
   invoiceMatchesCustomerRef,
   roundMoney,
   amountsEqual,
@@ -85,16 +86,46 @@ describe("M-Pesa → Zoho invoice matching", () => {
     assert.equal(hit, null);
   });
 
-  it("prefers oldest full-pay candidate when multiple open", () => {
-    const hit = findTargetOpenInvoice(
+  it("starts with the oldest open invoice even when a newer one could be paid in full", () => {
+    const invoices = [
+      { invoice_id: "a", status: "sent", balance: 3000, date: "2026-06-01" },
+      { invoice_id: "b", status: "overdue", balance: 800, date: "2026-07-01" },
+    ];
+    const hit = findTargetOpenInvoice(invoices, "NO-MATCH", 1000);
+    assert.equal(hit?.invoice_id, "a");
+    const plan = allocatePaymentAcrossInvoices(invoices, "NO-MATCH", 1000);
+    assert.equal(plan.createNew, false);
+    assert.equal(plan.allocations.length, 1);
+    assert.equal(plan.allocations[0].amount_applied, 1000);
+    assert.equal(plan.allocations[0].remaining_balance, 2000);
+    assert.equal(plan.remainder, 0);
+  });
+
+  it("splits a payment across open invoices from the oldest date and does not create another", () => {
+    const plan = allocatePaymentAcrossInvoices(
       [
-        { invoice_id: "a", status: "sent", balance: 3000, date: "2026-06-01" },
-        { invoice_id: "b", status: "sent", balance: 800, date: "2026-07-01" },
+        { invoice_id: "s", status: "sent", balance: 1500, date: "2026-05-01" },
+        { invoice_id: "o", status: "overdue", balance: 1500, date: "2026-04-01" },
       ],
-      "NO-MATCH",
-      1000
+      "ET-1",
+      4000
     );
-    assert.equal(hit?.invoice_id, "b");
+    assert.equal(plan.createNew, false);
+    assert.equal(plan.allocations[0].invoice_id, "o");
+    assert.equal(plan.allocations[0].amount_applied, 1500);
+    assert.equal(plan.allocations[1].invoice_id, "s");
+    assert.equal(plan.allocations[1].amount_applied, 1500);
+    assert.equal(plan.remainder, 1000);
+  });
+
+  it("allows a new invoice only when nothing is sent or overdue", () => {
+    const plan = allocatePaymentAcrossInvoices(
+      [{ invoice_id: "p", status: "paid", balance: 0, date: "2026-01-01" }],
+      "ET-1",
+      500
+    );
+    assert.equal(plan.createNew, true);
+    assert.equal(plan.allocations.length, 0);
   });
 
   it("rounds money to cents", () => {

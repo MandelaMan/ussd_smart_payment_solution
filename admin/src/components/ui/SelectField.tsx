@@ -13,6 +13,7 @@ import {
   type ReactNode,
 } from "react";
 import { FiChevronDown } from "react-icons/fi";
+import { commitDraft, draftProxyStyle } from "../../lib/formDrafts";
 import { fieldControlStyles, FILTER_CONTROL_HEIGHT } from "../../theme";
 import {
   FLOATING_MENU_Z_INDEX,
@@ -58,6 +59,7 @@ type Props = Omit<BoxProps, "children" | "onChange" | "value"> & {
   menuZIndex?: number;
   /** @deprecated Menus always portal to document.body to avoid modal clipping. */
   usePortal?: boolean;
+  persistDraft?: boolean;
 };
 
 function flattenOptions(nodes: ReactNode): SelectOption[] {
@@ -127,6 +129,7 @@ export function SelectField({
   disabled,
   menuZIndex,
   usePortal: _usePortal = true,
+  persistDraft = true,
   width,
   w,
   ...rootProps
@@ -141,6 +144,10 @@ export function SelectField({
 
   const rootRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const draftRef = useRef<HTMLInputElement>(null);
+  // Choosing a row closes the menu on mousedown. The following click can land
+  // on the trigger and open the menu again. Ignore that one click.
+  const ignoreNextToggleRef = useRef(false);
   const menuId = useId();
   const [open, setOpen] = useState(false);
   const [highlightIndex, setHighlightIndex] = useState(0);
@@ -164,9 +171,10 @@ export function SelectField({
     (option: SelectOption) => {
       if (option.disabled) return;
       emitChange(fieldProps?.onChange, option.value, fieldProps?.name);
+      if (persistDraft) commitDraft(draftRef.current, option.value);
       setOpen(false);
     },
-    [fieldProps?.onChange, fieldProps?.name]
+    [fieldProps?.onChange, fieldProps?.name, persistDraft]
   );
 
   useEffect(() => {
@@ -260,7 +268,18 @@ export function SelectField({
         onMouseDown={(e) => {
           e.preventDefault();
           e.stopPropagation();
-          if (!option.disabled) selectOption(option);
+          if (option.disabled) return;
+          ignoreNextToggleRef.current = true;
+          const clearIgnore = () => {
+            ignoreNextToggleRef.current = false;
+            document.removeEventListener("click", clearIgnore, false);
+          };
+          document.addEventListener("click", clearIgnore, false);
+          selectOption(option);
+        }}
+        onClick={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
         }}
       >
         <Text
@@ -307,6 +326,17 @@ export function SelectField({
       maxW="100%"
       {...rootProps}
     >
+      <input
+        ref={draftRef}
+        data-draft-proxy=""
+        data-no-draft={persistDraft ? undefined : ""}
+        tabIndex={-1}
+        aria-hidden="true"
+        autoComplete="off"
+        value={value}
+        onChange={(event) => emitChange(fieldProps?.onChange, event.target.value, fieldProps?.name)}
+        style={draftProxyStyle}
+      />
       <Box
         role="button"
         tabIndex={isDisabled ? -1 : 0}
@@ -339,8 +369,14 @@ export function SelectField({
         cursor={isDisabled ? "not-allowed" : "pointer"}
         opacity={isDisabled ? 0.85 : 1}
         position="relative"
-        onClick={() => {
+        onClick={(event) => {
           if (isDisabled) return;
+          if (ignoreNextToggleRef.current) {
+            ignoreNextToggleRef.current = false;
+            event.preventDefault();
+            event.stopPropagation();
+            return;
+          }
           setOpen((v) => !v);
         }}
         onKeyDown={handleKeyDown}

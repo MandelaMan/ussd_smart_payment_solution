@@ -21,6 +21,8 @@ import {
   FiCreditCard,
   FiFileText,
   FiInfo,
+  FiMonitor,
+  FiPackage,
   FiRefreshCw,
   FiRepeat,
   FiUser,
@@ -28,6 +30,7 @@ import {
   FiX,
   FiXCircle,
 } from "react-icons/fi";
+import { isApartonetCustomer } from "../../lib/customerStatus";
 import { Link as RouterLink } from "react-router-dom";
 import {
   api,
@@ -36,6 +39,7 @@ import {
   formatDate,
   formatDateOnly,
   type Customer,
+  type CustomerNoteItem,
   type CustomerPayment,
   type CustomerZohoStatus,
   type ZohoInvoice,
@@ -44,6 +48,7 @@ import {
   isOverdueZohoInvoice,
   summarizeOverdueZohoInvoices,
 } from "../../lib/zohoInvoiceStatus";
+import { formatCustomerIpDisplay } from "../../lib/buildingIpRules";
 import { formatCustomerPackageLabel, formatTitleCase } from "../../lib/formatText";
 import { customerDisplayTitle, isShopPremise } from "../../lib/premise";
 import { displayCustomerStatus, normalizeSubscriptionStatus } from "../../lib/customerStatus";
@@ -63,10 +68,18 @@ import {
   type CustomerAction,
 } from "./CustomerActionMenu";
 import { TabStrip } from "../ui/TabStrip";
-import { DateField } from "../ui/DateField";
-import { RowCheckbox } from "../ui/RowCheckbox";
+import { suggestNoteAction } from "../../lib/noteActions";
+import {
+  CustomerNoteCard,
+  CustomerNoteTrail,
+  EMPTY_NOTE_ACTION,
+  NoteActionFields,
+  noteActionError,
+  reminderSavedMessage,
+  type NoteActionDraft,
+} from "./CustomerNoteCard";
 import { useAuth } from "../../lib/authContext";
-import { hasPermission } from "../../lib/rbac";
+import { canViewDstvSerial, hasPermission, isDstvPartner } from "../../lib/rbac";
 import { DataTable, DataTableSortHeader, dataTableCellProps } from "../ui/DataTable";
 import { TextStatus } from "../ui/TextStatus";
 import { DetailCard, DetailGrid } from "../module/EntityExpandShell";
@@ -74,6 +87,8 @@ import { DstvSerialMissingBadge } from "./DstvSerialMissingBadge";
 import { CatalogPackageMissingBadge } from "./CatalogPackageMissingBadge";
 import { AppDialog } from "../ui/AppDialog";
 import { SelectField } from "../ui/SelectField";
+import { DateField } from "../ui/DateField";
+import { todayYmd } from "../../lib/advanceDueDate";
 import {
   extraTvCount,
   extraTvFee,
@@ -81,6 +96,7 @@ import {
   packageIncludesTv,
 } from "../../lib/extraTv";
 import {
+  decoderSerialSlots,
   extraDecoderFee,
   EXTRA_DECODER_UNIT_FEE,
 } from "../../lib/extraDecoder";
@@ -109,14 +125,6 @@ const ALL_TABS = [
 type TabId = (typeof ALL_TABS)[number]["id"];
 
 const NOTES_MAX_LENGTH = 4000;
-const NOTE_SEPARATOR = "\n\n---\n\n";
-
-function parseNoteEntries(value: string | null | undefined): string[] {
-  return String(value || "")
-    .split(/\n[ \t]*---[ \t]*\n/)
-    .map((entry) => entry.trim())
-    .filter(Boolean);
-}
 
 const SOURCE_LABELS: Record<string, string> = {
   mpesa: "M-Pesa",
@@ -386,7 +394,143 @@ function narrationIcon(label: string): IconType {
   if (key === "invoice") return FiFileText;
   if (key === "payment") return FiCreditCard;
   if (key.includes("recurring")) return FiRepeat;
+  if (key === "media server" || key === "iptv" || key === "access") return FiMonitor;
+  if (key === "package" || key === "iptv package") return FiPackage;
   return FiInfo;
+}
+
+function mediaServerAccessLabel(status: string | null | undefined): string {
+  const key = String(status || "").trim().toLowerCase();
+  if (key === "active") return "Active";
+  if (key === "disconnected") return "Disconnected";
+  if (key === "expired") return "Expired";
+  if (key === "no_subscription") return "No subscription";
+  if (!key) return "Unknown";
+  return formatTitleCase(key.replace(/_/g, " "));
+}
+
+function buildMediaServerNarrations(
+  customer: Customer,
+  integrations: CustomerIntegrationsSummary | null
+): StatusNarration[] {
+  const iptv = integrations?.iptv;
+  const apartonet = isApartonetCustomer(customer);
+  const categoryLabel =
+    iptv?.categoryLabel ||
+    (String(customer.categoryCode || "").toLowerCase() === "internet_dstv_apartonet"
+      ? "Apartonet + DSTV"
+      : String(customer.categoryCode || "").toLowerCase() === "internet_apartonet"
+        ? "Apartonet"
+        : null);
+
+  if (!apartonet && iptv?.applicable === false) {
+    return [
+      {
+        label: "Media server",
+        text: "Not required for this package.",
+        tone: "neutral",
+        detail: "Only Apartonet / Apartonet + DSTV customers are provisioned on Startlyx.",
+      },
+    ];
+  }
+
+  if (!iptv) {
+    return [
+      {
+        label: "Media server",
+        text: apartonet
+          ? "Media server status unavailable."
+          : "Not required for this package.",
+        tone: apartonet ? "warn" : "neutral",
+      },
+    ];
+  }
+
+  if (!iptv.configured) {
+    return [
+      {
+        label: "Media server",
+        text: "Startlyx is not configured.",
+        tone: "warn",
+        detail: "Set admin credentials under IPTV → Settings.",
+      },
+      {
+        label: "Package",
+        text: categoryLabel || "Apartonet",
+        tone: "neutral",
+      },
+    ];
+  }
+
+  if (
+    iptv.error &&
+    !iptv.onMediaServer &&
+    iptv.reason !== "no_iptv_user"
+  ) {
+    return [
+      {
+        label: "Media server",
+        text: "Could not load media-server status.",
+        tone: "warn",
+        detail: iptv.error,
+      },
+      {
+        label: "Package",
+        text: categoryLabel || "Apartonet",
+        tone: "neutral",
+      },
+    ];
+  }
+
+  if (!iptv.onMediaServer || iptv.reason === "no_iptv_user") {
+    return [
+      {
+        label: "Media server",
+        text: "Customer not found on media server.",
+        tone: "warn",
+        detail: customer.customerNumber
+          ? `No Startlyx user for ${customer.customerNumber}. Use Create on media server after the default IPTV package is set.`
+          : "Use Create on media server after the default IPTV package is set.",
+      },
+      {
+        label: "Package",
+        text: categoryLabel || "Apartonet",
+        tone: "neutral",
+      },
+    ];
+  }
+
+  const access = String(iptv.accessStatus || "").toLowerCase();
+  const accessTone: StatusTone =
+    access === "active"
+      ? "ok"
+      : access === "disconnected" || access === "expired" || access === "no_subscription"
+        ? "bad"
+        : "warn";
+
+  return [
+    {
+      label: "Access",
+      text:
+        access === "active"
+          ? "Active on media server."
+          : `${mediaServerAccessLabel(iptv.accessStatus)} on media server.`,
+      tone: accessTone,
+      detail: iptv.username
+        ? `Username ${iptv.username}${iptv.iptvUserId ? ` · id ${iptv.iptvUserId}` : ""}`
+        : iptv.iptvUserId
+          ? `Startlyx id ${iptv.iptvUserId}`
+          : null,
+    },
+    {
+      label: "Package",
+      text: iptv.packageName
+        ? `${iptv.packageName}${categoryLabel ? ` · ${categoryLabel}` : ""}`
+        : categoryLabel || "Apartonet",
+      tone: access === "active" ? "ok" : "neutral",
+      detail: iptv.error || null,
+    },
+  ];
 }
 
 function toneBadgeIcon(tone: StatusTone): IconType {
@@ -401,6 +545,32 @@ function formatInvoiceDateLabel(value: string | null | undefined): string | null
   return formatted && formatted !== "—" ? formatted : null;
 }
 
+function formatKnownCurrency(value: number | null | undefined): string | null {
+  if (value == null || !Number.isFinite(Number(value))) return null;
+  return formatCurrency(Number(value));
+}
+
+function formatInvoiceAmountLabel(invoice: ZohoInvoice | null | undefined): string | null {
+  if (!invoice) return null;
+  const total = formatKnownCurrency(invoice.total);
+  const balance =
+    invoice.balanceDue != null && Number.isFinite(Number(invoice.balanceDue))
+      ? Number(invoice.balanceDue)
+      : null;
+  if (!total) {
+    return balance != null && balance > 0 ? formatCurrency(balance) : null;
+  }
+  if (
+    balance != null &&
+    balance > 0 &&
+    invoice.total != null &&
+    Math.abs(balance - Number(invoice.total)) >= 1
+  ) {
+    return `${total} · ${formatCurrency(balance)} outstanding`;
+  }
+  return total;
+}
+
 function formatInvoiceDateDetail(invoice: ZohoInvoice | null | undefined): string | null {
   if (!invoice) return null;
   const sent = formatInvoiceDateLabel(invoice.date);
@@ -411,8 +581,79 @@ function formatInvoiceDateDetail(invoice: ZohoInvoice | null | undefined): strin
   return parts.length ? parts.join(" · ") : null;
 }
 
-function formatLastInvoiceDetail(dates: string | null): string | null {
-  return dates ? `Last invoice: ${dates}` : null;
+function formatLastInvoiceDetail(
+  dates: string | null,
+  amount: string | null
+): string | null {
+  const parts = [dates, amount].filter(Boolean);
+  return parts.length ? `Last invoice: ${parts.join(" · ")}` : null;
+}
+
+/** Short status line for the current (latest / overdue) invoice card. */
+function formatCurrentInvoiceStatusText(
+  invoice: ZohoInvoice | null | undefined
+): string {
+  if (!invoice) return "No current invoice.";
+  const status = String(invoice.status || "").trim().toLowerCase();
+  const balance = Number(invoice.balanceDue);
+  const hasBalance = Number.isFinite(balance);
+
+  if (status.includes("paid") && !status.includes("partial")) {
+    return "Current invoice paid.";
+  }
+  if (status.includes("partial")) return "Current invoice partially paid.";
+  if (status.includes("overdue") || isOverdueZohoInvoice(invoice)) {
+    return "Current invoice overdue.";
+  }
+  if (
+    status === "sent" ||
+    status === "unpaid" ||
+    status === "viewed" ||
+    status === "open" ||
+    (hasBalance && balance > 0)
+  ) {
+    return "Current invoice unpaid.";
+  }
+  if (status === "draft") return "Current invoice is a draft.";
+  if (status.includes("void")) return "Current invoice voided.";
+  if (hasBalance && balance <= 0) return "Current invoice paid.";
+  if (status) return `Current invoice ${status.replace(/_/g, " ")}.`;
+  return "Current invoice status unknown.";
+}
+
+function currentInvoiceStatusTone(
+  invoice: ZohoInvoice | null | undefined
+): StatusTone {
+  if (!invoice) return "neutral";
+  const status = String(invoice.status || "").trim().toLowerCase();
+  const balance = Number(invoice.balanceDue);
+  const hasBalance = Number.isFinite(balance);
+  if (isOverdueZohoInvoice(invoice) || status.includes("overdue")) return "bad";
+  if (
+    status.includes("partial") ||
+    status === "sent" ||
+    status === "unpaid" ||
+    status === "viewed" ||
+    status === "open" ||
+    (hasBalance && balance > 0)
+  ) {
+    return "warn";
+  }
+  if (status === "draft" || status.includes("void")) return "neutral";
+  return "ok";
+}
+
+function formatActiveRecurringText(
+  nextDate: string | null | undefined,
+  amount: number | null | undefined
+): string {
+  const next = nextDate ? formatDateOnly(nextDate) : null;
+  const nextLabel = next && next !== "—" ? next : null;
+  const money = formatKnownCurrency(amount);
+  if (nextLabel && money) return `Active. Next invoice ${nextLabel} · ${money}.`;
+  if (nextLabel) return `Active. Next invoice ${nextLabel}.`;
+  if (money) return `Active. ${money}.`;
+  return "Recurring invoice is active.";
 }
 
 function pickInvoiceForStatus(invoices: ZohoInvoice[]): ZohoInvoice | null {
@@ -425,7 +666,11 @@ function pickInvoiceForStatus(invoices: ZohoInvoice[]): ZohoInvoice | null {
         new Date(b.dueDate || b.date || 0).getTime()
     )[0];
   }
-  return invoices[0];
+  return [...invoices].sort(
+    (a, b) =>
+      new Date(b.date || b.dueDate || 0).getTime() -
+      new Date(a.date || a.dueDate || 0).getTime()
+  )[0];
 }
 
 function isTispDueDatePast(value: string | null | undefined): boolean {
@@ -445,14 +690,17 @@ function isTispDueDatePast(value: string | null | undefined): boolean {
 function buildTispDueNarration(
   dueLabel: string | null,
   expires: boolean,
-  tone?: StatusTone
+  tone?: StatusTone,
+  booksOverdue = false
 ): StatusNarration {
   return {
     label: "Due date",
     text: dueLabel
-      ? expires
-        ? `Internet expires on ${dueLabel}.`
-        : `Due date is ${dueLabel}.`
+      ? booksOverdue
+        ? `TISP due ${dueLabel} must match the Zoho overdue invoice due date — aligning now.`
+        : expires
+          ? `Internet expires on ${dueLabel}.`
+          : `Due date is ${dueLabel}.`
       : "No due date on TISP.",
     tone: tone ?? (dueLabel ? "ok" : "neutral"),
   };
@@ -460,7 +708,8 @@ function buildTispDueNarration(
 
 function buildTispNarrations(
   customer: Customer,
-  integrations: CustomerIntegrationsSummary | null
+  integrations: CustomerIntegrationsSummary | null,
+  zohoStatus: CustomerZohoStatus | null = null
 ): StatusNarration[] {
   // DSTV Only has no ISP bandwidth — never expected on TISP.
   if (
@@ -478,6 +727,9 @@ function buildTispNarrations(
       },
     ];
   }
+
+  const booksOverdueCount = Number(zohoStatus?.unpaidCount) || 0;
+  const booksOverdueBalance = Number(zohoStatus?.totalBalanceDue) || 0;
 
   // Due date must be driven by the latest TISP-derived due date
   // (integration snapshot / TISP sync), not by any locally-estimated customer field.
@@ -605,11 +857,18 @@ function buildTispNarrations(
     const creditApplied = creditDays > 0 && Boolean(customer.pauseCreditAppliedAt);
     const showPauseBalance = pauseBalance.used > 0 || pauseBalance.exhausted;
     const nextDue = pauseNextDueLabel(customer, integrations?.tispDueDate);
+    const booksOverdue = booksOverdueCount > 0;
     return [
       {
         label: "Internet status",
-        text: "Active on TISP and Books.",
-        tone: "ok",
+        text: booksOverdue
+          ? `Must not stay Active — Books has ${booksOverdueCount} overdue invoice${
+              booksOverdueCount === 1 ? "" : "s"
+            }${
+              booksOverdueBalance > 0 ? ` (${formatCurrency(booksOverdueBalance)})` : ""
+            }. Pushing Zoho due date to TISP to cut service.`
+          : "Active on TISP and Books.",
+        tone: booksOverdue ? "bad" : "ok",
       },
       ...(creditPending || creditApplied || showPauseBalance
         ? [
@@ -635,7 +894,12 @@ function buildTispNarrations(
             },
           ]
         : []),
-      buildTispDueNarration(dueLabel, true),
+      buildTispDueNarration(
+        dueLabel,
+        true,
+        booksOverdue ? "bad" : undefined,
+        booksOverdue
+      ),
     ];
   }
 
@@ -699,9 +963,9 @@ function buildB2bZohoNarrations(
   const unpaidCount = zohoStatus?.unpaidCount ?? 0;
   const balanceDue = zohoStatus?.totalBalanceDue ?? 0;
   const invoiceCount = zohoStatus?.invoiceCount ?? 0;
-  const invoiceDates = formatInvoiceDateDetail(
-    pickInvoiceForStatus(zohoStatus?.invoices || [])
-  );
+  const statusInvoice = pickInvoiceForStatus(zohoStatus?.invoices || []);
+  const invoiceDates = formatInvoiceDateDetail(statusInvoice);
+  const invoiceAmount = formatInvoiceAmountLabel(statusInvoice);
 
   const rows: StatusNarration[] = [
     billedThroughAgencyNarration(customer, zohoStatus, linked),
@@ -724,14 +988,14 @@ function buildB2bZohoNarrations(
       label: "Invoice",
       text: `${unpaidCount} overdue · ${formatCurrency(balanceDue)}.`,
       tone: "bad",
-      detail: invoiceDates,
+      detail: [invoiceDates, invoiceAmount].filter(Boolean).join(" · ") || null,
     });
   } else {
     rows.push({
       label: "Invoice",
-      text: "No overdue invoices.",
-      tone: "ok",
-      detail: formatLastInvoiceDetail(invoiceDates),
+      text: formatCurrentInvoiceStatusText(statusInvoice),
+      tone: currentInvoiceStatusTone(statusInvoice),
+      detail: formatLastInvoiceDetail(invoiceDates, invoiceAmount),
     });
   }
 
@@ -837,6 +1101,7 @@ function buildZohoNarrations(
     integrations?.invoiceCount ?? zohoStatus?.invoiceCount ?? 0;
   const statusInvoice = pickInvoiceForStatus(zohoStatus?.invoices || []);
   const invoiceDates = formatInvoiceDateDetail(statusInvoice);
+  const invoiceAmount = formatInvoiceAmountLabel(statusInvoice);
 
   if (!integrations?.onZoho && !zohoStatus?.linked) {
     rows.push({
@@ -855,14 +1120,14 @@ function buildZohoNarrations(
       label: "Invoice",
       text: `${unpaidCount} overdue · ${formatCurrency(balanceDue)}.`,
       tone: "bad",
-      detail: invoiceDates,
+      detail: [invoiceDates, invoiceAmount].filter(Boolean).join(" · ") || null,
     });
   } else {
     rows.push({
       label: "Invoice",
-      text: "No overdue invoices.",
-      tone: "ok",
-      detail: formatLastInvoiceDetail(invoiceDates),
+      text: formatCurrentInvoiceStatusText(statusInvoice),
+      tone: currentInvoiceStatusTone(statusInvoice),
+      detail: formatLastInvoiceDetail(invoiceDates, invoiceAmount),
     });
   }
 
@@ -913,18 +1178,22 @@ function buildZohoNarrations(
   } else if (integrations?.hasActiveRecurring) {
     rows.push({
       label: "Recurring invoice",
-      text: integrations.nextRecurringDate
-        ? `Active. Next invoice ${formatDateOnly(integrations.nextRecurringDate)}.`
-        : "Recurring invoice is active.",
+      text: formatActiveRecurringText(
+        integrations.nextRecurringDate,
+        integrations.nextRecurringAmount
+      ),
       tone: "ok",
     });
   } else if (
     integrations?.recurringStatus &&
     integrations.recurringStatus !== "missing"
   ) {
+    const inactiveAmount = formatKnownCurrency(integrations.nextRecurringAmount);
     rows.push({
       label: "Recurring invoice",
-      text: `Recurring invoice is inactive (${integrations.recurringStatus}).`,
+      text: inactiveAmount
+        ? `Recurring invoice is inactive (${integrations.recurringStatus}) · ${inactiveAmount}.`
+        : `Recurring invoice is inactive (${integrations.recurringStatus}).`,
       tone: "warn",
     });
   } else {
@@ -1162,6 +1431,9 @@ export function CustomerExpandPanel({
 }: Props) {
   const { user } = useAuth();
   const canViewReminders = hasPermission(user, "action_items.view");
+  const canCreateAction = hasPermission(user, "action_items.create");
+  const allowViewDstvSerial = canViewDstvSerial(user);
+  const dstvPartner = isDstvPartner(user);
   const tabs = useMemo(
     () =>
       hideFinancials
@@ -1179,6 +1451,8 @@ export function CustomerExpandPanel({
   const [refreshing, setRefreshing] = useState(false);
   const [retryingBilling, setRetryingBilling] = useState(false);
   const [replaceDialogOpen, setReplaceDialogOpen] = useState(false);
+  const [dismissFormerPromptOpen, setDismissFormerPromptOpen] = useState(false);
+  const [dismissingFormerPrompt, setDismissingFormerPrompt] = useState(false);
   const [removeExtraTvsOpen, setRemoveExtraTvsOpen] = useState(false);
   const [removingExtraTvs, setRemovingExtraTvs] = useState(false);
   const [paymentAlreadyMade, setPaymentAlreadyMade] = useState(true);
@@ -1186,16 +1460,16 @@ export function CustomerExpandPanel({
   const [mpesaCode, setMpesaCode] = useState("");
   const [paystackReference, setPaystackReference] = useState("");
   const [bankReference, setBankReference] = useState("");
+  const [paymentDate, setPaymentDate] = useState("");
   const { inCooldown, remainingSeconds, startCooldown } = useSyncCooldown(customerId);
   const [error, setError] = useState("");
   const [customer, setCustomer] = useState<Customer | null>(null);
   const [notesDraft, setNotesDraft] = useState("");
   const [savingNotes, setSavingNotes] = useState(false);
   const [notesFocused, setNotesFocused] = useState(false);
-  const [followUpEnabled, setFollowUpEnabled] = useState(false);
-  const [followUpDue, setFollowUpDue] = useState("");
-  const [followUpPriority, setFollowUpPriority] = useState("normal");
-  const [noteFollowUp, setNoteFollowUp] = useState<Customer["noteFollowUp"]>(null);
+  const [noteItems, setNoteItems] = useState<CustomerNoteItem[]>([]);
+  const [actionDraft, setActionDraft] = useState<NoteActionDraft>(EMPTY_NOTE_ACTION);
+  const [actionTypeTouched, setActionTypeTouched] = useState(false);
   const [zohoStatus, setZohoStatus] = useState<CustomerZohoStatus | null>(null);
   const [integrations, setIntegrations] = useState<CustomerIntegrationsSummary | null>(null);
   const [integrationsLoading, setIntegrationsLoading] = useState(true);
@@ -1275,6 +1549,7 @@ export function CustomerExpandPanel({
       .then((res) => {
         if (isStale()) return;
         setCustomer(res.customer);
+        onCustomerUpdated?.(res.customer);
       })
       .catch((e) => {
         if (isStale()) return;
@@ -1286,7 +1561,7 @@ export function CustomerExpandPanel({
 
     void api
       .getCustomerInvoices(customerId)
-      .then((invoiceRes) => {
+      .then(async (invoiceRes) => {
         if (isStale()) return;
         setZohoStatus(
           buildZohoStatusFromInvoices(
@@ -1306,6 +1581,25 @@ export function CustomerExpandPanel({
             }
           )
         );
+        // Invoice load awaits overdue align — reload customer so header is not Active.
+        const align = invoiceRes.overdueAlign;
+        const aligned =
+          align &&
+          (align.locallySuspended === true ||
+            (align.skipped !== true && align.ok != null));
+        if (aligned) {
+          try {
+            const fresh = await api.getCustomer(customerId);
+            if (isStale()) return;
+            setCustomer(fresh.customer);
+            onCustomerUpdated?.(fresh.customer);
+            const integ = await api.getCustomerIntegrations(customerId);
+            if (isStale()) return;
+            setIntegrations(integ);
+          } catch {
+            /* keep current row */
+          }
+        }
       })
       .catch(() => {
         if (isStale()) return;
@@ -1395,120 +1689,99 @@ export function CustomerExpandPanel({
 
   useEffect(() => {
     setNotesDraft("");
-  }, [customer?.id]);
-
-  useEffect(() => {
-    setFollowUpEnabled(false);
-    setFollowUpDue("");
-    setFollowUpPriority("normal");
+    setActionDraft(EMPTY_NOTE_ACTION);
+    setActionTypeTouched(false);
   }, [customer?.id]);
 
   useEffect(() => {
     if (!customer?.id) {
-      setNoteFollowUp(null);
+      setNoteItems([]);
       return;
     }
     let cancelled = false;
     void api
-      .getCustomerNoteFollowUp(customer.id)
+      .listCustomerNoteItems(customer.id)
       .then((res) => {
-        if (!cancelled) setNoteFollowUp(res.followUp || null);
+        if (!cancelled) setNoteItems(res.notes || []);
       })
       .catch(() => {
-        if (!cancelled) setNoteFollowUp(null);
+        if (!cancelled) setNoteItems([]);
       });
     return () => {
       cancelled = true;
     };
-  }, [customer?.id, customer?.staffNotes]);
+  }, [customer?.id]);
 
-  const savedNoteEntries = useMemo(
-    () => parseNoteEntries(customer?.staffNotes),
-    [customer?.staffNotes]
-  );
   const notesDirty = notesDraft.trim() !== "";
-  const hasAnyNoteText = notesDirty || savedNoteEntries.length > 0;
+  const reminding = actionDraft.taggedUserIds.length > 0;
 
-  async function removeNoteEntry(index: number) {
-    if (!customer || readOnly || savingNotes) return;
-    if (!window.confirm("Delete this note?")) return;
-    const remaining = savedNoteEntries.filter((_, i) => i !== index);
-    setSavingNotes(true);
-    try {
-      const res = await api.updateCustomerNotes(
-        customer.id,
-        remaining.join(NOTE_SEPARATOR)
-      );
-      setCustomer(res.customer);
-      onCustomerUpdated?.(res.customer);
-      toaster.create({ title: "Note deleted", type: "success" });
-    } catch (e) {
-      toaster.create({
-        title: "Could not delete note",
-        description: e instanceof Error ? e.message : "Delete failed",
-        type: "error",
-      });
-    } finally {
-      setSavingNotes(false);
-    }
+  useEffect(() => {
+    if (actionTypeTouched) return;
+    const typeKey = suggestNoteAction(notesDraft);
+    setActionDraft((current) => (current.typeKey === typeKey ? current : { ...current, typeKey }));
+  }, [notesDraft, actionTypeTouched]);
+
+  function replaceNote(next: CustomerNoteItem) {
+    setNoteItems((current) => current.map((item) => (item.id === next.id ? next : item)));
   }
 
   async function saveNotes() {
     if (!customer || readOnly) return;
     const noteText = notesDraft.trim();
-    const combined = [...savedNoteEntries, ...(noteText ? [noteText] : [])].join(
-      NOTE_SEPARATOR
-    );
-    const creatingFollowUp = followUpEnabled && Boolean(combined);
-    if (!noteText && !creatingFollowUp) return;
-    if (followUpEnabled && !combined) {
+    if (!noteText) return;
+    if (noteText.length > NOTES_MAX_LENGTH) {
       toaster.create({
-        title: "Add a note before creating a follow-up",
+        title: "Note is too long",
+        description: `A note must be ${NOTES_MAX_LENGTH} characters or fewer.`,
         type: "error",
       });
       return;
     }
-    if (combined.length > NOTES_MAX_LENGTH) {
-      toaster.create({
-        title: "Notes are too long",
-        description: `All notes together must be ${NOTES_MAX_LENGTH} characters or fewer. Delete an older note first.`,
-        type: "error",
-      });
+    const actionError = noteActionError(actionDraft);
+    if (actionError) {
+      toaster.create({ title: actionError, type: "error" });
       return;
     }
+    const toldCustomer = actionDraft.notifyCustomer;
     setSavingNotes(true);
     try {
-      const res = await api.updateCustomerNotes(
+      const res = await api.createCustomerNote(
         customer.id,
-        combined,
-        creatingFollowUp
-          ? { dueDate: followUpDue || null, priority: followUpPriority }
+        noteText,
+        reminding
+          ? {
+              typeKey: actionDraft.typeKey,
+              dueDate: actionDraft.dueDate || null,
+              priority: actionDraft.priority,
+              taggedUserIds: actionDraft.taggedUserIds,
+              notifyCustomer: actionDraft.notifyCustomer,
+            }
           : undefined
       );
       setCustomer(res.customer);
+      setNoteItems((current) => [res.note, ...current.filter((item) => item.id !== res.note.id)]);
       setNotesDraft("");
+      setActionDraft(EMPTY_NOTE_ACTION);
+      setActionTypeTouched(false);
       onCustomerUpdated?.(res.customer);
-      if (res.followUp?.ok && res.followUp.id) {
-        setNoteFollowUp({
-          id: res.followUp.id,
-          status: res.followUp.status || "open",
-          dueDate: res.followUp.dueDate || null,
-          title: res.followUp.title,
-        });
-      }
-      if (res.followUp && !res.followUp.ok) {
+      if (res.actionError) {
         toaster.create({
-          title: "Notes saved",
-          description: res.followUp.error || "Follow-up was not created",
+          title: "Note saved",
+          description: res.actionError,
           type: "error",
         });
-      } else if (res.followUp?.created) {
-        setFollowUpEnabled(false);
-        setFollowUpDue("");
-        setFollowUpPriority("normal");
-        toaster.create({ title: "Notes saved and follow-up sent to reminders", type: "success" });
+      } else if (res.actionItem) {
+        toaster.create({
+          title: "Note saved",
+          description: reminderSavedMessage(
+            res.staffEmailed,
+            toldCustomer,
+            res.actionItem.typeName
+          ),
+          type: "success",
+        });
       } else {
-        toaster.create({ title: "Notes saved", type: "success" });
+        toaster.create({ title: "Note saved", type: "success" });
       }
     } catch (e) {
       toaster.create({
@@ -1670,6 +1943,7 @@ export function CustomerExpandPanel({
       setMpesaCode("");
       setPaystackReference("");
       setBankReference("");
+      setPaymentDate("");
       setReplaceDialogOpen(true);
       return;
     }
@@ -1678,6 +1952,7 @@ export function CustomerExpandPanel({
 
   async function runRetryBilling(options?: {
     paymentAlreadyMade?: boolean;
+    paymentDate?: string;
     paymentMethod?: "mpesa" | "paystack" | "bank";
     mpesaCode?: string;
     paystackReference?: string;
@@ -1708,7 +1983,12 @@ export function CustomerExpandPanel({
         parts.push(`Reused open invoice ${invoice.invoiceNumber}`);
       }
       if (options?.paymentAlreadyMade) {
-        parts.push("marked paid (payment already made)");
+        const due = res.billing.recurring?.nextCycleDue;
+        parts.push(
+          due
+            ? `marked paid · next due ${formatDateOnly(due)}`
+            : "marked paid (payment already made)"
+        );
       } else if (invoice?.emailed) {
         parts.push("emailed to customer");
       }
@@ -1745,6 +2025,41 @@ export function CustomerExpandPanel({
     }
   }
 
+  async function handleDismissFormerTenantPrompt() {
+    if (!customer) return;
+    setDismissingFormerPrompt(true);
+    try {
+      const res = await api.dismissFormerTenantPrompt(customer.id);
+      setCustomer(res.customer);
+      onCustomerUpdated?.(res.customer);
+      setZohoStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              hasFormerTenantInvoices: false,
+              formerTenantInvoiceCount: 0,
+            }
+          : prev
+      );
+      setDismissFormerPromptOpen(false);
+      setReplaceDialogOpen(false);
+      toaster.create({
+        title: "Warning dismissed",
+        description:
+          "This customer stays as updated in Zoho Books. Invoices from the previous tenant stay hidden.",
+        type: "success",
+      });
+    } catch (e) {
+      toaster.create({
+        title: "Could not dismiss the warning",
+        description: e instanceof Error ? e.message : "Please try again",
+        type: "error",
+      });
+    } finally {
+      setDismissingFormerPrompt(false);
+    }
+  }
+
   function confirmReplaceDialog() {
     if (paymentAlreadyMade) {
       if (!paymentMethod) {
@@ -1771,8 +2086,17 @@ export function CustomerExpandPanel({
         });
         return;
       }
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(paymentDate) || paymentDate > todayYmd()) {
+        toaster.create({
+          title: "When was the payment made?",
+          description: "Enter the payment date. It cannot be in the future.",
+          type: "error",
+        });
+        return;
+      }
       void runRetryBilling({
         paymentAlreadyMade: true,
+        paymentDate,
         paymentMethod,
         mpesaCode:
           paymentMethod === "mpesa" ? mpesaCode.trim().toUpperCase() : undefined,
@@ -1827,31 +2151,81 @@ export function CustomerExpandPanel({
 
   if (!customer) return null;
 
-  const statusLabel = displayCustomerStatus(customer);
+  if (customer.partnerSafe) {
+    const partnerStatus = displayCustomerStatus(customer);
+    return (
+      <Box {...shellProps}>
+        <Box
+          bg="bg.panel"
+          borderRadius="lg"
+          border="1px solid"
+          borderColor="brand.200"
+          p={{ base: 3, sm: 4 }}
+        >
+          <Flex justify="space-between" align="start" gap={3} mb={3}>
+            <Text fontSize="lg" fontWeight="bold" fontFamily="mono" textTransform="uppercase">
+              {customer.customerNumber}
+            </Text>
+            {onClose ? (
+              <IconButton aria-label="Close" size="sm" variant="ghost" onClick={onClose}>
+                <FiX />
+              </IconButton>
+            ) : null}
+          </Flex>
+          <DetailGrid columns={{ base: "1fr", md: "1fr 1fr" }}>
+            <DetailCard label="Status" value={partnerStatus} />
+            {!dstvPartner ? (
+              <DetailCard label="Type" value={customer.customerType} />
+            ) : null}
+            <DetailCard label="POP" value={customer.popName || "—"} />
+            <DetailCard label="Building" value={customer.buildingName || "—"} />
+            <DetailCard label="Package" value={customer.productName || "—"} />
+            {customer.hasDstv && allowViewDstvSerial ? (
+              <DetailCard
+                label="IUC / Serial"
+                value={customer.dstvDecoderSerial || "Missing"}
+                mono
+                span={{ base: "1", md: "2" }}
+              />
+            ) : customer.hasDstv ? (
+              <DetailCard
+                label="IUC / Serial"
+                value={
+                  customer.dstvSerialMissing
+                    ? "Missing"
+                    : "On file (hidden)"
+                }
+                span={{ base: "1", md: "2" }}
+              />
+            ) : null}
+          </DetailGrid>
+        </Box>
+      </Box>
+    );
+  }
+
+  const booksOverdueForStatus = Number(zohoStatus?.unpaidCount) > 0;
+  const rawStatusLabel = displayCustomerStatus(customer);
+  // Never show Active in the header when Books still has an overdue invoice.
+  const statusLabel =
+    booksOverdueForStatus && rawStatusLabel === "Active"
+      ? "Suspended"
+      : rawStatusLabel;
 
   const paymentFrequencyLabel =
     customer.paymentFrequency === "custom" && customer.customPeriodDays
       ? `Custom (${customer.customPeriodDays} days)`
       : formatTitleCase(customer.paymentFrequency);
 
-  const currentPackageLabel = [
-    formatCustomerPackageLabel(
-      customer.productName,
-      customer.productMbps,
-      customer.productExtraBandwidth
-    ),
-    paymentFrequencyLabel,
-    customer.packagePrice ? formatCurrency(customer.packagePrice) : "",
-  ]
-    .filter(Boolean)
-    .join(" · ");
-
-  const tispNarrations = buildTispNarrations(customer, integrations);
+  const tispNarrations = buildTispNarrations(customer, integrations, zohoStatus);
   const zohoNarrations = buildZohoNarrations(customer, integrations, zohoStatus);
+  const mediaServerNarrations = buildMediaServerNarrations(customer, integrations);
+  const showMediaServerStatus =
+    isApartonetCustomer(customer) || Boolean(integrations?.iptv?.applicable);
 
   return (
     <>
-    <Box {...shellProps}>
+    <Box {...shellProps} data-draft-scope={`customer:${customerId}`}>
       <Box
         bg="bg.panel"
         borderRadius="lg"
@@ -2022,6 +2396,14 @@ export function CustomerExpandPanel({
               loading={integrationsLoading || zohoLoading}
               skeletonCount={4}
             />
+            {showMediaServerStatus ? (
+              <StatusNarrationBlock
+                title="Media server"
+                items={mediaServerNarrations}
+                loading={integrationsLoading}
+                skeletonCount={2}
+              />
+            ) : null}
           </Stack>
         </Box>
 
@@ -2175,7 +2557,33 @@ export function CustomerExpandPanel({
                 }
               />
             ) : null}
-            {customer.hasDstv && (
+            {customer.hasDstv &&
+            customer.buildingDstvSetup !== "headend_coax" &&
+            Number(customer.extraDecoderCount || 0) > 0 &&
+            allowViewDstvSerial ? (
+              <DetailCard
+                label="DSTV IUC/Serials"
+                value={
+                  <Stack gap={1} align="flex-start">
+                    {decoderSerialSlots(
+                      customer.dstvDecoderSerial,
+                      customer.dstvExtraDecoderSerials,
+                      customer.extraDecoderCount
+                    ).map((serial, index) => (
+                      <Text key={index} fontFamily="mono" fontSize="sm">
+                        Decoder {index + 1}: {serial || "Not set"}
+                      </Text>
+                    ))}
+                  </Stack>
+                }
+                highlight={decoderSerialSlots(
+                  customer.dstvDecoderSerial,
+                  customer.dstvExtraDecoderSerials,
+                  customer.extraDecoderCount
+                ).some((serial) => !serial)}
+                span={{ base: "1 / -1", lg: "span 1" }}
+              />
+            ) : customer.hasDstv && allowViewDstvSerial ? (
               <DetailCard
                 label="DSTV IUC/Serial"
                 value={customer.dstvDecoderSerial || "Not set — edit customer to add"}
@@ -2183,7 +2591,17 @@ export function CustomerExpandPanel({
                 highlight={!customer.dstvDecoderSerial}
                 span={{ base: "1 / -1", lg: "span 1" }}
               />
-            )}
+            ) : customer.hasDstv ? (
+              <DetailCard
+                label="DSTV IUC/Serial"
+                value={
+                  customer.dstvSerialMissing
+                    ? "Missing"
+                    : "On file (hidden — needs View DSTV IUC/Serial)"
+                }
+                span={{ base: "1 / -1", lg: "span 1" }}
+              />
+            ) : null}
             <DetailCard label="VAT exempt" value={customer.isVatExempt ? "Yes" : "No"} />
             <DetailCard label="Type" value={customer.customerType} />
             <DetailCard
@@ -2214,9 +2632,12 @@ export function CustomerExpandPanel({
           <DetailGrid>
             <DetailCard
               label="IP address"
-              value={customer.ipAddress}
+              value={formatCustomerIpDisplay(customer.ipAddress, customer.ipSetup)}
               mono
-              highlight={Boolean(customer.ipAddress)}
+              highlight={Boolean(
+                customer.ipAddress ||
+                  String(customer.ipSetup || "").toUpperCase() === "PPOE"
+              )}
               span={{ base: "1 / -1", md: "span 1" }}
             />
             <DetailCard
@@ -2230,7 +2651,7 @@ export function CustomerExpandPanel({
             />
             <DetailCard
               label="Service status"
-              value={displayCustomerStatus(customer)}
+              value={statusLabel}
             />
             <DetailCard
               label="Line status"
@@ -2341,61 +2762,33 @@ export function CustomerExpandPanel({
         </Box>
 
         <Stack hidden={activeTab !== "notes"} w="full" gap={3}>
-          {savedNoteEntries.length > 0 ? (
-            <Stack gap={2}>
-              {savedNoteEntries
-                .map((entry, index) => ({ entry, index }))
-                .reverse()
-                .map(({ entry, index }, position) => (
-                  <Box
-                    key={`${index}-${entry.slice(0, 24)}`}
-                    borderWidth="1px"
-                    borderColor="border"
-                    borderLeftWidth="3px"
-                    borderLeftColor="brand.500"
-                    borderRadius="lg"
-                    bg="bg.panel"
-                    px={{ base: 3, md: 4 }}
-                    py={2.5}
-                  >
-                    <Flex align="flex-start" justify="space-between" gap={3}>
-                      <Text
-                        fontSize="sm"
-                        lineHeight="1.65"
-                        whiteSpace="pre-wrap"
-                        wordBreak="break-word"
-                        flex="1"
-                        minW={0}
-                      >
-                        {entry}
-                      </Text>
-                      {!readOnly ? (
-                        <IconButton
-                          aria-label="Delete note"
-                          size="2xs"
-                          variant="ghost"
-                          colorPalette="gray"
-                          disabled={savingNotes}
-                          onClick={() => void removeNoteEntry(index)}
-                        >
-                          <FiX />
-                        </IconButton>
-                      ) : null}
-                    </Flex>
-                    {position === 0 && customer?.staffNotesUpdatedAt ? (
-                      <Text fontSize="xs" color="fg.muted" mt={1}>
-                        Added {formatDate(customer.staffNotesUpdatedAt)}
-                      </Text>
-                    ) : null}
-                  </Box>
-                ))}
-            </Stack>
+          {noteItems.length > 0 ? (
+            <CustomerNoteTrail
+              notes={noteItems}
+              renderNote={(note) => (
+                <CustomerNoteCard
+                  note={note}
+                  customerId={customerId}
+                  readOnly={readOnly}
+                  canEdit={!readOnly}
+                  canCreateAction={canCreateAction}
+                  canViewReminders={canViewReminders}
+                  onChanged={replaceNote}
+                  onDeleted={(next) => {
+                    setNoteItems((current) => current.filter((item) => item.id !== note.id));
+                    if (!next) return;
+                    setCustomer(next);
+                    onCustomerUpdated?.(next);
+                  }}
+                />
+              )}
+            />
           ) : readOnly ? (
             <Text fontSize="sm" color="fg.muted">
               No notes
             </Text>
           ) : null}
-          {!readOnly || noteFollowUp ? (
+          {!readOnly ? (
           <Box
             w="full"
             borderWidth="1px"
@@ -2429,7 +2822,7 @@ export function CustomerExpandPanel({
                   <FiFileText />
                 </Box>
                 <Text fontSize="sm" fontWeight="semibold">
-                  {savedNoteEntries.length > 0 ? "Add a note" : "Internal notes"}
+                  {noteItems.length > 0 ? "Add a note" : "Internal notes"}
                 </Text>
                 {notesDirty ? (
                   <Badge colorPalette="orange" variant="subtle" size="sm">
@@ -2453,10 +2846,10 @@ export function CustomerExpandPanel({
                 }
               }}
               maxLength={NOTES_MAX_LENGTH}
-              rows={savedNoteEntries.length > 0 ? 4 : 8}
+              rows={noteItems.length > 0 ? 4 : 8}
               w="full"
               minH={
-                savedNoteEntries.length > 0
+                noteItems.length > 0
                   ? { base: "110px", md: "130px" }
                   : { base: "180px", md: "240px" }
               }
@@ -2473,92 +2866,26 @@ export function CustomerExpandPanel({
             />
             </>
             ) : null}
-            {noteFollowUp ? (
-              <Flex
+            {canCreateAction ? (
+              <Stack
                 px={{ base: 3, md: 4 }}
                 py={2}
-                align="center"
-                justify="space-between"
                 gap={3}
-                flexWrap="wrap"
-                borderTopWidth={readOnly ? "0" : "1px"}
-                borderColor="border"
-              >
-                <Text fontSize="sm">
-                  Follow-up {noteFollowUp.status === "in_progress" ? "in progress" : "open"}
-                  {noteFollowUp.dueDate ? ` · due ${formatDate(noteFollowUp.dueDate)}` : ""}
-                </Text>
-                {canViewReminders ? (
-                  <RouterLink to={`/reminders?id=${noteFollowUp.id}`}>
-                    <Text fontSize="sm" color="brand.700" fontWeight="medium">
-                      Open reminder
-                    </Text>
-                  </RouterLink>
-                ) : (
-                  <Text fontSize="xs" color="fg.muted">
-                    Sent to reminders
-                  </Text>
-                )}
-              </Flex>
-            ) : null}
-            {!readOnly && !noteFollowUp ? (
-              <Flex
-                px={{ base: 3, md: 4 }}
-                py={2}
-                align="center"
-                gap={3}
-                flexWrap="wrap"
                 borderTopWidth="1px"
                 borderColor="border"
               >
-                <Flex align="center" gap={2}>
-                  <RowCheckbox
-                    checked={followUpEnabled}
-                    disabled={!hasAnyNoteText}
-                    onChange={() => setFollowUpEnabled((current) => !current)}
-                    aria-label="Create a follow-up"
-                  />
-                  <Text
-                    fontSize="sm"
-                    cursor={hasAnyNoteText ? "pointer" : "not-allowed"}
-                    color={hasAnyNoteText ? "fg" : "fg.muted"}
-                    onClick={() => {
-                      if (!hasAnyNoteText) return;
-                      setFollowUpEnabled((current) => !current);
-                    }}
-                  >
-                    Create a follow-up
-                  </Text>
-                </Flex>
-                {followUpEnabled ? (
-                  <>
-                    <Box minW="160px" flex="1">
-                      <DateField
-                        size="sm"
-                        value={followUpDue}
-                        onChange={setFollowUpDue}
-                        onClear={() => setFollowUpDue("")}
-                        placeholder="Due date"
-                      />
-                    </Box>
-                    <Box minW="140px" w="160px">
-                      <SelectField
-                        size="sm"
-                        fieldProps={{
-                          value: followUpPriority,
-                          "aria-label": "Follow-up priority",
-                          onChange: (e) => setFollowUpPriority(e.target.value),
-                        }}
-                      >
-                        <option value="low">Low</option>
-                        <option value="normal">Normal</option>
-                        <option value="high">High</option>
-                        <option value="urgent">Urgent</option>
-                      </SelectField>
-                    </Box>
-                  </>
-                ) : null}
-              </Flex>
+                <Text fontSize="sm" fontWeight="medium">
+                  Who should action this
+                </Text>
+                <NoteActionFields
+                  active
+                  value={actionDraft}
+                  onChange={(next) => {
+                    if (next.typeKey !== actionDraft.typeKey) setActionTypeTouched(true);
+                    setActionDraft(next);
+                  }}
+                />
+              </Stack>
             ) : null}
             {!readOnly ? (
               <Flex
@@ -2574,7 +2901,11 @@ export function CustomerExpandPanel({
                   size="sm"
                   variant="ghost"
                   disabled={!notesDirty || savingNotes}
-                  onClick={() => setNotesDraft("")}
+                  onClick={() => {
+                    setNotesDraft("");
+                    setActionDraft(EMPTY_NOTE_ACTION);
+                    setActionTypeTouched(false);
+                  }}
                 >
                   Discard
                 </Button>
@@ -2582,10 +2913,10 @@ export function CustomerExpandPanel({
                   size="sm"
                   colorPalette="brand"
                   loading={savingNotes}
-                  disabled={!notesDirty && !(followUpEnabled && hasAnyNoteText)}
+                  disabled={!notesDirty}
                   onClick={() => void saveNotes()}
                 >
-                  {savedNoteEntries.length > 0 ? "Add note" : "Save notes"}
+                  {reminding ? "Save note and remind" : noteItems.length > 0 ? "Add note" : "Save note"}
                 </Button>
               </Flex>
             ) : null}
@@ -2626,16 +2957,26 @@ export function CustomerExpandPanel({
                   already paid, you will enter the payment reference — no new
                   invoice email is sent.
                 </Text>
-                <Button
-                  mt={2}
-                  size="sm"
-                  colorPalette="orange"
-                  loading={retryingBilling}
-                  disabled={inCooldown}
-                  onClick={() => openRetryBillingFlow()}
-                >
-                  {retryBillingLabel}
-                </Button>
+                <Flex mt={2} gap={2} wrap="wrap">
+                  <Button
+                    size="sm"
+                    colorPalette="orange"
+                    loading={retryingBilling}
+                    disabled={inCooldown}
+                    onClick={() => openRetryBillingFlow()}
+                  >
+                    {retryBillingLabel}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    colorPalette="orange"
+                    disabled={dismissingFormerPrompt}
+                    onClick={() => setDismissFormerPromptOpen(true)}
+                  >
+                    Dismiss — already updated in Zoho
+                  </Button>
+                </Flex>
               </Box>
             ) : null}
             {customer.trialPeriodEnabled && customer.trialEndsAt ? (
@@ -2948,6 +3289,49 @@ export function CustomerExpandPanel({
       </AppDialog>
 
       <AppDialog
+        open={dismissFormerPromptOpen}
+        onOpenChange={(details) => {
+          if (!details.open && !dismissingFormerPrompt) setDismissFormerPromptOpen(false);
+        }}
+        maxW="sm"
+        showCloseButton
+      >
+        <Dialog.Header
+          borderBottomWidth="1px"
+          borderColor="border.muted"
+          px={5}
+          py={3.5}
+          pr={12}
+        >
+          <Dialog.Title fontSize="lg">Dismiss former-tenant warning</Dialog.Title>
+        </Dialog.Header>
+        <Dialog.Body px={5} py={4}>
+          <Text fontSize="sm">
+            Use this when the Zoho contact was already corrected directly in
+            Zoho Books, and the move-customer step was skipped. The warning
+            stays hidden for this customer. Invoices from the previous tenant
+            stay hidden.
+          </Text>
+        </Dialog.Body>
+        <Dialog.Footer px={5} py={4} borderTopWidth="1px" borderColor="border.muted" gap={2}>
+          <Button
+            variant="ghost"
+            disabled={dismissingFormerPrompt}
+            onClick={() => setDismissFormerPromptOpen(false)}
+          >
+            Keep warning
+          </Button>
+          <Button
+            colorPalette="orange"
+            loading={dismissingFormerPrompt}
+            onClick={() => void handleDismissFormerTenantPrompt()}
+          >
+            Dismiss warning
+          </Button>
+        </Dialog.Footer>
+      </AppDialog>
+
+      <AppDialog
         open={replaceDialogOpen}
         onOpenChange={(details) => {
           if (!details.open && !retryingBilling) setReplaceDialogOpen(false);
@@ -2979,6 +3363,7 @@ export function CustomerExpandPanel({
                       setMpesaCode("");
                       setPaystackReference("");
                       setBankReference("");
+                      setPaymentDate("");
                     }
                   },
                 }}
@@ -2990,12 +3375,6 @@ export function CustomerExpandPanel({
 
             {paymentAlreadyMade ? (
               <>
-                {currentPackageLabel ? (
-                  <Text fontSize="sm" color="fg.muted">
-                    Payment will be applied to the current package:{" "}
-                    {currentPackageLabel}.
-                  </Text>
-                ) : null}
                 <Field.Root required>
                   <Field.Label>Payment method</Field.Label>
                   <SelectField
@@ -3062,6 +3441,16 @@ export function CustomerExpandPanel({
                     />
                   </Field.Root>
                 ) : null}
+
+                <Field.Root required>
+                  <Field.Label>When was the payment made?</Field.Label>
+                  <DateField
+                    value={paymentDate}
+                    max={todayYmd()}
+                    onChange={setPaymentDate}
+                    placeholder="Payment date"
+                  />
+                </Field.Root>
               </>
             ) : null}
           </Stack>

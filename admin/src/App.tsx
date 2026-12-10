@@ -5,6 +5,7 @@ import { system } from "./theme";
 import { AuthProvider } from "./lib/AuthProvider";
 import { Layout } from "./components/Layout";
 import { ScrollToTop } from "./components/ScrollToTop";
+import { FormDraftKeeper } from "./components/FormDraftKeeper";
 import {
   ProtectedRoute,
   SettingsRoute,
@@ -16,10 +17,13 @@ import {
   ReportsRoute,
   CustomerWriteRoute,
   CustomerReadRoute,
+  CustomerNotesRoute,
+  CustomerPausesRoute,
   ActivityRoute,
   InstallationsRoute,
   RemindersRoute,
   LeadsRoute,
+  BuildingPipelineRoute,
   CommunicationRoute,
   ApartmentsRoute,
   BuildingsRoute,
@@ -63,6 +67,10 @@ const ActivityAuditPage = lazyPage(
   "ActivityAuditPage"
 );
 const LeadsPage = lazyPage(() => import("./pages/LeadsPage"), "LeadsPage");
+const BuildingPipelinePage = lazyPage(
+  () => import("./pages/BuildingPipelinePage"),
+  "BuildingPipelinePage"
+);
 const CommunicationPage = lazyPage(
   () => import("./pages/CommunicationPage"),
   "CommunicationPage"
@@ -94,6 +102,7 @@ const CustomerNotesPage = lazyPage(
   () => import("./pages/CustomerNotesPage"),
   "CustomerNotesPage"
 );
+const PausesPage = lazyPage(() => import("./pages/PausesPage"), "PausesPage");
 const NewCustomerPage = lazyPage(() => import("./pages/NewCustomerPage"), "NewCustomerPage");
 const ApartmentHistoryPage = lazyPage(
   () => import("./pages/ApartmentHistoryPage"),
@@ -140,6 +149,7 @@ export default function App() {
           <AuthProvider>
             <BootSplashGate />
             <ScrollToTop />
+            <FormDraftKeeper />
             <Routes>
             <Route path="/login" element={<LoginPage />} />
             <Route path="/reset-password" element={<ResetPasswordPage />} />
@@ -308,11 +318,23 @@ export default function App() {
                       </LazyRoute>
                     }
                   />
+                </Route>
+                <Route element={<CustomerNotesRoute />}>
                   <Route
                     path="notes"
                     element={
                       <LazyRoute>
                         <CustomerNotesPage />
+                      </LazyRoute>
+                    }
+                  />
+                </Route>
+                <Route element={<CustomerPausesRoute />}>
+                  <Route
+                    path="pauses"
+                    element={
+                      <LazyRoute>
+                        <PausesPage />
                       </LazyRoute>
                     }
                   />
@@ -327,6 +349,20 @@ export default function App() {
                     }
                   />
                 </Route>
+                <Route element={<BuildingPipelineRoute />}>
+                  <Route
+                    path="buildings/pipeline"
+                    element={
+                      <LazyRoute>
+                        <BuildingPipelinePage />
+                      </LazyRoute>
+                    }
+                  />
+                </Route>
+                <Route
+                  path="building-pipeline"
+                  element={<Navigate to="/buildings/pipeline" replace />}
+                />
                 <Route element={<CommunicationRoute />}>
                   <Route
                     path="communication"

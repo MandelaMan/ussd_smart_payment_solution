@@ -4,6 +4,8 @@ const {
   buildCustomerNumber,
   alternateTypeCustomerNumber,
   liveCustomerNumber,
+  isArchivedCustomerNumber,
+  isLiveDashboardAccount,
   archiveCancelledCustomerNumber,
   compactCustomerNumber,
   normalizePaybillAccountRef,
@@ -239,6 +241,28 @@ describe("paybill customer recognition", () => {
     assert.equal(compactCustomerNumber("et T506"), "ETT506");
   });
 
+  it("translates a glued account such as Etq101 to ET-Q101", () => {
+    for (const ref of ["Etq101", "etq101", "ETQ101", "ET Q101"]) {
+      assert.equal(normalizePaybillAccountRef(ref), "ET-Q101", ref);
+      assert.equal(isValidPaybillAccountRef(ref), true, ref);
+    }
+    assert.equal(normalizePaybillAccountRef("ETT506"), "ET-T506");
+    assert.equal(normalizePaybillAccountRef("CLA10"), "CL-A10");
+    assert.equal(normalizePaybillAccountRef("Q101"), "Q101");
+    assert.equal(normalizePaybillAccountRef("ETB401A"), "ETB401A");
+  });
+
+  it("resolves Etq101 onto the live ET-Q101 account", () => {
+    const etQ101 = {
+      id: 5,
+      customerNumber: "ET-Q101",
+      apartmentNumber: "Q101",
+      status: "active",
+    };
+    const hit = pickUniquePaybillCustomer([etQ101, etT506], "Etq101");
+    assert.equal(hit?.customerNumber, "ET-Q101");
+  });
+
   it("resolves spacing and case variants to ET-T506", () => {
     for (const ref of ["ET-T506", "ET T506", "et T506", "et-t506", "ETT506"]) {
       const hit = pickUniquePaybillCustomer([etT506, azeT506], ref);
@@ -260,6 +284,66 @@ describe("paybill customer recognition", () => {
       msisdn: "254712345678",
     });
     assert.equal(hit?.customerNumber, "ET-T506");
+  });
+
+  it("treats only active non-archived rows as live accounts", () => {
+    assert.equal(isArchivedCustomerNumber("ET-H302-CXL-12"), true);
+    assert.equal(isArchivedCustomerNumber("ET-H302"), false);
+    assert.equal(isLiveDashboardAccount({ status: "active", customerNumber: "ET-H302" }), true);
+    assert.equal(
+      isLiveDashboardAccount({ status: "cancelled", customerNumber: "ET-H302" }),
+      false
+    );
+    assert.equal(
+      isLiveDashboardAccount({
+        customerStatus: "active",
+        customerNumber: "ET-H302-CXL-12",
+      }),
+      false
+    );
+    assert.equal(
+      isLiveDashboardAccount({
+        metrics: { accountStatus: "cancelled" },
+        customerNumber: "ET-H302",
+      }),
+      false
+    );
+  });
+
+  it("reads a shop account typed in mixed case", () => {
+    const shop = {
+      id: 3,
+      customerNumber: "AZE-AH-SHP-S22",
+      apartmentNumber: "S22",
+      status: "active",
+    };
+    assert.equal(isValidPaybillAccountRef("Aze-Ah-Shp-S22"), true);
+    assert.equal(normalizePaybillAccountRef("Aze-Ah-Shp-S22"), "AZE-AH-SHP-S22");
+    const hit = pickUniquePaybillCustomer([shop, etT506], "Aze-Ah-Shp-S22");
+    assert.equal(hit?.customerNumber, "AZE-AH-SHP-S22");
+  });
+
+  it("repairs Cyrillic lookalikes and Windows-1252 mojibake to ET-A502", () => {
+    const etA502 = {
+      id: 4,
+      customerNumber: "ET-A502",
+      apartmentNumber: "A502",
+      status: "active",
+    };
+    const cyrillic = "\u0415\u0422-\u0410502";
+    const mojibake = "\u00D0\u2022\u00D0\u00A2-\u00D0\u0090502";
+    for (const ref of [cyrillic, mojibake, "et-a502", "ET A502"]) {
+      assert.equal(normalizePaybillAccountRef(ref), "ET-A502", ref);
+      assert.equal(isValidPaybillAccountRef(ref), true, ref);
+      const hit = pickUniquePaybillCustomer([etA502, etT506], ref);
+      assert.equal(hit?.customerNumber, "ET-A502", ref);
+    }
+  });
+
+  it("does not latinize Cyrillic that is not a lookalike account", () => {
+    const word = "\u0418\u0412\u0410\u041D502";
+    assert.equal(normalizePaybillAccountRef(word), word);
+    assert.equal(isValidPaybillAccountRef(word), false);
   });
 
   it("ignores cancelled and archived customers", () => {

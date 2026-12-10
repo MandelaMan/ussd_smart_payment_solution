@@ -10,8 +10,9 @@ function normalizeAccountName(value) {
   return String(value || "")
     .trim()
     .toLowerCase()
-    .replace(/[_-]+/g, " ")
-    .replace(/\s+/g, " ");
+    .replace(/[^a-z0-9]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 function accountLabel(account) {
@@ -25,17 +26,95 @@ function isPaystackFundsAccount(account) {
   return name.includes("paystack");
 }
 
+function accountNumberDigits(account) {
+  return String(account?.account_number || "").replace(/\D/g, "");
+}
+
 function accountNameMatches(account, { exactName, paybillNumber } = {}) {
   const name = accountLabel(account);
-  if (!name || isPaystackFundsAccount(account)) return false;
+  if (isPaystackFundsAccount(account)) return false;
+  if (!name && !accountNumberDigits(account)) return false;
 
   if (exactName && name === normalizeAccountName(exactName)) return true;
 
   const digits = String(paybillNumber || "").replace(/\D/g, "");
-  if (digits && name.includes(digits) && /mpesa|m-pesa|paybill/.test(name)) {
-    return true;
-  }
+  if (!digits) return false;
+  if (accountNumberDigits(account) === digits) return true;
+  if (name.includes(digits) && /mpesa|m pesa|paybill/.test(name)) return true;
   return false;
+}
+
+/**
+ * Prefer the named paybill account. A configured id is only a fallback,
+ * and it is ignored when that id is the Paystack Funds account.
+ */
+function resolveMpesaDepositAccountChoice(accounts, options = {}) {
+  const namedId = pickDepositAccountId(accounts, {
+    accountName: options.accountName,
+    paybillNumber: options.paybillNumber,
+  });
+  if (namedId) return namedId;
+
+  const configuredId = String(options.accountId || "").trim();
+  if (!configuredId) return null;
+
+  const list = Array.isArray(accounts) ? accounts : [];
+  const configured = list.find(
+    (account) => String(account?.account_id || "") === configuredId
+  );
+  if (configured && isPaystackFundsAccount(configured)) return null;
+  return configuredId;
+}
+
+function looksLikeDepositAccount(item) {
+  return Boolean(
+    item &&
+      typeof item === "object" &&
+      !Array.isArray(item) &&
+      item.account_id &&
+      (item.account_name || item.account_name_formatted || item.account_number)
+  );
+}
+
+function extractDepositAccounts(payload) {
+  const found = [];
+  const seen = new Set();
+  const add = (item) => {
+    if (!looksLikeDepositAccount(item)) return;
+    const id = String(item.account_id);
+    if (seen.has(id)) return;
+    seen.add(id);
+    found.push(item);
+  };
+  const visit = (node, depth) => {
+    if (!node || typeof node !== "object" || depth > 3) return;
+    if (Array.isArray(node)) {
+      node.forEach(add);
+      return;
+    }
+    for (const value of Object.values(node)) {
+      if (Array.isArray(value)) {
+        value.forEach(add);
+      } else if (value && typeof value === "object") {
+        visit(value, depth + 1);
+      }
+    }
+  };
+  visit(payload, 0);
+  return found;
+}
+
+function isAppMpesaDepositPayment(payment) {
+  const description = String(payment?.description || "").trim();
+  return /^m-?pesa\b/i.test(description);
+}
+
+function mpesaPaymentNeedsPaybillDeposit(payment, paybillAccountId) {
+  if (!isAppMpesaDepositPayment(payment)) return false;
+  if (!isPaystackFundsAccount(payment)) return false;
+  const target = String(paybillAccountId || "").trim();
+  if (target && String(payment?.account_id || "") === target) return false;
+  return true;
 }
 
 function pickDepositAccountId(accounts, options = {}) {
@@ -73,8 +152,13 @@ module.exports = {
   DEFAULT_MPESA_DEPOSIT_ACCOUNT_NAME,
   DEFAULT_MPESA_PAYBILL,
   normalizeAccountName,
+  isPaystackFundsAccount,
   accountNameMatches,
   pickDepositAccountId,
+  resolveMpesaDepositAccountChoice,
+  extractDepositAccounts,
+  isAppMpesaDepositPayment,
+  mpesaPaymentNeedsPaybillDeposit,
   mpesaDepositLookupOptions,
   isMpesaPaymentChannel,
 };

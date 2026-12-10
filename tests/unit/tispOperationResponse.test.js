@@ -10,6 +10,7 @@ const {
   parseTispOperationResponse,
   isTispDuplicateAccountError,
   isTispAccountMissingError,
+  nextTispCreateInsertType,
   tispClientPayloadIndicatesAccount,
   hasLocalTispAccountEvidence,
   shouldAllowTispCreateFallback,
@@ -152,6 +153,52 @@ describe("TISP account presence helpers", () => {
   it("does not treat package/router not-found as a missing TISP account", () => {
     assert.equal(isTispAccountMissingError("Package not found"), false);
     assert.equal(isTispAccountMissingError("Account not found"), true);
+    assert.equal(
+      isTispAccountMissingError("Failed. That Account Does Not Exist."),
+      true
+    );
+  });
+
+  it("switches CREATE and INSERT, and INSERT after a missing-account UPDATE", () => {
+    const missing = "Failed. That Account Does Not Exist.";
+    assert.equal(
+      nextTispCreateInsertType({ TransactionType: "CREATE" }, missing),
+      "INSERT"
+    );
+    assert.equal(
+      nextTispCreateInsertType({ TransactionType: "INSERT" }, "Failed."),
+      "CREATE"
+    );
+    assert.equal(
+      nextTispCreateInsertType(
+        { TransactionType: "UPDATE" },
+        missing
+      ),
+      "INSERT"
+    );
+    assert.equal(
+      nextTispCreateInsertType(
+        { TransactionType: "UPDATE" },
+        missing,
+        { allowMissingAccountCreate: false }
+      ),
+      null
+    );
+    assert.equal(
+      nextTispCreateInsertType(
+        { TransactionType: "INSERT" },
+        "Duplicate Account Exists"
+      ),
+      null
+    );
+    assert.equal(
+      nextTispCreateInsertType(
+        { TransactionType: "CREATE" },
+        missing,
+        { _createInsertSwitched: true }
+      ),
+      null
+    );
   });
 
   it("treats MySQL duplicate-key text as a duplicate account", () => {

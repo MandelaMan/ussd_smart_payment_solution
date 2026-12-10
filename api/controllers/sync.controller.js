@@ -24,6 +24,8 @@ const INTEGRATION_LABELS = {
   [INTEGRATIONS.ZOHO_CREDIT_NOTES]: "Credit Notes (Zoho)",
   [INTEGRATIONS.RECONCILIATION]: "Billing Reconciliation",
   [INTEGRATIONS.PRODUCTS]: "Products / Packages",
+  [INTEGRATIONS.OVERDUE_TISP]: "Paid and overdue invoices on TISP",
+  [INTEGRATIONS.AUTO_RESUME_PAUSE]: "Auto-resume expired pauses",
 };
 
 async function getOverview(_req, res, next) {
@@ -73,6 +75,7 @@ async function listJobs(req, res, next) {
     const jobs = await syncJobRepo.listRecentSyncJobs({
       integration: req.query.integration || null,
       limit: Number(req.query.limit) || 50,
+      includeMetadata: false,
     });
     res.json({ data: jobs.map(syncJobRepo.mapSyncJobRow) });
   } catch (e) {

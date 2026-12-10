@@ -1,6 +1,14 @@
 const { describe, it } = require("node:test");
 const { assert } = require("../helpers");
-const { buildingUsesDecoder, resolveDstvSetup } = require("../../api/utils/dstvSetup");
+const {
+  buildingUsesDecoder,
+  resolveDstvSetup,
+  rosterIucSerialLabel,
+  resolveDecoderSerials,
+  listDstvRosterSerials,
+  formatDstvRosterSerialSlots,
+  parseStoredDecoderSerials,
+} = require("../../api/utils/dstvSetup");
 const {
   shouldIncludeDstvOneTimeFee,
   resolveAdvancePaymentCoverage,
@@ -30,6 +38,102 @@ describe("building DSTV setup", () => {
   it("recognizes individual decoder buildings", () => {
     assert.equal(buildingUsesDecoder({ dstvSetup: "decoder" }), true);
     assert.equal(buildingUsesDecoder("decoder"), true);
+  });
+
+  it("labels headend serials as No decoder and leaves missing decoder serials blank", () => {
+    assert.equal(rosterIucSerialLabel("", "headend_coax"), "No decoder");
+    assert.equal(rosterIucSerialLabel("123456777", "headend_coax"), "No decoder");
+    assert.equal(rosterIucSerialLabel("", "decoder"), "");
+    assert.equal(rosterIucSerialLabel("  123456777  ", "decoder"), "123456777");
+    assert.equal(rosterIucSerialLabel(null, null), "");
+  });
+});
+
+describe("multiple DSTV decoder serials", () => {
+  const decoderBuilding = { dstv_setup: "decoder" };
+  const dstvProduct = { has_dstv: 1 };
+
+  it("stores one serial per extra decoder", () => {
+    assert.deepEqual(
+      resolveDecoderSerials({
+        product: dstvProduct,
+        building: decoderBuilding,
+        primary: " aaa111 ",
+        extras: ["bbb222", "ccc333"],
+        extraCount: 2,
+      }),
+      { primary: "AAA111", extras: ["BBB222", "CCC333"] }
+    );
+  });
+
+  it("lets an extra decoder serial stay blank and still rejects duplicates", () => {
+    assert.deepEqual(
+      resolveDecoderSerials({
+        product: dstvProduct,
+        building: decoderBuilding,
+        primary: "AAA111",
+        extras: ["", "ccc333"],
+        extraCount: 2,
+      }),
+      { primary: "AAA111", extras: ["", "CCC333"] }
+    );
+    assert.throws(
+      () =>
+        resolveDecoderSerials({
+          product: dstvProduct,
+          building: decoderBuilding,
+          primary: "AAA111",
+          extras: ["AAA111"],
+          extraCount: 1,
+        }),
+      /own IUC/i
+    );
+  });
+
+  it("clears serials for headend buildings", () => {
+    assert.deepEqual(
+      resolveDecoderSerials({
+        product: dstvProduct,
+        building: { dstv_setup: "headend_coax" },
+        primary: "AAA111",
+        extras: ["BBB222"],
+        extraCount: 1,
+      }),
+      { primary: null, extras: [] }
+    );
+  });
+
+  it("lists every decoder on the roster, including ones still missing a serial", () => {
+    assert.deepEqual(
+      formatDstvRosterSerialSlots(
+        listDstvRosterSerials({
+          primary: "AAA111",
+          extras: '["BBB222"]',
+          extraCount: 2,
+          setup: "decoder",
+        })
+      ),
+      ["Decoder 1: AAA111", "Decoder 2: BBB222", "Decoder 3: not set"]
+    );
+    assert.deepEqual(
+      listDstvRosterSerials({
+        primary: "AAA111",
+        extras: ["BBB222"],
+        extraCount: 2,
+        setup: "headend_coax",
+      }),
+      ["No decoder"]
+    );
+    assert.deepEqual(parseStoredDecoderSerials('["abc123"]'), ["ABC123"]);
+    assert.deepEqual(
+      listDstvRosterSerials({
+        primary: "AAA111",
+        extras: ["", "CCC333"],
+        extraCount: 2,
+        setup: "decoder",
+      }),
+      ["AAA111", "", "CCC333"]
+    );
   });
 });
 

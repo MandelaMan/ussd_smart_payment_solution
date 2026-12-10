@@ -1,5 +1,5 @@
 import { Fragment, startTransition, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useDebouncedValue } from "../hooks/useDebouncedValue";
+import { DeferredSearchInput, useSearchQuery } from "../components/ui/DeferredSearchInput";
 import { useVisibilityRefresh } from "../hooks/useVisibilityRefresh";
 import { mergeInfinitePage, useMobileViewport } from "../hooks/useMobileViewport";
 import { useTableSort } from "../hooks/useTableSort";
@@ -10,7 +10,6 @@ import {
   Button,
   Field,
   Flex,
-  Input,
   Stack,
   Switch,
   Table,
@@ -20,6 +19,7 @@ import {
 import {
   FiChevronDown,
   FiChevronRight,
+  FiFileText,
   FiUpload,
   FiUserPlus,
 } from "react-icons/fi";
@@ -32,6 +32,7 @@ import {
   type Building,
   type Customer,
   type PackageCategory,
+  type Pop,
   type Product,
   type UpgradePaymentMethod,
   type UpgradeQuote,
@@ -46,6 +47,7 @@ import {
 import {
   getCachedBuildings,
   getCachedPackageCatalog,
+  getCachedPops,
 } from "../lib/sharedLookups";
 import {
   beginListLoad,
@@ -91,6 +93,7 @@ import {
   dataTableEqualDataCodeColumnHeaderProps,
   dataTableTypeCellProps,
   dataTableCustomerWrapCellProps,
+  dataTableWrapCellProps,
   dataTableEqualDataCellProps,
   dataTableColumnHeaderProps,
   dataTableExpandRowProps,
@@ -104,6 +107,7 @@ import {
   serializeStatusFilter,
   statusFiltersEqual,
   canCreateCustomerOnTisp,
+  canCreateCustomerOnMediaServer,
   canRestartCustomer,
   canResumeCustomer,
   type SubscriptionStatusLabel,
@@ -111,18 +115,23 @@ import {
 import { StatusMultiSelect } from "../components/ui/StatusMultiSelect";
 import { CustomerTypeConvertDialog } from "../components/customers/CustomerTypeConvertDialog";
 import { CreateOnTispDialog } from "../components/customers/CreateOnTispDialog";
+import { CreateOnMediaServerDialog } from "../components/customers/CreateOnMediaServerDialog";
 import { CustomerImportProgressDialog } from "../components/customers/CustomerImportProgressDialog";
 import { RowCheckbox } from "../components/ui/RowCheckbox";
 import { ModalShell } from "../components/ui/ModalShell";
-import { CUSTOMER_EXPORT_COLUMN_OPTIONS } from "../lib/customerExportColumns";
-import { DataTableExportButton } from "../components/ui/DataTableExportButton";
+import {
+  CUSTOMER_EXPORT_COLUMN_OPTIONS,
+  CUSTOMER_EXPORT_SORT_OPTIONS,
+} from "../lib/customerExportColumns";
+import { ModuleReportsButton } from "../components/module/ModuleReportsButton";
 import type { ExportFormat, ExportOptions, ExportScope } from "../lib/tableExport";
 import { SelectField } from "../components/ui/SelectField";
 import { SearchableSelect } from "../components/ui/SearchableSelect";
 import { formatDisplayText } from "../lib/formatText";
+import { formatCustomerIpDisplay } from "../lib/buildingIpRules";
 import { DisplayText } from "../components/ui/DisplayText";
 import { useAuth } from "../lib/authContext";
-import { canDeleteCustomer, canMutateCustomers, canSeeCustomerFinancials, hasPermission, hidePricing, isDstvPartner } from "../lib/rbac";
+import { canDeleteCustomer, canMutateCustomers, canSeeCustomerFinancials, canViewDstvSerial, hasPermission, hidePricing, isDstvPartner, isPartner } from "../lib/rbac";
 import { TISP_STANDARD_DUE_DATE } from "../lib/tispConstants";
 import { FilterToolbar } from "../components/ui/FilterToolbar";
 import { FILTER_CONTROL_HEIGHT } from "../theme";
@@ -159,7 +168,7 @@ function defaultCustomersCacheKey(
   const params: Record<string, string> = {
     page: "1",
     limit: String(PAGE_SIZE),
-    sortBy: "customerNumber",
+    sortBy: "customerName",
     sortDir: "asc",
   };
   if (statusFromUrl) params.subscriptionStatus = statusFromUrl;
@@ -177,10 +186,13 @@ function todayDateInputValue() {
 type CustomerSortKey =
   | "customerType"
   | "customerName"
+  | "ipAddress"
   | "customerNumber"
   | "buildingName"
+  | "popName"
   | "apartmentNumber"
   | "productName"
+  | "productMbps"
   | "paymentFrequency"
   | "subscriptionStatus"
   | "tispDueDate"
@@ -213,12 +225,14 @@ export function CustomersListPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const [addChoiceOpen, setAddChoiceOpen] = useState(false);
   const canMutate = canMutateCustomers(user);
+  const partnerView = isPartner(user);
   const dstvPartner = isDstvPartner(user);
-  const canExportCustomers = hasPermission(user, "customers.export");
+  const canExportCustomers = hasPermission(user, "customers.export") && !partnerView;
   const isMobile = useMobileViewport();
   const allowPermanentDelete = canDeleteCustomer(user);
   const hidePrices = hidePricing(user);
   const hideFinancials = !canSeeCustomerFinancials(user);
+  const allowViewDstvSerial = canViewDstvSerial(user);
   const seededCustomers = useMemo(
     () =>
       seedListState<Customer>(
@@ -244,6 +258,7 @@ export function CustomersListPage() {
     );
   });
   const [buildings, setBuildings] = useState<Building[]>([]);
+  const [pops, setPops] = useState<Pop[]>([]);
   const [categories, setCategories] = useState<PackageCategory[]>([]);
   const [lookupsLoading, setLookupsLoading] = useState(true);
   const [loading, setLoading] = useState(() => !seededCustomers.hasCache);
@@ -251,13 +266,15 @@ export function CustomersListPage() {
   const customersRef = useRef(customers);
   customersRef.current = customers;
   const [error, setError] = useState("");
-  const [searchInput, setSearchInput] = useState(() => searchParams.get("q") || "");
+  const { query: searchQuery, commit: commitSearch } = useSearchQuery(
+    () => (searchParams.get("q") || "").trim()
+  );
   const pendingCustomerRef = useRef<number | null>(
     Number(searchParams.get("customer")) || null
   );
-  const debouncedSearch = useDebouncedValue(searchInput, 450);
   const loadRequestRef = useRef(0);
   const [buildingId, setBuildingId] = useState("");
+  const [popId, setPopId] = useState("");
   const [statusFilters, setStatusFilters] = useState<SubscriptionStatusLabel[]>(() =>
     parseStatusFilterParam(searchParams.get("status"))
   );
@@ -271,6 +288,11 @@ export function CustomersListPage() {
   const [premiseType, setPremiseType] = useState("");
   const [page, setPage] = useState(1);
   const [expanded, setExpanded] = useState<number | null>(null);
+  const applySearch = (next: string) => {
+    if (!commitSearch(next)) return;
+    setPage(1);
+    setExpanded(null);
+  };
   // Highlight the row on the click, then mount the heavy panel after paint.
   const [mountedPanelId, setMountedPanelId] = useState<number | null>(null);
   const [importing, setImporting] = useState(false);
@@ -289,10 +311,7 @@ export function CustomersListPage() {
   const [switchAssignmentMode, setSwitchAssignmentMode] = useState<"auto" | "manual">("auto");
   const [switchTechnicianId, setSwitchTechnicianId] = useState<number | null>(null);
   const [cancelNotes, setCancelNotes] = useState("");
-  const [cancelOnuCollectedAt, setCancelOnuCollectedAt] = useState(todayDateInputValue);
-  const [cancelDstvDecoderCollectedAt, setCancelDstvDecoderCollectedAt] = useState(
-    todayDateInputValue
-  );
+  const [reinstateCreateInvoice, setReinstateCreateInvoice] = useState(false);
   const [pauseStartDate, setPauseStartDate] = useState(todayDateInputValue());
   const [pauseDays, setPauseDays] = useState("");
   const [pauseReason, setPauseReason] = useState("");
@@ -318,20 +337,21 @@ export function CustomersListPage() {
   const [bulkCancelOpen, setBulkCancelOpen] = useState(false);
   const [bulkCancelStep, setBulkCancelStep] = useState<1 | 2>(1);
   const [bulkNotes, setBulkNotes] = useState("");
-  const [bulkOnuCollectedAt, setBulkOnuCollectedAt] = useState(todayDateInputValue);
-  const [bulkDstvDecoderCollectedAt, setBulkDstvDecoderCollectedAt] = useState(
-    todayDateInputValue
-  );
   const [bulkLoading, setBulkLoading] = useState(false);
   const [createOnTispCustomers, setCreateOnTispCustomers] = useState<Customer[]>([]);
   const [createOnTispDueDate, setCreateOnTispDueDate] = useState(TISP_STANDARD_DUE_DATE);
   const [createOnTispLoading, setCreateOnTispLoading] = useState(false);
+  const [createOnMediaServerCustomers, setCreateOnMediaServerCustomers] = useState<
+    Customer[]
+  >([]);
+  const [createOnMediaServerPackageId, setCreateOnMediaServerPackageId] = useState("");
+  const [createOnMediaServerLoading, setCreateOnMediaServerLoading] = useState(false);
   const [editCustomer, setEditCustomer] = useState<Customer | null>(null);
   const [convertCustomer, setConvertCustomer] = useState<Customer | null>(null);
-  const { sorts, toggleSort, sortQuery } = useTableSort<CustomerSortKey>([
-    { sortBy: "customerName", sortDir: "asc" },
-    { sortBy: "customerNumber", sortDir: "asc" },
-  ]);
+  const { sorts, toggleSort, sortQuery } = useTableSort<CustomerSortKey>({
+    sortBy: "customerName",
+    sortDir: "asc",
+  });
 
   const loadCustomersRef = useRef<
     (opts?: boolean | { refresh?: boolean; silent?: boolean }) => Promise<void>
@@ -346,33 +366,54 @@ export function CustomersListPage() {
     let cancelled = false;
     const hasLookups = buildings.length > 0 && categories.length > 0;
     if (!hasLookups) setLookupsLoading(true);
-    Promise.all([getCachedBuildings(), getCachedPackageCatalog()])
-      .then(([b, c]) => {
-        if (cancelled) return;
-        setBuildings(b.buildings);
-        setCategories(c.categories);
-      })
-      .catch(() => {})
-      .finally(() => {
-        if (!cancelled) setLookupsLoading(false);
-      });
+    // Load each lookup independently so one failure cannot blank the others.
+    void Promise.allSettled([
+      getCachedBuildings({ force: true }).then((b) => {
+        if (!cancelled) setBuildings(b.buildings || []);
+      }),
+      getCachedPackageCatalog({ force: true }).then((c) => {
+        if (!cancelled) setCategories(c.categories || []);
+      }),
+      getCachedPops({ force: true }).then((p) => {
+        if (!cancelled) setPops(p.pops || []);
+      }),
+    ]).finally(() => {
+      if (!cancelled) setLookupsLoading(false);
+    });
     return () => {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- mount lookups
   }, []);
 
-  const buildingFilterOptions = useMemo(
-    () => [
+  const buildingFilterOptions = useMemo(() => {
+    const scoped = popId
+      ? buildings.filter((b) => String(b.popId) === popId)
+      : buildings;
+    return [
       { value: "", label: "All buildings" },
-      ...buildings.map((b) => ({
+      ...scoped.map((b) => ({
         value: String(b.id),
         label: b.name,
-        description: `${b.ipSetup} · C2B ${b.c2bCode}`,
-        keywords: `${b.c2bCode} ${b.b2bCode}`,
+        description: dstvPartner
+          ? b.popName || undefined
+          : `${b.ipSetup} · C2B ${b.c2bCode}`,
+        keywords: dstvPartner
+          ? `${b.popName || ""} ${b.name}`
+          : `${b.c2bCode} ${b.b2bCode}`,
+      })),
+    ];
+  }, [buildings, popId, dstvPartner]);
+
+  const popFilterOptions = useMemo(
+    () => [
+      { value: "", label: "All POPs" },
+      ...pops.map((p) => ({
+        value: String(p.id),
+        label: p.name,
       })),
     ],
-    [buildings]
+    [pops]
   );
 
   const loadCustomers = useCallback(
@@ -389,9 +430,10 @@ export function CustomersListPage() {
           page: String(page),
           limit: String(PAGE_SIZE),
         };
-        const query = debouncedSearch.trim();
+        const query = searchQuery.trim();
         if (query.length >= 2) params.search = query;
         if (buildingId) params.buildingId = buildingId;
+        if (popId) params.popId = popId;
         if (statusFilters.length) {
           params.subscriptionStatus = serializeStatusFilter(statusFilters);
         }
@@ -399,7 +441,7 @@ export function CustomersListPage() {
           params.status = "active";
         }
         if (categoryId) params.categoryId = categoryId;
-        if (customerType) params.customerType = customerType;
+        if (customerType && !dstvPartner) params.customerType = customerType;
         if (premiseType) params.premiseType = premiseType;
         params.sortBy = sortQuery.sortBy;
         params.sortDir = sortQuery.sortDir;
@@ -413,6 +455,7 @@ export function CustomersListPage() {
         try {
           const { params } = buildParams();
           const res = await api.listCustomers(params);
+          if (!Array.isArray(res?.data)) return;
           const nextRows = mergeInfinitePage(
             customersRef.current,
             res.data,
@@ -447,6 +490,10 @@ export function CustomersListPage() {
         const { params, query } = buildParams();
         const res = await api.listCustomers(params, { signal: controller.signal });
         if (requestId !== loadRequestRef.current || controller.signal.aborted) return;
+        if (!Array.isArray(res?.data)) {
+          setError("Customer list returned an unexpected response");
+          return;
+        }
         const nextRows = mergeInfinitePage(
           customersRef.current,
           res.data,
@@ -511,7 +558,7 @@ export function CustomersListPage() {
         }
       }
     },
-    [debouncedSearch, buildingId, statusFilters, showCancelled, categoryId, customerType, premiseType, page, sortQuery.sortBy, sortQuery.sortDir, isMobile]
+    [searchQuery, buildingId, popId, statusFilters, showCancelled, categoryId, customerType, premiseType, page, sortQuery.sortBy, sortQuery.sortDir, isMobile, dstvPartner]
   );
 
   loadCustomersRef.current = loadCustomers;
@@ -545,51 +592,102 @@ export function CustomersListPage() {
     [selectedCustomers]
   );
 
-  const activeSelectedCustomers = useMemo(
-    () => selectedCustomers.filter((customer) => customer.status === "active"),
-    [selectedCustomers]
-  );
-
-  const bulkNeedsDstvDecoder = useMemo(
-    () =>
-      activeSelectedCustomers.some(
-        (customer) => customer.hasDstv && customer.dstvSerialRequired
-      ),
-    [activeSelectedCustomers]
-  );
-
   const tispCreateSelectedCustomers = useMemo(
     () => selectedCustomers.filter((customer) => canCreateCustomerOnTisp(customer)),
     [selectedCustomers]
   );
 
-  const visibleCategories = useMemo(
-    () => (dstvPartner ? categories.filter((c) => c.hasDstv) : categories),
-    [categories, dstvPartner]
+  const mediaServerCreateSelectedCustomers = useMemo(
+    () =>
+      selectedCustomers.filter((customer) =>
+        canCreateCustomerOnMediaServer(customer)
+      ),
+    [selectedCustomers]
   );
 
-  const bulkCancelFormValid =
-    bulkNotes.trim().length > 0 &&
-    Boolean(bulkOnuCollectedAt) &&
-    (!bulkNeedsDstvDecoder || Boolean(bulkDstvDecoderCollectedAt));
+  const visibleCategories = useMemo(() => {
+    if (!dstvPartner) return categories;
+    // Strict DSTV catalog only — name/code must be DSTV (drops Internet Only / Apartonet-only).
+    return categories.filter((c) => {
+      const name = String(c.name || "");
+      const code = String(c.code || "");
+      return (
+        Boolean(c.isDstvOnly) ||
+        /dstv/i.test(name) ||
+        /dstv/i.test(code)
+      );
+    });
+  }, [categories, dstvPartner]);
+
+  // DSTV partners do not use premise / C2B-B2B / cancelled toggles.
+  useEffect(() => {
+    if (!dstvPartner) return;
+    setCustomerType("");
+    setPremiseType("");
+    setShowCancelled(false);
+    setStatusFilters((prev) => prev.filter((status) => status !== "Cancelled"));
+  }, [dstvPartner]);
+
+  useEffect(() => {
+    if (!dstvPartner || !categoryId) return;
+    if (!visibleCategories.some((c) => String(c.id) === categoryId)) {
+      setCategoryId("");
+    }
+  }, [dstvPartner, categoryId, visibleCategories]);
+
+  const bulkCancelFormValid = bulkNotes.trim().length > 0;
 
   const allPageSelected =
     pageCustomerIds.length > 0 &&
     pageCustomerIds.every((id) => selectedIds.has(id));
   const somePageSelected = pageCustomerIds.some((id) => selectedIds.has(id));
-  const tableColumnCount = canMutate ? (selectionMode ? 9 : 8) : 8;
-  const customerSkeletonKinds: DataTableSkeletonColumnKind[] = [
-    ...(canMutate && selectionMode
-      ? (["leading", "leading"] as const)
-      : (["leading"] as const)),
-    "type",
-    "customer",
-    "code",
-    "data",
-    "data",
-    "data",
-    "data",
-  ];
+  const tableColumnCount = partnerView
+    ? dstvPartner
+      ? 7
+      : 7
+    : canMutate
+      ? selectionMode
+        ? 10
+        : 9
+      : 9;
+  /** Partner data columns share width evenly (Account #, POP, Building, Package, [IUC], Status). */
+  const partnerDataColW = dstvPartner ? "16%" : "17%";
+  const partnerEqualHeaderProps = {
+    ...dataTableEqualDataColumnHeaderProps,
+    w: partnerDataColW,
+  };
+  const partnerEqualCellProps = {
+    ...dataTableEqualDataCellProps,
+    w: partnerDataColW,
+  };
+  const partnerAccountCellProps = {
+    ...dataTableWrapCellProps,
+    w: partnerDataColW,
+  };
+  const customerSkeletonKinds: DataTableSkeletonColumnKind[] = partnerView
+    ? ([
+        "leading",
+        ...(dstvPartner ? [] : (["type"] as const)),
+        "customer",
+        "data",
+        "data",
+        "data",
+        ...(dstvPartner ? (["code"] as const) : []),
+        "data",
+      ] as DataTableSkeletonColumnKind[])
+    : [
+        ...(canMutate && selectionMode
+          ? (["leading", "leading"] as const)
+          : (["leading"] as const)),
+        "type",
+        "customer",
+        "code",
+        "code",
+        "data",
+        "data",
+        "data",
+        "data",
+      ];
 
   function toggleSelected(id: number) {
     setSelectedIds((prev) => {
@@ -619,8 +717,6 @@ export function CustomersListPage() {
 
   function openBulkCancelDialog() {
     setBulkCancelStep(1);
-    setBulkOnuCollectedAt(todayDateInputValue());
-    setBulkDstvDecoderCollectedAt(todayDateInputValue());
     setBulkCancelOpen(true);
   }
 
@@ -629,32 +725,20 @@ export function CustomersListPage() {
     setBulkCancelOpen(false);
     setBulkCancelStep(1);
     setBulkNotes("");
-    setBulkOnuCollectedAt(todayDateInputValue());
-    setBulkDstvDecoderCollectedAt(todayDateInputValue());
   }
 
-  function buildCancelPayload(reason: string, needsDstvDecoder: boolean): CancelCustomerPayload {
-    const payload: CancelCustomerPayload = {
+  function buildCancelPayload(reason: string): CancelCustomerPayload {
+    return {
       reason: reason.trim(),
       notes: reason.trim(),
-      onuCollectedAt: cancelOnuCollectedAt,
     };
-    if (needsDstvDecoder) {
-      payload.dstvDecoderCollectedAt = cancelDstvDecoderCollectedAt;
-    }
-    return payload;
   }
 
-  function buildBulkCancelPayload(needsDstvDecoder: boolean): CancelCustomerPayload {
-    const payload: CancelCustomerPayload = {
+  function buildBulkCancelPayload(): CancelCustomerPayload {
+    return {
       reason: bulkNotes.trim(),
       notes: bulkNotes.trim(),
-      onuCollectedAt: bulkOnuCollectedAt,
     };
-    if (needsDstvDecoder) {
-      payload.dstvDecoderCollectedAt = bulkDstvDecoderCollectedAt;
-    }
-    return payload;
   }
 
   async function submitBulkCancel() {
@@ -663,15 +747,18 @@ export function CustomersListPage() {
     try {
       const res = await api.bulkCancelCustomers(
         activeSelectedIds,
-        buildBulkCancelPayload(bulkNeedsDstvDecoder)
+        buildBulkCancelPayload()
       );
+      const pickupFailed = res.results.filter((row) => row.ok && row.pickup && row.pickup.ok === false).length;
       toaster.create({
         title: `Cancelled ${res.succeeded} of ${res.total} subscription(s)`,
         description:
           res.failed > 0
             ? `${res.failed} could not be cancelled — see console for details`
-            : undefined,
-        type: res.failed > 0 ? "warning" : "success",
+            : pickupFailed > 0
+              ? `${pickupFailed} collection reminder${pickupFailed === 1 ? "" : "s"} could not be created`
+              : "Zoho, TISP, and IPTV media-server access are updating. Equipment collection is reminded one month from today.",
+        type: res.failed > 0 || pickupFailed > 0 ? "warning" : "success",
       });
       if (res.failed > 0) {
         console.table(res.results.filter((row) => !row.ok));
@@ -679,8 +766,6 @@ export function CustomersListPage() {
       setBulkCancelOpen(false);
       setBulkCancelStep(1);
       setBulkNotes("");
-      setBulkOnuCollectedAt(todayDateInputValue());
-      setBulkDstvDecoderCollectedAt(todayDateInputValue());
       clearSelection();
       setExpanded(null);
       const cancelledIds = new Set(
@@ -729,6 +814,117 @@ export function CustomersListPage() {
     if (createOnTispLoading) return;
     setCreateOnTispCustomers([]);
     setCreateOnTispDueDate(TISP_STANDARD_DUE_DATE);
+  }
+
+  function openBulkCreateOnMediaServer() {
+    if (!mediaServerCreateSelectedCustomers.length) return;
+    setCreateOnMediaServerPackageId("");
+    setCreateOnMediaServerCustomers(mediaServerCreateSelectedCustomers);
+  }
+
+  function closeCreateOnMediaServerDialog() {
+    if (createOnMediaServerLoading) return;
+    setCreateOnMediaServerCustomers([]);
+    setCreateOnMediaServerPackageId("");
+  }
+
+  function patchCustomersAfterMediaServerCreate(
+    updated: Array<{ id: number; customer?: Customer; iptvUserId?: string | null }>
+  ) {
+    const byId = new Map(updated.map((row) => [row.id, row]));
+    setCustomers((prev) =>
+      prev.map((c) => {
+        const row = byId.get(c.id);
+        if (!row) return c;
+        if (row.customer) return { ...c, ...row.customer };
+        return {
+          ...c,
+          iptvUserId: row.iptvUserId ?? c.iptvUserId,
+        };
+      })
+    );
+    setPanelRefreshKey((key) => key + 1);
+  }
+
+  async function submitCreateOnMediaServer() {
+    if (
+      !createOnMediaServerCustomers.length ||
+      !createOnMediaServerPackageId.trim()
+    ) {
+      return;
+    }
+    setCreateOnMediaServerLoading(true);
+    try {
+      if (createOnMediaServerCustomers.length === 1) {
+        const target = createOnMediaServerCustomers[0];
+        const res = await api.createCustomerOnMediaServer(target.id, {
+          packageId: createOnMediaServerPackageId.trim(),
+        });
+        toaster.create({
+          title: res.created
+            ? "Created on media server"
+            : res.reusedExistingUser
+              ? "Linked existing media-server account"
+              : "Updated on media server",
+          description: res.customer?.customerNumber || target.customerNumber,
+          type: "success",
+        });
+        patchCustomersAfterMediaServerCreate([
+          {
+            id: target.id,
+            customer: res.customer,
+            iptvUserId: res.iptvUserId,
+          },
+        ]);
+      } else {
+        const res = await api.bulkCreateCustomersOnMediaServer(
+          createOnMediaServerCustomers.map((c) => c.id),
+          { packageId: createOnMediaServerPackageId.trim() }
+        );
+        toaster.create({
+          title: `Created ${res.succeeded} of ${res.total} on media server`,
+          description:
+            res.failed > 0
+              ? `${res.failed} failed — see console for details`
+              : res.reused
+                ? `${res.created} created · ${res.reused} already existed`
+                : undefined,
+          type: res.failed > 0 ? "warning" : "success",
+        });
+        if (res.failed > 0) {
+          const failed = res.results.filter((row) => !row.ok);
+          console.table(failed);
+          const firstError = failed[0]?.error;
+          if (firstError) {
+            toaster.create({
+              title: "Media server create failed for some customers",
+              description: firstError,
+              type: "error",
+              duration: 10000,
+            });
+          }
+        }
+        patchCustomersAfterMediaServerCreate(
+          res.results
+            .filter((row) => row.ok)
+            .map((row) => ({
+              id: row.id,
+              iptvUserId: row.iptvUserId || null,
+            }))
+        );
+        clearSelection();
+      }
+      setCreateOnMediaServerCustomers([]);
+      setCreateOnMediaServerPackageId("");
+    } catch (err) {
+      toaster.create({
+        title: err instanceof Error ? err.message : "Media server create failed",
+        type: "error",
+        duration: 10000,
+      });
+    } finally {
+      setCreateOnMediaServerLoading(false);
+    }
   }
 
   function patchCustomersAfterTispCreate(
@@ -815,11 +1011,6 @@ export function CustomersListPage() {
       setCreateOnTispLoading(false);
     }
   }
-
-  useEffect(() => {
-    setPage(1);
-    setExpanded(null);
-  }, [debouncedSearch]);
 
   useEffect(() => {
     const urlStatuses = parseStatusFilterParam(searchParams.get("status"));
@@ -909,18 +1100,19 @@ export function CustomersListPage() {
     setExporting(true);
     try {
       const params: Record<string, string> = {
-        sortBy: sortQuery.sortBy,
-        sortDir: sortQuery.sortDir,
+        sortBy: options?.sortBy || sortQuery.sortBy,
+        sortDir: options?.sortBy ? options.sortDir || "asc" : sortQuery.sortDir,
         scope,
       };
       if (scope === "view") {
         params.page = String(page);
         params.limit = String(PAGE_SIZE);
       }
-      if (debouncedSearch.trim().length >= 2) {
-        params.search = debouncedSearch.trim();
+      if (searchQuery.trim().length >= 2) {
+        params.search = searchQuery.trim();
       }
       if (buildingId) params.buildingId = buildingId;
+      if (popId) params.popId = popId;
       if (statusFilters.length) {
         params.subscriptionStatus = serializeStatusFilter(statusFilters);
       }
@@ -928,21 +1120,23 @@ export function CustomersListPage() {
         params.status = "active";
       }
       if (categoryId) params.categoryId = categoryId;
-      if (customerType) params.customerType = customerType;
+      if (customerType && !dstvPartner) params.customerType = customerType;
       if (premiseType) params.premiseType = premiseType;
       if (options?.columns && options.columns !== "all") {
         params.columns = options.columns.join(",");
       }
       const filterTags: string[] = [];
+      const pop = pops.find((p) => String(p.id) === popId);
+      if (pop) filterTags.push(pop.name);
       const bldg = buildings.find((b) => String(b.id) === buildingId);
       if (bldg) filterTags.push(bldg.name);
       if (statusFilters.length) filterTags.push(...statusFilters);
       if (showCancelled) filterTags.push("Show cancelled");
       const cat = categories.find((c) => String(c.id) === categoryId);
       if (cat) filterTags.push(cat.name);
-      if (customerType) filterTags.push(customerType);
+      if (customerType && !dstvPartner) filterTags.push(customerType);
       if (premiseType) filterTags.push(premiseType === "shop" ? "Shops" : "Apartments");
-      if (debouncedSearch.trim().length >= 2) filterTags.push(debouncedSearch.trim());
+      if (searchQuery.trim().length >= 2) filterTags.push(searchQuery.trim());
       await api.exportCustomers(params, format, filterTags);
     } catch (e) {
       toaster.create({
@@ -1132,6 +1326,7 @@ export function CustomersListPage() {
       });
       return;
     }
+    if (type === "reinstate" && customer.status !== "cancelled") return;
 
     setActionCustomer(customer);
     setActionType(type);
@@ -1143,8 +1338,7 @@ export function CustomersListPage() {
     setSwitchAssignmentMode("auto");
     setSwitchTechnicianId(null);
     setCancelNotes("");
-    setCancelOnuCollectedAt(todayDateInputValue());
-    setCancelDstvDecoderCollectedAt(todayDateInputValue());
+    setReinstateCreateInvoice(false);
     const pauseStart = todayDateInputValue();
     setPauseStartDate(pauseStart);
     setPauseDays("");
@@ -1554,16 +1748,7 @@ export function CustomersListPage() {
             }
           );
           if (res.pending) {
-            if (res.payment?.method === "invoice") {
-              toaster.create({
-                title: "Upgrade awaiting payment",
-                description: res.payment.invoiceNumber
-                  ? `Invoice ${res.payment.invoiceNumber} created. Package will upgrade when payment is received.`
-                  : "Zoho invoice created. Package will upgrade when payment is received.",
-                type: "success",
-                duration: 10000,
-              });
-            } else if (res.payment?.method === "stk") {
+            if (res.payment?.method === "stk") {
               toaster.create({
                 title: "Upgrade awaiting payment",
                 description: `STK push sent to ${res.payment.phone}. Package will upgrade when payment is confirmed.`,
@@ -1579,8 +1764,19 @@ export function CustomersListPage() {
           } else if (res.tisp && !res.tisp.ok) {
             toaster.create({
               title: "Package upgraded",
-              description: `TISP sync failed: ${res.tisp.error}`,
+              description: res.payment?.invoiceNumber
+                ? `Invoice ${res.payment.invoiceNumber} created. TISP sync failed: ${res.tisp.error}`
+                : `TISP sync failed: ${res.tisp.error}`,
               type: "warning",
+              duration: 10000,
+            });
+          } else if (res.payment?.method === "invoice") {
+            toaster.create({
+              title: "Package upgraded",
+              description: res.payment.invoiceNumber
+                ? `Invoice ${res.payment.invoiceNumber} created. Customer package and recurring invoice updated.`
+                : "Difference invoice created. Customer package and recurring invoice updated.",
+              type: "success",
               duration: 10000,
             });
           } else {
@@ -1595,26 +1791,32 @@ export function CustomersListPage() {
           if (res.creditNoteError) {
             toaster.create({
               title: "Package downgraded",
-              description: `Zoho credit note failed: ${res.creditNoteError}`,
+              description: `Customer package and recurring invoice updated, but Zoho credit note failed: ${res.creditNoteError}`,
+              type: "warning",
+              duration: 10000,
+            });
+          } else if (res.tisp && !res.tisp.ok) {
+            toaster.create({
+              title: "Package downgraded",
+              description: res.creditNote?.creditNoteNumber
+                ? `Credit note ${res.creditNote.creditNoteNumber} raised. TISP sync failed: ${res.tisp.error}`
+                : `TISP sync failed: ${res.tisp.error}`,
               type: "warning",
               duration: 10000,
             });
           } else if (res.creditNote?.creditNoteNumber) {
             toaster.create({
               title: "Package downgraded",
-              description: `Zoho credit note ${res.creditNote.creditNoteNumber} raised for ${formatCurrency(res.quote?.creditAmount ?? res.creditNote.total ?? 0)}`,
+              description: `Credit note ${res.creditNote.creditNoteNumber} raised for ${formatCurrency(res.quote?.creditAmount ?? res.creditNote.total ?? 0)}. Customer package and recurring invoice updated.`,
               type: "success",
               duration: 10000,
             });
-          } else if (res.tisp && !res.tisp.ok) {
+          } else {
             toaster.create({
               title: "Package downgraded",
-              description: `TISP sync failed: ${res.tisp.error}`,
-              type: "warning",
-              duration: 10000,
+              description: "Customer package and recurring invoice updated.",
+              type: "success",
             });
-          } else {
-            toaster.create({ title: "Package downgraded", type: "success" });
           }
         }
       } else if (actionType === "changePaymentFrequency") {
@@ -1863,17 +2065,19 @@ export function CustomersListPage() {
           });
         }
       } else if (actionType === "cancel") {
-        const needsDstvDecoder = Boolean(
-          actionCustomer.hasDstv && actionCustomer.dstvSerialRequired
-        );
         const res = await api.cancelCustomer(
           actionCustomer.id,
-          buildCancelPayload(cancelNotes, needsDstvDecoder)
+          buildCancelPayload(cancelNotes)
         );
+        const pickupDue = res.pickup?.dueDate ? formatDateOnly(res.pickup.dueDate) : "";
         toaster.create({
           title: "Subscription cancelled — apartment released",
-          description: "TISP and Zoho are updating in the background",
-          type: "success",
+          description: res.pickup?.ok === false
+            ? `Zoho and TISP are updating. Collection reminder was not created: ${res.pickup.error || "unknown error"}`
+            : pickupDue
+              ? `Zoho and TISP are updating. Collect equipment on ${pickupDue}.`
+              : "Zoho and TISP are updating. This package has no ONU or decoder to collect.",
+          type: res.pickup?.ok === false ? "warning" : "success",
         });
         if (res.customer) {
           setCustomers((prev) => {
@@ -1897,6 +2101,43 @@ export function CustomersListPage() {
             return prev;
           });
         }
+      } else if (actionType === "reinstate") {
+        const res = await api.reinstateCustomer(actionCustomer.id, {
+          createInvoice: reinstateCreateInvoice,
+        });
+        const due = formatDateOnly(res.dueDate);
+        const staysOnList =
+          statusFilters.length === 0 || statusFilters.includes("Active");
+        toaster.create({
+          title: "Customer reinstated",
+          description: [
+            reinstateCreateInvoice
+              ? "The invoice will be created and sent."
+              : res.billing?.note || null,
+            due ? `Service due ${due}.` : null,
+            "Zoho and TISP are updating.",
+            res.pickup?.released ? "The collection reminder was closed." : null,
+            res.dstvSerialsSkipped
+              ? "DSTV serials were already in use and were not restored."
+              : null,
+          ]
+            .filter(Boolean)
+            .join(" "),
+          type: res.dstvSerialsSkipped ? "warning" : "success",
+        });
+        if (res.customer) {
+          setCustomers((prev) => {
+            const patched = prev.map((c) =>
+              c.id === res.customer.id ? { ...c, ...res.customer } : c
+            );
+            if (!staysOnList) return patched.filter((c) => c.id !== res.customer.id);
+            return patched;
+          });
+          setPagination((prev) => {
+            if (!prev || staysOnList) return prev;
+            return { ...prev, total: Math.max(0, Number(prev.total || 0) - 1) };
+          });
+        }
       } else if (actionType === "deletePermanent") {
         await api.deleteCustomerPermanently(actionCustomer.id);
         toaster.create({ title: "Local records wiped", type: "success" });
@@ -1904,18 +2145,33 @@ export function CustomersListPage() {
       }
       closeAction();
       // Cancel already patched local rows — skip slow live refresh.
-      // Other actions still refresh so TISP/due-date stay accurate.
-      if (actionType === "deletePermanent") {
+      // Pause already wrote TISP and Zoho for this customer; a live refresh
+      // re-syncs the whole page and leaves the list spinning.
+      if (
+        actionType === "deletePermanent" ||
+        actionType === "pause" ||
+        actionType === "resume" ||
+        actionType === "restart"
+      ) {
         void loadCustomers(false);
-      } else if (actionType !== "cancel") {
+      } else if (actionType !== "cancel" && actionType !== "reinstate") {
         await loadCustomers(true);
       }
-      if (wasExpanded && actionType !== "deletePermanent" && actionType !== "cancel") {
+      if (wasExpanded && actionType !== "deletePermanent" && actionType !== "cancel" && actionType !== "reinstate") {
         setExpanded(customerId);
         setPanelRefreshKey((k) => k + 1);
       } else if (wasExpanded && actionType === "cancel") {
         // Keep panel open only when Cancelled is still visible in the list.
         if (listIncludesCancelled(showCancelled, statusFilters)) {
+          setExpanded(customerId);
+          setPanelRefreshKey((k) => k + 1);
+        } else {
+          setExpanded(null);
+        }
+      } else if (wasExpanded && actionType === "reinstate") {
+        const staysOnList =
+          statusFilters.length === 0 || statusFilters.includes("Active");
+        if (staysOnList) {
           setExpanded(customerId);
           setPanelRefreshKey((k) => k + 1);
         } else {
@@ -1934,12 +2190,44 @@ export function CustomersListPage() {
 
   const advancedFilters = (
     <>
+      {dstvPartner || pops.length > 0 ? (
+        <FilterField label="POP" flex={{ lg: "1 1 0%" }} minW={0}>
+          <SearchableSelect
+            size="sm"
+            value={popId}
+            onChange={(nextPopId) => {
+              setPopId(nextPopId);
+              if (
+                nextPopId &&
+                buildingId &&
+                !buildings.some(
+                  (b) => String(b.id) === buildingId && String(b.popId) === nextPopId
+                )
+              ) {
+                setBuildingId("");
+              }
+              setPage(1);
+              setExpanded(null);
+            }}
+            options={popFilterOptions}
+            isLoading={lookupsLoading}
+            placeholder="All POPs"
+            searchPlaceholder="Search POPs…"
+            emptyLabel="No POPs match"
+          />
+        </FilterField>
+      ) : null}
+
       <FilterField label="Building" flex={{ lg: "1 1 0%" }} minW={0}>
         <SearchableSelect
           size="sm"
           value={buildingId}
           onChange={(nextBuildingId) => {
             setBuildingId(nextBuildingId);
+            if (nextBuildingId && !popId) {
+              const building = buildings.find((b) => String(b.id) === nextBuildingId);
+              if (building?.popId != null) setPopId(String(building.popId));
+            }
             setPage(1);
             setExpanded(null);
           }}
@@ -1965,7 +2253,13 @@ export function CustomersListPage() {
             borderRadius: "md",
           }}
         >
-          <option value="">{lookupsLoading ? "Loading…" : dstvPartner ? "All DSTV categories" : "All categories"}</option>
+          <option value="">
+            {lookupsLoading
+              ? "Loading…"
+              : dstvPartner
+                ? "All DSTV categories"
+                : "All categories"}
+          </option>
           {visibleCategories.map((c) => (
             <option key={c.id} value={c.id}>
               {c.name}
@@ -1982,15 +2276,30 @@ export function CustomersListPage() {
         chrome={
           <ListPageStickyChrome>
             <MobilePageChrome
-        title={dstvPartner ? "DSTV customers" : "Customers"}
-        searchValue={searchInput}
-        onSearchChange={setSearchInput}
-        searchPlaceholder="Name, shop, apt, customer no."
+        title={
+          dstvPartner
+            ? "DSTV accounts"
+            : partnerView
+              ? "Customer accounts"
+              : "Customers"
+        }
+        searchValue={searchQuery}
+        onSearchChange={applySearch}
+        searchDelayMs={450}
+        searchPlaceholder={
+          dstvPartner
+            ? "Account #, building…"
+            : "Name, shop, apt, customer no."
+        }
         chips={[
           {
             key: "all",
             label: "All",
-            active: statusFilters.length === 0 && !customerType && !premiseType && !showCancelled,
+            active:
+              statusFilters.length === 0 &&
+              (dstvPartner || !customerType) &&
+              (dstvPartner || !premiseType) &&
+              (dstvPartner || !showCancelled),
             onClick: () => {
               setStatusFilters([]);
               setShowCancelled(false);
@@ -2004,7 +2313,9 @@ export function CustomersListPage() {
               setSearchParams(nextParams, { replace: true });
             },
           },
-          ...SUBSCRIPTION_STATUS_FILTER_OPTIONS.map((option) => ({
+          ...SUBSCRIPTION_STATUS_FILTER_OPTIONS.filter(
+            (option) => !dstvPartner || option.value !== "Cancelled"
+          ).map((option) => ({
             key: option.value.toLowerCase(),
             label: option.label,
             active: statusFilters.includes(option.value),
@@ -2015,20 +2326,61 @@ export function CustomersListPage() {
               applyStatusFilters(next);
             },
           })),
-          { key: "c2b", label: "C2B", active: customerType === "C2B", onClick: () => { setCustomerType(customerType === "C2B" ? "" : "C2B"); setPage(1); setExpanded(null); } },
-          { key: "b2b", label: "B2B", active: customerType === "B2B", onClick: () => { setCustomerType(customerType === "B2B" ? "" : "B2B"); setPage(1); setExpanded(null); } },
-          { key: "apartments", label: "Apartments", active: premiseType === "apartment", onClick: () => { setPremiseType(premiseType === "apartment" ? "" : "apartment"); setPage(1); setExpanded(null); } },
-          { key: "shops", label: "Shops", active: premiseType === "shop", onClick: () => { setPremiseType(premiseType === "shop" ? "" : "shop"); setPage(1); setExpanded(null); } },
-          {
-            key: "show-cancelled",
-            label: "Show cancelled",
-            active: showCancelled,
-            onClick: () => applyShowCancelled(!showCancelled),
-          },
+          ...(dstvPartner
+            ? []
+            : [
+                {
+                  key: "c2b",
+                  label: "C2B",
+                  active: customerType === "C2B",
+                  onClick: () => {
+                    setCustomerType(customerType === "C2B" ? "" : "C2B");
+                    setPage(1);
+                    setExpanded(null);
+                  },
+                },
+                {
+                  key: "b2b",
+                  label: "B2B",
+                  active: customerType === "B2B",
+                  onClick: () => {
+                    setCustomerType(customerType === "B2B" ? "" : "B2B");
+                    setPage(1);
+                    setExpanded(null);
+                  },
+                },
+                {
+                  key: "apartments",
+                  label: "Apartments",
+                  active: premiseType === "apartment",
+                  onClick: () => {
+                    setPremiseType(premiseType === "apartment" ? "" : "apartment");
+                    setPage(1);
+                    setExpanded(null);
+                  },
+                },
+                {
+                  key: "shops",
+                  label: "Shops",
+                  active: premiseType === "shop",
+                  onClick: () => {
+                    setPremiseType(premiseType === "shop" ? "" : "shop");
+                    setPage(1);
+                    setExpanded(null);
+                  },
+                },
+                {
+                  key: "show-cancelled",
+                  label: "Show cancelled",
+                  active: showCancelled,
+                  onClick: () => applyShowCancelled(!showCancelled),
+                },
+              ]),
         ]}
         filterTitle="Filters"
-        activeFilterCount={(buildingId ? 1 : 0) + (categoryId ? 1 : 0)}
+        activeFilterCount={(popId ? 1 : 0) + (buildingId ? 1 : 0) + (categoryId ? 1 : 0)}
         onClearFilters={() => {
+          setPopId("");
           setBuildingId("");
           setCategoryId("");
           setPage(1);
@@ -2042,6 +2394,13 @@ export function CustomersListPage() {
             active: sorts[0]?.sortBy === "customerName",
             direction: sorts[0]?.sortBy === "customerName" ? sorts[0].sortDir : undefined,
             onClick: () => handleSort("customerName"),
+          },
+          {
+            key: "ipAddress",
+            label: "IP",
+            active: sorts[0]?.sortBy === "ipAddress",
+            direction: sorts[0]?.sortBy === "ipAddress" ? sorts[0].sortDir : undefined,
+            onClick: () => handleSort("ipAddress"),
           },
           {
             key: "customerNumber",
@@ -2066,43 +2425,69 @@ export function CustomersListPage() {
           },
           {
             key: "packagePrice",
-            label: "Package price",
-            active: sorts[0]?.sortBy === "packagePrice",
-            direction: sorts[0]?.sortBy === "packagePrice" ? sorts[0].sortDir : undefined,
-            onClick: () => handleSort("packagePrice", "desc"),
+            label: "Package",
+            active: sorts[0]?.sortBy === "packagePrice" || sorts[0]?.sortBy === "productMbps",
+            direction:
+              sorts[0]?.sortBy === "packagePrice" || sorts[0]?.sortBy === "productMbps"
+                ? sorts[0].sortDir
+                : undefined,
+            onClick: () => handleSort(hidePrices ? "productMbps" : "packagePrice", "desc"),
           },
         ]}
         desktopActions={
           <Flex gap={2} align="center" flexShrink={0}>
-            {canExportCustomers ? (
-              <DataTableExportButton
-                entityLabel="customers"
-                viewCount={customers.length}
-                totalCount={pagination.total}
-                columnOptions={CUSTOMER_EXPORT_COLUMN_OPTIONS}
-                loading={exporting}
-                onExport={handleExport}
-              />
-            ) : null}
+            <ModuleReportsButton
+              moduleKey="customers"
+              tableExport={
+                canExportCustomers
+                  ? {
+                      entityLabel: "customers",
+                      viewCount: customers.length,
+                      totalCount: pagination.total,
+                      columnOptions: allowViewDstvSerial
+                        ? CUSTOMER_EXPORT_COLUMN_OPTIONS
+                        : CUSTOMER_EXPORT_COLUMN_OPTIONS.filter(
+                            (col) => col.key !== "dstvDecoderSerial"
+                          ),
+                      sortOptions: hidePrices
+                        ? CUSTOMER_EXPORT_SORT_OPTIONS.filter(
+                            (option) => option.key !== "packagePrice"
+                          )
+                        : CUSTOMER_EXPORT_SORT_OPTIONS,
+                      defaultSort: {
+                        sortBy: sorts[0]?.sortBy ?? "customerName",
+                        sortDir: sorts[0]?.sortDir ?? "asc",
+                      },
+                      loading: exporting,
+                      onExport: handleExport,
+                    }
+                  : null
+              }
+              extraItems={
+                canMutate
+                  ? [
+                      {
+                        value: "template",
+                        label: "Download template",
+                        hint: "Blank CSV for import",
+                        icon: <FiFileText size={15} aria-hidden />,
+                        disabled: downloading,
+                        onClick: () => void handleDownloadTemplate(),
+                      },
+                      {
+                        value: "import",
+                        label: "Import customers",
+                        hint: "Upload a filled CSV",
+                        icon: <FiUpload size={15} aria-hidden />,
+                        disabled: importing,
+                        onClick: () => fileInputRef.current?.click(),
+                      },
+                    ]
+                  : null
+              }
+            />
             {canMutate ? (
               <>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  loading={downloading}
-                  onClick={() => void handleDownloadTemplate()}
-                >
-                  Template
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  loading={importing}
-                  onClick={() => fileInputRef.current?.click()}
-                >
-                  <FiUpload />
-                  Import
-                </Button>
                 <input
                   ref={fileInputRef}
                   type="file"
@@ -2111,6 +2496,7 @@ export function CustomersListPage() {
                   onChange={(e) => {
                     const file = e.target.files?.[0];
                     if (file) void handleImport(file);
+                    e.target.value = "";
                   }}
                 />
                 <Button
@@ -2134,55 +2520,64 @@ export function CustomersListPage() {
             minW={0}
             hideOnMobile
           >
-            <Input
+            <DeferredSearchInput
               size="sm"
               h={FILTER_CONTROL_HEIGHT}
-              placeholder="Name, shop, apartment, customer number…"
-              value={searchInput}
-              onChange={(e) => setSearchInput(e.target.value)}
+              placeholder={
+                dstvPartner
+                  ? "Account #, building…"
+                  : "Name, shop, apartment, customer number…"
+              }
+              value={searchQuery}
+              onChange={applySearch}
+              delayMs={450}
               borderRadius="md"
             />
           </FilterField>
 
           {advancedFilters}
 
-          <FilterField label="Premise" flex={{ lg: "1 1 0%" }} minW={0} hideOnMobile>
-            <SelectField
-              size="sm"
-              fieldProps={{
-                value: premiseType,
-                onChange: (e) => {
-                  setPremiseType(e.target.value);
-                  setPage(1);
-                  setExpanded(null);
-                },
-                borderRadius: "md",
-              }}
-            >
-              <option value="">All premises</option>
-              <option value="apartment">Apartments</option>
-              <option value="shop">Shops</option>
-            </SelectField>
-          </FilterField>
+          {!dstvPartner ? (
+            <FilterField label="Premise" flex={{ lg: "1 1 0%" }} minW={0} hideOnMobile>
+              <SelectField
+                size="sm"
+                fieldProps={{
+                  value: premiseType,
+                  onChange: (e) => {
+                    setPremiseType(e.target.value);
+                    setPage(1);
+                    setExpanded(null);
+                  },
+                  borderRadius: "md",
+                }}
+              >
+                <option value="">All premises</option>
+                <option value="apartment">Apartments</option>
+                <option value="shop">Shops</option>
+              </SelectField>
+            </FilterField>
+          ) : null}
 
-          <FilterField label="Type" flex={{ lg: "1 1 0%" }} minW={0} hideOnMobile>
-            <SelectField
-              size="sm"
-              fieldProps={{
-                value: customerType,
-                onChange: (e) => {
-                  setCustomerType(e.target.value);
-                  setPage(1);
-                  setExpanded(null);
-                },
-                borderRadius: "md",
-              }}
-            >
-              <option value="">All types</option>
-              <option value="C2B">C2B</option>
-              <option value="B2B">B2B</option>
-            </SelectField>
-          </FilterField>
+          {!dstvPartner ? (
+            <FilterField label="Type" flex={{ lg: "1 1 0%" }} minW={0} hideOnMobile>
+              <SelectField
+                size="sm"
+                fieldProps={{
+                  value: customerType,
+                  onChange: (e) => {
+                    setCustomerType(e.target.value);
+                    setPage(1);
+                    setExpanded(null);
+                  },
+                  borderRadius: "md",
+                }}
+              >
+                <option value="">All types</option>
+                <option value="C2B">C2B</option>
+                <option value="B2B">B2B</option>
+              </SelectField>
+            </FilterField>
+          ) : null}
 
           <FilterField
             label="Status"
@@ -2194,37 +2589,40 @@ export function CustomersListPage() {
               size="sm"
               value={statusFilters}
               onChange={applyStatusFilters}
+              excludeValues={dstvPartner ? ["Cancelled"] : undefined}
             />
           </FilterField>
 
-          <Box
-            flexShrink={{ lg: 0 }}
-            minW={0}
-            w={{ base: "full", lg: "auto" }}
-            alignSelf={{ base: "stretch", lg: "flex-end" }}
-          >
-            <Flex h={FILTER_CONTROL_HEIGHT} align="center" gap={2}>
-              <Text
-                fontSize={{ base: "sm", lg: "xs" }}
-                fontWeight="medium"
-                color="fg.muted"
-                whiteSpace="nowrap"
-              >
-                Show cancelled
-              </Text>
-              <Switch.Root
-                size="sm"
-                checked={showCancelled}
-                onCheckedChange={(details) => applyShowCancelled(Boolean(details.checked))}
-                colorPalette="orange"
-              >
-                <Switch.HiddenInput />
-                <Switch.Control>
-                  <Switch.Thumb />
-                </Switch.Control>
-              </Switch.Root>
-            </Flex>
-          </Box>
+          {!dstvPartner ? (
+            <Box
+              flexShrink={{ lg: 0 }}
+              minW={0}
+              w={{ base: "full", lg: "auto" }}
+              alignSelf={{ base: "stretch", lg: "flex-end" }}
+            >
+              <Flex h={FILTER_CONTROL_HEIGHT} align="center" gap={2}>
+                <Text
+                  fontSize={{ base: "sm", lg: "xs" }}
+                  fontWeight="medium"
+                  color="fg.muted"
+                  whiteSpace="nowrap"
+                >
+                  Show cancelled
+                </Text>
+                <Switch.Root
+                  size="sm"
+                  checked={showCancelled}
+                  onCheckedChange={(details) => applyShowCancelled(Boolean(details.checked))}
+                  colorPalette="orange"
+                >
+                  <Switch.HiddenInput />
+                  <Switch.Control>
+                    <Switch.Thumb />
+                  </Switch.Control>
+                </Switch.Root>
+              </Flex>
+            </Box>
+          ) : null}
             </FilterToolbar>
           </ListPageStickyChrome>
         }
@@ -2239,81 +2637,117 @@ export function CustomersListPage() {
 
       {canMutate && selectionMode && (
         <Flex
-          align="center"
+          align={{ base: "stretch", md: "center" }}
           justify="space-between"
+          direction={{ base: "column", md: "row" }}
           gap={3}
-          wrap="wrap"
-          bg="brand.50"
+          bg="bg.panel"
           border="1px solid"
-          borderColor="brand.200"
-          borderRadius="lg"
-          px={4}
+          borderColor="border.emphasized"
+          borderRadius="xl"
+          boxShadow="sm"
+          px={{ base: 3, md: 4 }}
           py={3}
         >
-          <Text fontSize="sm" fontWeight="medium" color="fg">
-            {selectedIds.size > 0
-              ? `${selectedIds.size} selected${
-                  activeSelectedIds.length !== selectedIds.size
-                    ? ` · ${activeSelectedIds.length} active`
-                    : ""
-                }`
-              : "Select customers using the checkboxes below"}
-          </Text>
-          <Flex gap={2} wrap="wrap">
+          <Flex align="center" gap={3} minW={0}>
+            <Box
+              w="2px"
+              alignSelf="stretch"
+              minH="28px"
+              borderRadius="full"
+              bg="brand.500"
+              flexShrink={0}
+            />
+            <Box minW={0}>
+              <Text fontSize="sm" fontWeight="semibold" color="fg" lineHeight="short">
+                {selectedIds.size > 0
+                  ? `${selectedIds.size} selected`
+                  : "Bulk actions"}
+              </Text>
+              <Text fontSize="xs" color="fg.muted" lineHeight="short" mt={0.5}>
+                {selectedIds.size > 0
+                  ? [
+                      activeSelectedIds.length !== selectedIds.size
+                        ? `${activeSelectedIds.length} active`
+                        : null,
+                      tispCreateSelectedCustomers.length
+                        ? `${tispCreateSelectedCustomers.length} ready for TISP`
+                        : null,
+                      mediaServerCreateSelectedCustomers.length
+                        ? `${mediaServerCreateSelectedCustomers.length} Apartonet for IPTV`
+                        : null,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ") || "Choose an action for the selection"
+                  : "Select customers using the checkboxes below"}
+              </Text>
+            </Box>
+          </Flex>
+
+          <Flex gap={2} wrap="wrap" align="center" justify={{ base: "flex-start", md: "flex-end" }}>
             {!allPageSelected && pageCustomerIds.length > 0 && (
-              <Button
-                size="sm"
-                variant="outline"
-                borderRadius="md"
-                onClick={selectAllOnPage}
-              >
-                Select all on page
+              <Button size="sm" variant="outline" borderRadius="md" onClick={selectAllOnPage}>
+                Select page
               </Button>
             )}
-            <Button
-              size="sm"
-              variant="ghost"
-              borderRadius="md"
-              onClick={toggleSelectionMode}
-            >
-              Cancel
+            <Button size="sm" variant="ghost" borderRadius="md" onClick={toggleSelectionMode}>
+              Done
             </Button>
+
             {selectedIds.size > 0 && (
-              <Button
-                size="sm"
-                colorPalette="brand"
-                variant="outline"
-                borderRadius="md"
-                disabled={tispCreateSelectedCustomers.length === 0}
-                onClick={openBulkCreateOnTisp}
-              >
-                Create on TISP
-                {tispCreateSelectedCustomers.length > 0
-                  ? ` (${tispCreateSelectedCustomers.length})`
-                  : ""}
-              </Button>
-            )}
-            {selectedIds.size > 0 && (
-              <Button
-                size="sm"
-                colorPalette="red"
-                variant="outline"
-                borderRadius="md"
-                disabled={activeSelectedIds.length === 0}
-                onClick={openBulkCancelDialog}
-              >
-                Cancel subscriptions
-              </Button>
-            )}
-            {selectedIds.size > 0 && (
-              <Button
-                size="sm"
-                variant="ghost"
-                borderRadius="md"
-                onClick={clearSelection}
-              >
-                Clear selection
-              </Button>
+              <>
+                <Box
+                  display={{ base: "none", sm: "block" }}
+                  w="1px"
+                  h="22px"
+                  bg="border.emphasized"
+                  mx={1}
+                />
+                <Button
+                  size="sm"
+                  colorPalette="brand"
+                  variant="solid"
+                  borderRadius="md"
+                  disabled={tispCreateSelectedCustomers.length === 0}
+                  onClick={openBulkCreateOnTisp}
+                >
+                  Create on TISP
+                  {tispCreateSelectedCustomers.length > 0
+                    ? ` (${tispCreateSelectedCustomers.length})`
+                    : ""}
+                </Button>
+                <Button
+                  size="sm"
+                  colorPalette="teal"
+                  variant="solid"
+                  borderRadius="md"
+                  disabled={mediaServerCreateSelectedCustomers.length === 0}
+                  onClick={openBulkCreateOnMediaServer}
+                  title={
+                    mediaServerCreateSelectedCustomers.length === 0
+                      ? "Select active Apartonet or Apartonet + DSTV customers with an email"
+                      : "Create real IPTV accounts on the media server"
+                  }
+                >
+                  Create on media server
+                  {mediaServerCreateSelectedCustomers.length > 0
+                    ? ` (${mediaServerCreateSelectedCustomers.length})`
+                    : ""}
+                </Button>
+                <Button
+                  size="sm"
+                  colorPalette="red"
+                  variant="outline"
+                  borderRadius="md"
+                  disabled={activeSelectedIds.length === 0}
+                  onClick={openBulkCancelDialog}
+                >
+                  Cancel subscriptions
+                </Button>
+                <Button size="sm" variant="ghost" borderRadius="md" onClick={clearSelection}>
+                  Clear
+                </Button>
+              </>
             )}
           </Flex>
         </Flex>
@@ -2346,9 +2780,20 @@ export function CustomersListPage() {
         ) : customers.length === 0 ? (
           <Stack gap={2} align="center" py={4}>
             <Text textAlign="center" color="fg.subtle" fontSize="sm">
-              No customers found
+              {!listIncludesCancelled(showCancelled, statusFilters)
+                ? "No active customers"
+                : "No customers found"}
             </Text>
-            {canMutate ? (
+            {!listIncludesCancelled(showCancelled, statusFilters) && !dstvPartner ? (
+              <Button
+                size="sm"
+                colorPalette="brand"
+                variant="outline"
+                onClick={() => applyShowCancelled(true)}
+              >
+                Show cancelled accounts
+              </Button>
+            ) : canMutate ? (
               <Button
                 size="sm"
                 colorPalette="brand"
@@ -2368,11 +2813,28 @@ export function CustomersListPage() {
                 expandedId={expanded}
                 renderCard={(c, isOpen) => {
                   const isDimmed = expanded !== null && !isOpen;
+                  const ipDisplay = formatCustomerIpDisplay(c.ipAddress, c.ipSetup);
                   return (
                     <MobileDataCard
                       variant="row"
-                      title={customerDisplayTitle(c) || c.fullName}
-                      subtitle={`${formatDisplayText(c.buildingName)} · ${customerUnitLine(c)} • ${c.customerNumber}`}
+                      title={
+                        partnerView
+                          ? c.customerNumber
+                          : customerDisplayTitle(c) || c.fullName || c.customerNumber
+                      }
+                      subtitle={
+                        partnerView
+                          ? `${formatDisplayText(c.popName) || "—"}${
+                              c.buildingName ? ` · ${formatDisplayText(c.buildingName)}` : ""
+                            }${
+                              dstvPartner && c.dstvDecoderSerial
+                                ? ` · IUC ${c.dstvDecoderSerial}`
+                                : ""
+                            } · ${c.productName || "Package"}`
+                          : `${formatDisplayText(c.buildingName)} · ${customerUnitLine(c)} • ${c.customerNumber}${
+                              ipDisplay ? ` • ${ipDisplay}` : ""
+                            }`
+                      }
                       leading={
                         canMutate && selectionMode ? (
                           <Box onClick={(e) => e.stopPropagation()}>
@@ -2380,7 +2842,7 @@ export function CustomersListPage() {
                               checked={selectedIds.has(c.id)}
                               disabled={c.status === "cancelled"}
                               onChange={() => toggleSelected(c.id)}
-                              aria-label={`Select ${c.fullName}`}
+                              aria-label={`Select ${c.customerNumber}`}
                             />
                           </Box>
                         ) : undefined
@@ -2438,7 +2900,7 @@ export function CustomersListPage() {
               />
             }
             desktop={
-          <DataTable fixedLayout scrollMinW="1024px">
+          <DataTable fixedLayout scrollMinW={partnerView ? (dstvPartner ? "1080px" : "960px") : "1140px"}>
             <Table.Header>
               <Table.Row>
                 {canMutate ? (
@@ -2458,13 +2920,51 @@ export function CustomersListPage() {
                 ) : (
                   <Table.ColumnHeader {...dataTableColumnHeaderProps} w={DATA_TABLE_LEADING_COL_WIDTH} />
                 )}
-                <DataTableSortHeader label="Type" column="customerType" sorts={sorts} onSort={handleSort} headerProps={dataTableTypeColumnHeaderProps} />
-                <DataTableSortHeader label="Customer" column="customerName" sorts={sorts} onSort={handleSort} headerProps={dataTableCustomerColumnHeaderProps} />
-                <DataTableSortHeader label="Customer #" column="customerNumber" sorts={sorts} onSort={handleSort} headerProps={dataTableEqualDataCodeColumnHeaderProps} />
-                <DataTableSortHeader label="Package" column="productName" sorts={sorts} onSort={handleSort} headerProps={dataTableEqualDataColumnHeaderProps} />
-                <DataTableSortHeader label="Frequency" column="paymentFrequency" sorts={sorts} onSort={handleSort} headerProps={dataTableEqualDataColumnHeaderProps} />
-                <DataTableSortHeader label="Status" column="subscriptionStatus" sorts={sorts} onSort={handleSort} headerProps={dataTableEqualDataColumnHeaderProps} />
-                <DataTableSortHeader label="Due date" column="tispDueDate" sorts={sorts} onSort={handleSort} defaultDir="desc" headerProps={dataTableEqualDataColumnHeaderProps} />
+                {!dstvPartner ? (
+                  <DataTableSortHeader label="Type" column="customerType" sorts={sorts} onSort={handleSort} headerProps={dataTableTypeColumnHeaderProps} />
+                ) : null}
+                {partnerView ? (
+                  <DataTableSortHeader label="Account #" column="customerNumber" sorts={sorts} onSort={handleSort} headerProps={partnerEqualHeaderProps} />
+                ) : (
+                  <DataTableSortHeader label="Customer" column="customerName" sorts={sorts} onSort={handleSort} headerProps={dataTableCustomerColumnHeaderProps} />
+                )}
+                {!partnerView ? (
+                  <DataTableSortHeader label="IP" column="ipAddress" sorts={sorts} onSort={handleSort} headerProps={dataTableEqualDataCodeColumnHeaderProps} />
+                ) : null}
+                {!partnerView ? (
+                  <DataTableSortHeader label="Customer #" column="customerNumber" sorts={sorts} onSort={handleSort} headerProps={dataTableEqualDataCodeColumnHeaderProps} />
+                ) : (
+                  <>
+                    <DataTableSortHeader label="POP" column="popName" sorts={sorts} onSort={handleSort} headerProps={partnerEqualHeaderProps} />
+                    <DataTableSortHeader label="Building" column="buildingName" sorts={sorts} onSort={handleSort} headerProps={partnerEqualHeaderProps} />
+                  </>
+                )}
+                <DataTableSortHeader
+                  label="Package"
+                  column={
+                    partnerView ? "productName" : hidePrices ? "productMbps" : "packagePrice"
+                  }
+                  sorts={sorts}
+                  onSort={handleSort}
+                  defaultDir={partnerView ? "asc" : "desc"}
+                  headerProps={partnerView ? partnerEqualHeaderProps : dataTableEqualDataColumnHeaderProps}
+                />
+                {dstvPartner ? (
+                  <Table.ColumnHeader {...partnerEqualHeaderProps}>IUC / Serial</Table.ColumnHeader>
+                ) : null}
+                {!partnerView ? (
+                  <DataTableSortHeader label="Frequency" column="paymentFrequency" sorts={sorts} onSort={handleSort} headerProps={dataTableEqualDataColumnHeaderProps} />
+                ) : null}
+                <DataTableSortHeader
+                  label="Status"
+                  column="subscriptionStatus"
+                  sorts={sorts}
+                  onSort={handleSort}
+                  headerProps={partnerView ? partnerEqualHeaderProps : dataTableEqualDataColumnHeaderProps}
+                />
+                {!partnerView ? (
+                  <DataTableSortHeader label="Due date" column="tispDueDate" sorts={sorts} onSort={handleSort} defaultDir="desc" headerProps={dataTableEqualDataColumnHeaderProps} />
+                ) : null}
               </Table.Row>
             </Table.Header>
             <Table.Body>
@@ -2510,71 +3010,116 @@ export function CustomersListPage() {
                           )}
                         </Table.Cell>
                       ) : null}
-                      <Table.Cell {...dataTableTypeCellProps}>
-                        <Flex gap={1} wrap="wrap">
-                          <Badge
-                            colorPalette={TYPE_COLORS[c.customerType] || "gray"}
-                            variant="subtle"
-                          >
-                            {c.customerType}
-                          </Badge>
-                          {isShopPremise(c) ? (
-                            <Badge colorPalette="orange" variant="subtle">
-                              Shop
+                      {!dstvPartner ? (
+                        <Table.Cell {...dataTableTypeCellProps}>
+                          <Flex gap={1} wrap="wrap">
+                            <Badge
+                              colorPalette={TYPE_COLORS[c.customerType] || "gray"}
+                              variant="subtle"
+                            >
+                              {c.customerType}
                             </Badge>
-                          ) : null}
-                        </Flex>
-                      </Table.Cell>
-                      <Table.Cell {...dataTableCustomerWrapCellProps}>
-                        <DisplayText
-                          value={customerDisplayTitle(c) || c.fullName}
-                          maxLength={null}
-                          fontWeight={isOpen ? "bold" : "semibold"}
-                          color={isOpen ? "brand.800" : "gray.900"}
-                          whiteSpace="normal"
-                          wordBreak="break-word"
-                        />
-                        <Text
-                          fontSize="xs"
-                          color="fg.muted"
-                          mt={0.5}
-                          textTransform="none"
-                          whiteSpace="normal"
-                          wordBreak="break-word"
-                        >
-                            {`${formatDisplayText(c.buildingName)} · ${customerUnitLine(c)}`}
-                        </Text>
-                        {isShopPremise(c) && c.fullName ? (
-                          <Text
-                            fontSize="xs"
-                            color="fg.muted"
-                            textTransform="none"
-                          >
-                            {c.fullName}
-                          </Text>
-                        ) : null}
-                        {(c.catalogPackageMissing || c.dstvSerialMissing) && (
-                          <Stack gap={1} mt={1.5}>
-                            {c.catalogPackageMissing ? (
-                              <CatalogPackageMissingBadge compact />
+                            {isShopPremise(c) ? (
+                              <Badge colorPalette="orange" variant="subtle">
+                                Shop
+                              </Badge>
                             ) : null}
-                            {c.dstvSerialMissing ? (
-                              <DstvSerialMissingBadge compact />
+                          </Flex>
+                        </Table.Cell>
+                      ) : null}
+                      <Table.Cell {...(partnerView ? partnerAccountCellProps : dataTableCustomerWrapCellProps)}>
+                        {partnerView ? (
+                          <>
+                            <DisplayText
+                              value={c.customerNumber}
+                              maxLength={null}
+                              fontWeight={isOpen ? "bold" : "semibold"}
+                              color={isOpen ? "brand.800" : "gray.900"}
+                              fontFamily="mono"
+                              textTransform="uppercase"
+                            />
+                            {!dstvPartner ? (
+                              <Text fontSize="xs" color="fg.muted" mt={0.5}>
+                                {c.customerType}
+                                {c.hasDstv ? " · DSTV" : ""}
+                              </Text>
                             ) : null}
-                          </Stack>
+                          </>
+                        ) : (
+                          <>
+                            <DisplayText
+                              value={customerDisplayTitle(c) || c.fullName}
+                              maxLength={null}
+                              fontWeight={isOpen ? "bold" : "semibold"}
+                              color={isOpen ? "brand.800" : "gray.900"}
+                              whiteSpace="normal"
+                              wordBreak="break-word"
+                            />
+                            <Text
+                              fontSize="xs"
+                              color="fg.muted"
+                              mt={0.5}
+                              textTransform="none"
+                              whiteSpace="normal"
+                              wordBreak="break-word"
+                            >
+                              {`${formatDisplayText(c.buildingName)} · ${customerUnitLine(c)}`}
+                            </Text>
+                            {isShopPremise(c) && c.fullName ? (
+                              <Text
+                                fontSize="xs"
+                                color="fg.muted"
+                                textTransform="none"
+                              >
+                                {c.fullName}
+                              </Text>
+                            ) : null}
+                            {(c.catalogPackageMissing || c.dstvSerialMissing) && (
+                              <Stack gap={1} mt={1.5}>
+                                {c.catalogPackageMissing ? (
+                                  <CatalogPackageMissingBadge compact />
+                                ) : null}
+                                {c.dstvSerialMissing ? (
+                                  <DstvSerialMissingBadge compact />
+                                ) : null}
+                              </Stack>
+                            )}
+                          </>
                         )}
                       </Table.Cell>
+                      {!partnerView ? (
+                        <Table.Cell {...dataTableEqualDataCellProps}>
+                          <DisplayText
+                            value={formatCustomerIpDisplay(c.ipAddress, c.ipSetup)}
+                            fontFamily="mono"
+                            fontSize="sm"
+                          />
+                        </Table.Cell>
+                      ) : null}
+                      {partnerView ? (
+                        <Table.Cell {...partnerEqualCellProps}>
+                          <DisplayText value={c.popName || "—"} maxLength={null} />
+                        </Table.Cell>
+                      ) : null}
                       <Table.Cell
-                        {...dataTableEqualDataCellProps}
-                        fontFamily="mono"
-                        color="brand.700"
-                        fontWeight="medium"
-                        textTransform="uppercase"
+                        {...(partnerView ? partnerEqualCellProps : dataTableEqualDataCellProps)}
+                        fontFamily={partnerView ? undefined : "mono"}
+                        color={partnerView ? undefined : "brand.700"}
+                        fontWeight={partnerView ? undefined : "medium"}
+                        textTransform={partnerView ? undefined : "uppercase"}
                       >
-                        {c.customerNumber}
+                        {partnerView ? (
+                          <DisplayText value={c.buildingName} maxLength={null} />
+                        ) : (
+                          c.customerNumber
+                        )}
                       </Table.Cell>
-                      <Table.Cell {...dataTableEqualDataCellProps}>
-                        {hidePrices ? (
+                      <Table.Cell {...(partnerView ? partnerEqualCellProps : dataTableEqualDataCellProps)}>
+                        {partnerView ? (
+                          <Text fontWeight="semibold" fontSize="sm" lineClamp={2} title={c.productName || undefined}>
+                            {c.productName || "—"}
+                          </Text>
+                        ) : hidePrices ? (
                           <Text fontWeight="semibold">{c.productMbps} Mbps</Text>
                         ) : (
                           <>
@@ -2585,15 +3130,26 @@ export function CustomersListPage() {
                           </>
                         )}
                       </Table.Cell>
-                      <Table.Cell {...dataTableEqualDataCellProps} color="fg.muted" textTransform="capitalize">
-                        <PaymentFrequencyText customer={c} />
-                      </Table.Cell>
-                      <Table.Cell {...dataTableEqualDataCellProps}>
+                      {dstvPartner ? (
+                        <Table.Cell {...partnerEqualCellProps} fontFamily="mono" fontSize="sm">
+                          {c.dstvDecoderSerial || (
+                            <Text color="fg.muted" fontFamily="body">Missing</Text>
+                          )}
+                        </Table.Cell>
+                      ) : null}
+                      {!partnerView ? (
+                        <Table.Cell {...dataTableEqualDataCellProps} color="fg.muted" textTransform="capitalize">
+                          <PaymentFrequencyText customer={c} />
+                        </Table.Cell>
+                      ) : null}
+                      <Table.Cell {...(partnerView ? partnerEqualCellProps : dataTableEqualDataCellProps)}>
                         <CustomerStatusText customer={c} />
                       </Table.Cell>
-                      <Table.Cell {...dataTableEqualDataCellProps} color="fg.muted">
-                        {formatTispDueDateDisplay(c.tispDueDate)}
-                      </Table.Cell>
+                      {!partnerView ? (
+                        <Table.Cell {...dataTableEqualDataCellProps} color="fg.muted">
+                          {formatTispDueDateDisplay(c.tispDueDate)}
+                        </Table.Cell>
+                      ) : null}
                     </Table.Row>
                     {isOpen && (
                       <Table.Row
@@ -2673,6 +3229,14 @@ export function CustomersListPage() {
         onClose={closeCreateOnTispDialog}
         onSubmit={() => void submitCreateOnTisp()}
       />
+      <CreateOnMediaServerDialog
+        customers={createOnMediaServerCustomers}
+        packageId={createOnMediaServerPackageId}
+        loading={createOnMediaServerLoading}
+        onPackageIdChange={setCreateOnMediaServerPackageId}
+        onClose={closeCreateOnMediaServerDialog}
+        onSubmit={() => void submitCreateOnMediaServer()}
+      />
       <CustomerActionDialog
         customer={actionCustomer}
         buildings={buildings}
@@ -2685,8 +3249,6 @@ export function CustomersListPage() {
         switchAssignmentMode={switchAssignmentMode}
         switchTechnicianId={switchTechnicianId}
         cancelNotes={cancelNotes}
-        cancelOnuCollectedAt={cancelOnuCollectedAt}
-        cancelDstvDecoderCollectedAt={cancelDstvDecoderCollectedAt}
         pauseStartDate={pauseStartDate}
         pauseDays={pauseDays}
         pauseReason={pauseReason}
@@ -2717,8 +3279,7 @@ export function CustomersListPage() {
         onSwitchAssignmentModeChange={setSwitchAssignmentMode}
         onSwitchTechnicianIdChange={setSwitchTechnicianId}
         onNotesChange={setCancelNotes}
-        onOnuCollectedAtChange={setCancelOnuCollectedAt}
-        onDstvDecoderCollectedAtChange={setCancelDstvDecoderCollectedAt}
+        onPrepareReinstate={setReinstateCreateInvoice}
         onPauseStartDateChange={setPauseStartDate}
         onPauseDaysChange={setPauseDays}
         onPauseReasonChange={setPauseReason}
@@ -2760,27 +3321,12 @@ export function CustomersListPage() {
                   rows={3}
                 />
               </Field.Root>
-              <Field.Root required>
-                <Field.Label>ONU collected on</Field.Label>
-                <Input
-                  type="date"
-                  value={bulkOnuCollectedAt}
-                  onChange={(e) => setBulkOnuCollectedAt(e.target.value)}
-                />
-              </Field.Root>
-              {bulkNeedsDstvDecoder ? (
-                <Field.Root required>
-                  <Field.Label>DSTV decoder collected on</Field.Label>
-                  <Input
-                    type="date"
-                    value={bulkDstvDecoderCollectedAt}
-                    onChange={(e) => setBulkDstvDecoderCollectedAt(e.target.value)}
-                  />
-                  <Text fontSize="xs" color="fg.muted" mt={1}>
-                    At least one selected customer has a DSTV decoder package.
-                  </Text>
-                </Field.Root>
-              ) : null}
+              <Text fontSize="sm" color="fg.muted">
+                Each customer is marked inactive in Zoho Books, the recurring invoice is
+                deleted, and TISP service stops now. The ONU and any decoders stay in the
+                unit for one month. A reminder is created for that day, listing the equipment
+                that customer&apos;s package uses.
+              </Text>
               <Flex justify="flex-end" gap={2}>
                 <Button variant="ghost" onClick={closeBulkCancelDialog}>
                   Keep subscriptions
@@ -2808,8 +3354,8 @@ export function CustomersListPage() {
             </Box>
             <Stack gap={4} px={5} py={4}>
               <Box bg="red.50" borderRadius="md" px={3} py={3} fontSize="sm" color="red.800">
-                This cannot be undone from here. Cancelled customers remain in history but
-                will no longer be active.
+                This cannot be undone from here. Service stops now. Equipment stays in the
+                unit for one month, then a reminder asks the team to collect it.
               </Box>
               <Flex justify="flex-end" gap={2}>
                 <Button

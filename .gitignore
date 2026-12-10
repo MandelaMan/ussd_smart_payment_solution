@@ -13,6 +13,10 @@ xtream_ui_r22_backend_api_document-v2.docx
 .tmp_xtream_doc_extract/
 .tmp-xampp-restore.sql
 
+# Uploaded email template images (served from /email-images)
+public/email-images/*
+!public/email-images/.gitkeep
+
 # Server-only logs (never commit; never rsync on deploy — see deploy.yml)
 logs/errors-*.log
 logs/runtime.log
@@ -28,6 +32,7 @@ logs/xtream-sync.jsonl
 logs/xtream-customer-map.json
 logs/paybill-simulate.jsonl
 logs/zoho-mpesa-payments.jsonl
+logs/archive/
 
 # Deployed from repo when changed (optional split rules):
 # logs/transactionSplitConfig.json

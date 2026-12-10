@@ -12,11 +12,16 @@ import {
   api,
   formatCurrency,
   formatDate,
+  formatDateOnly,
   type Customer,
   type ReconciliationCustomerDetail,
   type ReconciliationCustomerRow,
 } from "../../lib/api";
-import { formatTitleCase } from "../../lib/formatText";
+import { describeBillingGap, describeRecommendation } from "../../lib/billingGapGuidance";
+import { formatBillingIssueText, formatTitleCase } from "../../lib/formatText";
+import { useAuth } from "../../lib/authContext";
+import { canOperateFinance } from "../../lib/rbac";
+import { BillingGapFixButton } from "../billing/BillingGapFixButton";
 import {
   DetailCard,
   DetailGrid,
@@ -35,6 +40,7 @@ type Props = {
   customerId: number;
   /** List-row data for instant overview while detail loads. */
   initialRow?: ReconciliationCustomerRow;
+  initialTab?: TabId;
   onActionComplete?: () => void;
 };
 
@@ -123,17 +129,110 @@ function MobileRecordRow({
   );
 }
 
+function BillingGapSummary({
+  detail,
+  canAct,
+  onComplete,
+  onOpenPayments,
+}: {
+  detail: ReconciliationCustomerDetail;
+  canAct: boolean;
+  onComplete?: () => void;
+  onOpenPayments?: () => void;
+}) {
+  const fix = describeBillingGap(detail);
+  if (!fix) return null;
+  const recorded = formatBillingIssueText(detail.issueBasis);
+
+  return (
+    <Box
+      bg={fix.danger ? "red.50" : "orange.50"}
+      border="1px solid"
+      borderColor={fix.danger ? "red.200" : "orange.200"}
+      borderRadius="md"
+      px={{ base: 2.5, md: 3 }}
+      py={{ base: 2, md: 2.5 }}
+    >
+      <Text fontSize="2xs" fontWeight="semibold" color={fix.danger ? "red.800" : "orange.900"} mb={1}>
+        What's wrong
+      </Text>
+      <Text fontSize="sm" fontWeight="medium" color="fg" lineHeight="1.4">
+        {fix.summary}
+      </Text>
+      <Text fontSize="xs" color="fg.muted" mt={1} lineHeight="1.4">
+        {fix.effect}
+      </Text>
+      {recorded && recorded !== fix.summary ? (
+        <Text fontSize="2xs" color="fg.muted" mt={1} lineHeight="1.4">
+          {recorded}
+        </Text>
+      ) : null}
+      <Box mt={2}>
+        <BillingGapFixButton
+          fix={fix}
+          customerId={detail.customerId}
+          customerNumber={detail.customerNumber}
+          canAct={canAct}
+          size="sm"
+          onComplete={onComplete}
+          onOpenPayments={onOpenPayments}
+        />
+      </Box>
+    </Box>
+  );
+}
+
+function OtherGapSteps({
+  detail,
+  canAct,
+  onComplete,
+  onOpenPayments,
+}: {
+  detail: ReconciliationCustomerDetail;
+  canAct: boolean;
+  onComplete?: () => void;
+  onOpenPayments?: () => void;
+}) {
+  const primary = describeBillingGap(detail);
+  const extras = (detail.recommendations || []).filter((rec) => rec.action !== primary?.action);
+  if (!extras.length) return null;
+
+  return (
+    <Box>
+      <Text fontSize="2xs" fontWeight="semibold" color="fg.muted" mb={1.5}>
+        Other steps
+      </Text>
+      <Flex gap={1.5} wrap="wrap">
+        {extras.map((rec) => (
+          <BillingGapFixButton
+            key={rec.action}
+            fix={describeRecommendation(rec, rec.detail || primary?.summary || "")}
+            customerId={detail.customerId}
+            customerNumber={detail.customerNumber}
+            canAct={canAct}
+            variant="outline"
+            onComplete={onComplete}
+            onOpenPayments={onOpenPayments}
+          />
+        ))}
+      </Flex>
+    </Box>
+  );
+}
+
 export function ReconciliationExpandPanel({
   customerId,
   initialRow,
+  initialTab,
   onActionComplete,
 }: Props) {
+  const { user } = useAuth();
+  const canAct = canOperateFinance(user);
   const [detail, setDetail] = useState<ReconciliationCustomerDetail | null>(() =>
     initialRow ? initialDetailFromRow(initialRow) : null,
   );
   const [loading, setLoading] = useState(!initialRow);
-  const [acting, setActing] = useState(false);
-  const [tab, setTab] = useState<TabId>("overview");
+  const [tab, setTab] = useState<TabId>(initialTab || "overview");
 
   const load = useCallback(async (refresh = false) => {
     setLoading(true);
@@ -154,22 +253,9 @@ export function ReconciliationExpandPanel({
     load();
   }, [load]);
 
-  async function runAction(action: string, payload: Record<string, unknown> = {}) {
-    setActing(true);
-    try {
-      const result = await api.executeReconciliationAction(customerId, action, payload);
-      toaster.success({ title: result.message || "Action completed" });
-      await load(true);
-      onActionComplete?.();
-    } catch (e) {
-      toaster.error({
-        title: "Action failed",
-        description: e instanceof Error ? e.message : "Unknown error",
-      });
-    } finally {
-      setActing(false);
-    }
-  }
+  useEffect(() => {
+    if (initialTab) setTab(initialTab);
+  }, [initialTab]);
 
   if (loading && !detail) {
     return <TransactionExpandSkeleton />;
@@ -241,6 +327,16 @@ export function ReconciliationExpandPanel({
 
         {tab === "overview" && (
           <Stack gap={{ base: 2, md: 3 }}>
+            <BillingGapSummary
+              detail={detail}
+              canAct={canAct}
+              onComplete={() => {
+                void load(true);
+                onActionComplete?.();
+              }}
+              onOpenPayments={() => setTab("payments")}
+            />
+
             <ReconciliationSystemChecks detail={detail} />
 
             <DetailGrid>
@@ -251,6 +347,9 @@ export function ReconciliationExpandPanel({
                 label="Billing Frequency"
                 value={formatTitleCase(metrics.billingFrequency)}
               />
+              <DetailCard label="Last invoice" value={formatDateOnly(metrics.lastInvoiceDate)} />
+              <DetailCard label="Last payment" value={formatDateOnly(metrics.lastPaymentDate)} />
+              <DetailCard label="TISP due" value={formatDateOnly(metrics.tispDueDate)} />
               <DetailCard label="Package" value={detail.productName || "—"} />
               <DetailCard label="Account" value={formatTitleCase(metrics.accountStatus || "—")} />
               <DetailCard label="TISP Service" value={metrics.subscriptionStatus} />
@@ -271,45 +370,15 @@ export function ReconciliationExpandPanel({
               <DetailCard label="Unmatched M-Pesa" value={String(metrics.unmatchedMpesaCount)} />
             </DetailGrid>
 
-            {detail.recommendations?.length > 0 && (
-              <Box>
-                <Text fontSize="2xs" fontWeight="semibold" color="fg.muted" mb={1.5}>
-                  Recommended Actions
-                </Text>
-                <Flex gap={1.5} wrap="wrap">
-                  {detail.recommendations.map((rec) => (
-                    <Button
-                      key={rec.action}
-                      size="xs"
-                      variant="outline"
-                      loading={acting}
-                      onClick={() => {
-                        if (rec.action === "resume_recurring_invoice") {
-                          runAction("resume_recurring_invoice", {
-                            recurringInvoiceId: detail.recurringInvoices?.[0]?.id,
-                          });
-                        } else if (rec.action === "allocate_payment") {
-                          const unmatched = detail.mpesaPayments?.find((p) => !p.matchedToZoho);
-                          if (unmatched?.id) {
-                            runAction("allocate_payment", {
-                              mpesaPaymentId: unmatched.id,
-                            });
-                          } else {
-                            toaster.info({ title: "No unallocated M-Pesa payment found" });
-                          }
-                        } else if (rec.action === "refresh_tisp_status") {
-                          runAction("refresh_status");
-                        } else {
-                          toaster.info({ title: rec.label, description: rec.detail || undefined });
-                        }
-                      }}
-                    >
-                      {rec.label}
-                    </Button>
-                  ))}
-                </Flex>
-              </Box>
-            )}
+            <OtherGapSteps
+              detail={detail}
+              canAct={canAct}
+              onComplete={() => {
+                void load(true);
+                onActionComplete?.();
+              }}
+              onOpenPayments={() => setTab("payments")}
+            />
           </Stack>
         )}
 

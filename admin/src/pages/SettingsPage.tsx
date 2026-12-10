@@ -18,10 +18,13 @@ import {
 } from "@chakra-ui/react";
 import { api, type AppSettings, type IptvSettings } from "../lib/api";
 import { TabStrip } from "../components/ui/TabStrip";
+import { RetainedPanel } from "../components/ui/RetainedPanel";
 import { PasswordInput } from "../components/ui/PasswordInput";
 import { UsersPage } from "./UsersPage";
 import { LogsPage } from "./LogsPage";
 import { SynchronizationPage } from "./SynchronizationPage";
+import { ApiKeysPanel } from "../components/settings/ApiKeysPanel";
+import { JobsPanel } from "../components/settings/JobsPanel";
 import { toaster } from "../components/ui/toaster";
 import { PAGE_STACK_GAP, PageErrorBanner, PageHeader } from "../components/ui/pageLayout";
 import { SettingsPanelSkeleton } from "../components/PageSkeletons";
@@ -31,139 +34,19 @@ import {
   canConfigureIptv,
   canManageUsers,
   canOperateFinance,
+  canViewApiKeys,
+  canViewJobs,
+  canViewModuleReports,
 } from "../lib/rbac";
+import { ModuleReportsButton } from "../components/module/ModuleReportsButton";
 import {
   CURRENT_APP_VERSION,
   VERSION_LOG,
 } from "../lib/versionLog";
-import { RichTextEditor } from "../components/ui/RichTextEditor";
-import { RowCheckbox } from "../components/ui/RowCheckbox";
-
-const CUSTOMER_EMAIL_TEMPLATE_META: Array<{
-  key: string;
-  label: string;
-  description: string;
-}> = [
-  {
-    key: "welcome",
-    label: "Welcome email",
-    description: "Sent when a customer is registered.",
-  },
-  {
-    key: "trial_started",
-    label: "Trial started",
-    description: "Sent when a customer signs up with a free trial.",
-  },
-  {
-    key: "referral_recorded",
-    label: "Referral recorded",
-    description:
-      "Sent to a referrer when a new customer is onboarded using their apartment as the referral.",
-  },
-  {
-    key: "referral_reward",
-    label: "Referral reward",
-    description:
-      "Sent to a referrer when their referral discount is applied to the next subscription cycle.",
-  },
-  {
-    key: "upgrade",
-    label: "Upgrade plan",
-    description: "Sent after a package upgrade is completed.",
-  },
-  {
-    key: "downgrade",
-    label: "Downgrade plan",
-    description: "Sent after a package downgrade is completed.",
-  },
-  {
-    key: "apartment_move",
-    label: "Apartment movement",
-    description:
-      "Sent when a customer moves to a different apartment (account number may change).",
-  },
-  {
-    key: "cancellation",
-    label: "Subscription cancellation",
-    description: "Sent when a subscription is cancelled.",
-  },
-  {
-    key: "pause",
-    label: "Service pause",
-    description: "Sent when service is paused (customer away).",
-  },
-  {
-    key: "disconnect",
-    label: "Service disconnect",
-    description: "Sent when service is disconnected / suspended on the network.",
-  },
-  {
-    key: "action_opened",
-    label: "Reminder opened",
-    description:
-      "Sent when staff create a customer-linked reminder (move-out, fault, collections, etc.).",
-  },
-  {
-    key: "action_completed",
-    label: "Reminder completed",
-    description: "Sent when a customer-linked reminder is marked complete.",
-  },
-  {
-    key: "installation_completed",
-    label: "Installation completed",
-    description: "Sent when a field installation visit is marked complete.",
-  },
-  {
-    key: "installation_cancelled",
-    label: "Installation cancelled",
-    description: "Sent when a scheduled installation visit is cancelled.",
-  },
-];
-
-type CustomerEmailTemplateDraft = {
-  enabled: boolean;
-  subject: string;
-  bodyHtml: string;
-  ccEmails: string;
-};
-
-function emptyTemplateDraft(): CustomerEmailTemplateDraft {
-  return { enabled: true, subject: "", bodyHtml: "", ccEmails: "" };
-}
-
-type CustomerEmailSettings = NonNullable<AppSettings["communication"]>["customerEmail"];
-
-function templatesFromSettings(
-  customerEmail: CustomerEmailSettings
-): Record<string, CustomerEmailTemplateDraft> {
-  const out: Record<string, CustomerEmailTemplateDraft> = {};
-  for (const meta of CUSTOMER_EMAIL_TEMPLATE_META) {
-    const t = customerEmail?.templates?.[meta.key];
-    if (t) {
-      out[meta.key] = {
-        enabled: t.enabled !== false,
-        subject: t.subject || "",
-        bodyHtml: t.bodyHtml || "",
-        ccEmails: (t.ccEmails || []).join("\n"),
-      };
-      continue;
-    }
-    if (meta.key === "welcome") {
-      out[meta.key] = {
-        enabled: customerEmail?.welcomeEnabled !== false,
-        subject: customerEmail?.welcomeSubject || "",
-        bodyHtml: customerEmail?.welcomeBodyHtml || "",
-        ccEmails: (customerEmail?.welcomeCcEmails || []).join("\n"),
-      };
-      continue;
-    }
-    out[meta.key] = emptyTemplateDraft();
-  }
-  return out;
-}
-
 type TabId =
   | "permissions"
+  | "jobs"
+  | "api-keys"
   | "webhooks"
   | "communication"
   | "iptv"
@@ -179,11 +62,9 @@ type SettingsTab = {
 function ConfigRow({
   label,
   value,
-  hint,
 }: {
   label: string;
   value: string;
-  hint?: string;
 }) {
   async function copy() {
     try {
@@ -210,11 +91,6 @@ function ConfigRow({
           <Text fontSize="sm" fontFamily="mono" wordBreak="break-all">
             {value}
           </Text>
-          {hint ? (
-            <Text fontSize="xs" color="fg.muted" mt={1}>
-              {hint}
-            </Text>
-          ) : null}
         </Box>
         <IconButton
           aria-label={`Copy ${label}`}
@@ -303,95 +179,6 @@ function SettingsAccordionSection({
   );
 }
 
-/** Nested tree branch — collapsed by default so long lists stay scannable. */
-function SettingsTreeBranch({
-  title,
-  subtitle,
-  open,
-  onToggle,
-  badges,
-  children,
-}: {
-  title: string;
-  subtitle?: string;
-  open: boolean;
-  onToggle: () => void;
-  badges?: ReactNode;
-  children: ReactNode;
-}) {
-  return (
-    <Box
-      borderBottom="1px solid"
-      borderColor="border.muted"
-      _last={{ borderBottom: "none" }}
-    >
-      <Flex
-        align="center"
-        gap={2}
-        px={3}
-        py={2}
-        cursor="pointer"
-        bg={open ? "brand.50" : "transparent"}
-        _hover={{ bg: "brand.50" }}
-        onClick={onToggle}
-        role="button"
-        aria-expanded={open}
-      >
-        <Box color="brand.600" flexShrink={0} lineHeight={0}>
-          {open ? <FiChevronDown size={14} /> : <FiChevronRight size={14} />}
-        </Box>
-        <Box flex={1} minW={0}>
-          <Text
-            fontSize="sm"
-            fontWeight="semibold"
-            color="brand.800"
-            whiteSpace="nowrap"
-            overflow="hidden"
-            textOverflow="ellipsis"
-          >
-            {title}
-          </Text>
-          {subtitle && !open ? (
-            <Text
-              fontSize="xs"
-              color="fg.muted"
-              whiteSpace="nowrap"
-              overflow="hidden"
-              textOverflow="ellipsis"
-            >
-              {subtitle}
-            </Text>
-          ) : null}
-        </Box>
-        {badges ? (
-          <Flex gap={1.5} flexShrink={0}>
-            {badges}
-          </Flex>
-        ) : null}
-      </Flex>
-      {open ? (
-        <Box
-          px={3}
-          pb={3}
-          pt={1}
-          ml={3}
-          mb={2}
-          pl={5}
-          borderLeft="2px solid"
-          borderLeftColor="brand.300"
-        >
-          {subtitle ? (
-            <Text fontSize="xs" color="fg.muted" mb={3}>
-              {subtitle}
-            </Text>
-          ) : null}
-          {children}
-        </Box>
-      ) : null}
-    </Box>
-  );
-}
-
 function CommunicationPanel({
   settings,
   onUpdated,
@@ -419,10 +206,6 @@ function CommunicationPanel({
     ).join("\n")
   );
   const [savingCustomerEmail, setSavingCustomerEmail] = useState(false);
-  const [templates, setTemplates] = useState(() =>
-    templatesFromSettings(customerEmail)
-  );
-  const [openTemplateKey, setOpenTemplateKey] = useState<string | null>(null);
 
   const [phoneNumberId, setPhoneNumberId] = useState(whatsapp?.phoneNumberId || "");
   const [accessToken, setAccessToken] = useState("");
@@ -454,7 +237,6 @@ function CommunicationPanel({
   }, [email?.fromAddress, email?.fromName, email?.accountId]);
 
   useEffect(() => {
-    setTemplates(templatesFromSettings(customerEmail));
     setInvoiceCcEmails(
       (
         customerEmail?.invoiceCcEmails ||
@@ -523,23 +305,8 @@ function CommunicationPanel({
   async function saveCustomerEmail() {
     setSavingCustomerEmail(true);
     try {
-      const templatesPayload = Object.fromEntries(
-        CUSTOMER_EMAIL_TEMPLATE_META.map(({ key }) => {
-          const t = templates[key] || emptyTemplateDraft();
-          return [
-            key,
-            {
-              enabled: t.enabled,
-              subject: t.subject.trim(),
-              bodyHtml: t.bodyHtml,
-              ccEmails: t.ccEmails,
-            },
-          ];
-        })
-      );
       const res = await api.updateCustomerEmailSettings({
         invoiceCcEmails,
-        templates: templatesPayload,
       });
       onUpdated({
         ...settings,
@@ -556,33 +323,22 @@ function CommunicationPanel({
           whatsapp: settings.communication?.whatsapp,
         },
       });
-      toaster.create({ type: "success", title: "Customer email settings saved" });
+      toaster.create({ type: "success", title: "Invoice CC emails saved" });
     } catch (e) {
       toaster.create({
         type: "error",
         title:
-          e instanceof Error
-            ? e.message
-            : "Failed to save customer email settings",
+          e instanceof Error ? e.message : "Failed to save invoice CC emails",
       });
     } finally {
       setSavingCustomerEmail(false);
     }
   }
 
-  function patchTemplate(
-    key: string,
-    patch: Partial<CustomerEmailTemplateDraft>
-  ) {
-    setTemplates((prev) => ({
-      ...prev,
-      [key]: { ...(prev[key] || emptyTemplateDraft()), ...patch },
-    }));
-  }
-
-  const enabledTemplateCount = CUSTOMER_EMAIL_TEMPLATE_META.filter(
-    (m) => templates[m.key]?.enabled !== false
-  ).length;
+  const invoiceCcCount = invoiceCcEmails
+    .split(/[,;\n]+/)
+    .map((email) => email.trim())
+    .filter((email) => email.includes("@")).length;
 
   async function saveWhatsApp() {
     setSavingWhatsApp(true);
@@ -730,75 +486,18 @@ function CommunicationPanel({
 
       <SettingsAccordionSection
         title="Customer emails"
-        defaultOpen
         badges={
           <StatusBadge
-            ok={enabledTemplateCount > 0}
-            okLabel={`${enabledTemplateCount} templates on`}
-            failLabel="All templates off"
+            ok={invoiceCcCount > 0}
+            okLabel={
+              invoiceCcCount === 1
+                ? "1 invoice CC"
+                : `${invoiceCcCount} invoice CCs`
+            }
+            failLabel="No invoice CC"
           />
         }
       >
-        <Text fontSize="sm" color="fg.muted" mb={4}>
-          Placeholders:{" "}
-          <Text as="span" fontFamily="mono" fontSize="xs">
-            {"{{firstName}}"}
-          </Text>
-          ,{" "}
-          <Text as="span" fontFamily="mono" fontSize="xs">
-            {"{{customerNumber}}"}
-          </Text>
-          ,{" "}
-          <Text as="span" fontFamily="mono" fontSize="xs">
-            {"{{buildingName}}"}
-          </Text>
-          ,{" "}
-          <Text as="span" fontFamily="mono" fontSize="xs">
-            {"{{apartmentNumber}}"}
-          </Text>
-          ,{" "}
-          <Text as="span" fontFamily="mono" fontSize="xs">
-            {"{{productName}}"}
-          </Text>
-          ,{" "}
-          <Text as="span" fontFamily="mono" fontSize="xs">
-            {"{{previousProductName}}"}
-          </Text>
-          ,{" "}
-          <Text as="span" fontFamily="mono" fontSize="xs">
-            {"{{previousApartment}}"}
-          </Text>
-          ,{" "}
-          <Text as="span" fontFamily="mono" fontSize="xs">
-            {"{{pauseEndDate}}"}
-          </Text>
-          ,{" "}
-          <Text as="span" fontFamily="mono" fontSize="xs">
-            {"{{pauseCreditNote}}"}
-          </Text>
-          ,{" "}
-          <Text as="span" fontFamily="mono" fontSize="xs">
-            {"{{installationDateTime}}"}
-          </Text>
-          ,{" "}
-          <Text as="span" fontFamily="mono" fontSize="xs">
-            {"{{technicianName}}"}
-          </Text>
-          ,{" "}
-          <Text as="span" fontFamily="mono" fontSize="xs">
-            {"{{fullName}}"}
-          </Text>
-          ,{" "}
-          <Text as="span" fontFamily="mono" fontSize="xs">
-            {"{{referredCustomerNumber}}"}
-          </Text>
-          ,{" "}
-          <Text as="span" fontFamily="mono" fontSize="xs">
-            {"{{referralDiscountPercent}}"}
-          </Text>
-          .
-        </Text>
-
         <Stack gap={4} maxW="720px">
           <Field.Root>
             <Field.Label>Invoice CC emails</Field.Label>
@@ -811,103 +510,13 @@ function CommunicationPanel({
               fontSize="sm"
             />
           </Field.Root>
-
-          <Box>
-            <Text fontSize="sm" fontWeight="medium" mb={1}>
-              Email templates
-            </Text>
-            <Box
-              borderWidth="1px"
-              borderColor="border.muted"
-              borderRadius="md"
-              overflow="hidden"
-            >
-            {CUSTOMER_EMAIL_TEMPLATE_META.map((meta) => {
-              const draft = templates[meta.key] || emptyTemplateDraft();
-              const apiMeta = customerEmail?.templates?.[meta.key];
-              const label = apiMeta?.label || meta.label;
-              const description = apiMeta?.description || meta.description;
-              const open = openTemplateKey === meta.key;
-              return (
-                <SettingsTreeBranch
-                  key={meta.key}
-                  title={label}
-                  subtitle={description}
-                  open={open}
-                  onToggle={() =>
-                    setOpenTemplateKey((current) =>
-                      current === meta.key ? null : meta.key
-                    )
-                  }
-                  badges={
-                    <Badge
-                      colorPalette={draft.enabled ? "green" : "gray"}
-                      variant="subtle"
-                      size="sm"
-                    >
-                      {draft.enabled ? "On" : "Off"}
-                    </Badge>
-                  }
-                >
-                  <Stack gap={3}>
-                    <Flex align="center" gap={2}>
-                      <RowCheckbox
-                        checked={draft.enabled}
-                        onChange={() =>
-                          patchTemplate(meta.key, { enabled: !draft.enabled })
-                        }
-                        aria-label={`Enable ${label}`}
-                      />
-                      <Text fontSize="sm">Send this email automatically</Text>
-                    </Flex>
-                    <Field.Root>
-                      <Field.Label>Subject</Field.Label>
-                      <Input
-                        value={draft.subject}
-                        onChange={(e) =>
-                          patchTemplate(meta.key, { subject: e.target.value })
-                        }
-                        placeholder={`${label} — {{customerNumber}}`}
-                      />
-                    </Field.Root>
-                    <Field.Root>
-                      <Field.Label>Body</Field.Label>
-                      <RichTextEditor
-                        value={draft.bodyHtml}
-                        onChange={(bodyHtml) =>
-                          patchTemplate(meta.key, { bodyHtml })
-                        }
-                        placeholder={`${label} message…`}
-                        minH="160px"
-                      />
-                    </Field.Root>
-                    <Field.Root>
-                      <Field.Label>CC emails</Field.Label>
-                      <Textarea
-                        value={draft.ccEmails}
-                        onChange={(e) =>
-                          patchTemplate(meta.key, { ccEmails: e.target.value })
-                        }
-                        placeholder={"support@sulsolutions.biz"}
-                        rows={2}
-                        fontFamily="mono"
-                        fontSize="sm"
-                      />
-                    </Field.Root>
-                  </Stack>
-                </SettingsTreeBranch>
-              );
-            })}
-            </Box>
-          </Box>
-
           <Button
             colorPalette="brand"
             alignSelf="flex-start"
             loading={savingCustomerEmail}
             onClick={() => void saveCustomerEmail()}
           >
-            Save customer email settings
+            Save invoice CC emails
           </Button>
         </Stack>
       </SettingsAccordionSection>
@@ -1144,9 +753,6 @@ function IptvConnectionPanel({
       }
     >
       <Stack gap={3} maxW="560px">
-        <Text fontSize="sm" color="fg.muted">
-          Admin account used by the IPTV console to create test subscribers. Saved in app settings, not the server .env file.
-        </Text>
         <Field.Root required>
           <Field.Label>Console URL</Field.Label>
           <Input
@@ -1215,9 +821,6 @@ function WebhooksPanel({ settings }: { settings: AppSettings }) {
   return (
     <Stack gap={2}>
       <SettingsAccordionSection title="M-Pesa callbacks" defaultOpen>
-        <Text fontSize="sm" color="fg.muted" mb={3}>
-          Register in Safaricom Daraja for STK and C2B.
-        </Text>
         <Stack gap={2}>
           <ConfigRow label="STK callback" value={webhooks.mpesa.callback} />
           <ConfigRow label="C2B confirmation" value={webhooks.mpesa.confirmation} />
@@ -1237,17 +840,6 @@ function WebhooksPanel({ settings }: { settings: AppSettings }) {
           />
         }
       >
-        <Text fontSize="sm" color="fg.muted" mb={3}>
-          Zoho invoice-paid endpoint. Send{" "}
-          <Text as="span" fontFamily="mono" fontSize="xs">
-            x-zoho-webhook-secret
-          </Text>{" "}
-          matching{" "}
-          <Text as="span" fontFamily="mono" fontSize="xs">
-            ZOHO_WEBHOOK_SECRET
-          </Text>
-          .
-        </Text>
         <ConfigRow label="Invoice paid endpoint" value={webhooks.zoho.invoicePaid} />
       </SettingsAccordionSection>
 
@@ -1272,13 +864,11 @@ function WebhooksPanel({ settings }: { settings: AppSettings }) {
           <ConfigRow
             label="Customer signup (share this)"
             value={webhooks.leads.signupForm || `${webhooks.leads.publicForm.replace(/\/leads$/, "")}/signup`}
-            hint="Always share this link. Signups land in Leads as Interested — pending conversion until staff verify and create the customer."
           />
           <ConfigRow label="Public enquiry form" value={webhooks.leads.publicForm} />
           <ConfigRow
             label="Embed script"
             value={webhooks.leads.embedScript}
-            hint="Place a #starlynx-lead-form div, then load this script on partner sites."
           />
           <ConfigRow label="Embed snippet" value={webhooks.leads.embedSnippet} />
           <ConfigRow
@@ -1454,6 +1044,8 @@ export function SettingsPage() {
   const tabs = useMemo(() => {
     const all: SettingsTab[] = [
       { id: "permissions", label: "Users & permissions" },
+      { id: "jobs", label: "Jobs" },
+      { id: "api-keys", label: "API keys" },
       { id: "webhooks", label: "Webhooks" },
       { id: "communication", label: "Communication" },
       { id: "iptv", label: "IPTV" },
@@ -1468,6 +1060,8 @@ export function SettingsPage() {
         tab.id === "communication"
       )
         return canManageUsers(user);
+      if (tab.id === "jobs") return canViewJobs(user);
+      if (tab.id === "api-keys") return canViewApiKeys(user);
       if (tab.id === "iptv") return canConfigureIptv(user);
       if (tab.id === "logs") return canAccessOps(user);
       if (tab.id === "synchronization") return canOperateFinance(user);
@@ -1478,6 +1072,18 @@ export function SettingsPage() {
 
   const activeTab: TabId =
     tabs.find((tab) => tab.id === tabParam)?.id ?? tabs[0]?.id ?? "permissions";
+  const [visitedTabs, setVisitedTabs] = useState<Set<TabId>>(() => new Set([activeTab]));
+  const mountedTabs = useMemo(() => {
+    if (visitedTabs.has(activeTab)) return visitedTabs;
+    const next = new Set(visitedTabs);
+    next.add(activeTab);
+    return next;
+  }, [visitedTabs, activeTab]);
+
+  useEffect(() => {
+    if (visitedTabs.has(activeTab)) return;
+    setVisitedTabs(mountedTabs);
+  }, [activeTab, visitedTabs, mountedTabs]);
 
   const canLoadSettings = canManageUsers(user);
 
@@ -1548,7 +1154,14 @@ export function SettingsPage() {
 
   return (
     <Stack gap={PAGE_STACK_GAP}>
-      <PageHeader title="Settings" />
+      <PageHeader
+        title="Settings"
+        actions={
+          canViewModuleReports(user, "settings") ? (
+            <ModuleReportsButton moduleKey="settings" />
+          ) : undefined
+        }
+      />
 
       <Box
         border="1px solid"
@@ -1565,7 +1178,8 @@ export function SettingsPage() {
         />
 
         <Box p={{ base: 4, md: 5 }}>
-          {activeTab === "permissions" ? (
+          <RetainedPanel active={activeTab === "permissions"} mounted={mountedTabs.has("permissions")}>
+          {activeTab === "permissions" || mountedTabs.has("permissions") ? (
             <Stack gap={2}>
               {settings ? (
                 <SettingsAccordionSection title="Role definitions" defaultOpen>
@@ -1593,9 +1207,18 @@ export function SettingsPage() {
               </SettingsAccordionSection>
             </Stack>
           ) : null}
+          </RetainedPanel>
 
-          {activeTab === "webhooks" ? (
-            settings ? (
+          <RetainedPanel active={activeTab === "jobs"} mounted={mountedTabs.has("jobs")}>
+            <JobsPanel />
+          </RetainedPanel>
+
+          <RetainedPanel active={activeTab === "api-keys"} mounted={mountedTabs.has("api-keys")}>
+            <ApiKeysPanel />
+          </RetainedPanel>
+
+          <RetainedPanel active={activeTab === "webhooks"} mounted={mountedTabs.has("webhooks")}>
+            {settings ? (
               <WebhooksPanel settings={settings} />
             ) : showSettingsLoading ? (
               <SettingsPanelSkeleton />
@@ -1613,15 +1236,15 @@ export function SettingsPage() {
                   Retry
                 </Button>
               </Stack>
-            )
-          ) : null}
+            )}
+          </RetainedPanel>
 
-          {activeTab === "communication" ? (
-            settings ? (
-              <CommunicationPanel
-                settings={settings}
-                onUpdated={setSettings}
-              />
+          <RetainedPanel
+            active={activeTab === "communication"}
+            mounted={mountedTabs.has("communication")}
+          >
+            {settings ? (
+              <CommunicationPanel settings={settings} onUpdated={setSettings} />
             ) : showSettingsLoading ? (
               <SettingsPanelSkeleton />
             ) : (
@@ -1638,27 +1261,31 @@ export function SettingsPage() {
                   Retry
                 </Button>
               </Stack>
-            )
-          ) : null}
+            )}
+          </RetainedPanel>
 
-          {activeTab === "iptv" ? (
-            showSettingsLoading ? (
+          <RetainedPanel active={activeTab === "iptv"} mounted={mountedTabs.has("iptv")}>
+            {showSettingsLoading ? (
               <SettingsPanelSkeleton />
             ) : (
-              <IptvConnectionPanel
-                settings={settings}
-                onUpdated={setSettings}
-              />
-            )
-          ) : null}
+              <IptvConnectionPanel settings={settings} onUpdated={setSettings} />
+            )}
+          </RetainedPanel>
 
-          {activeTab === "logs" ? <LogsPage embedded /> : null}
+          <RetainedPanel active={activeTab === "logs"} mounted={mountedTabs.has("logs")}>
+            <LogsPage embedded />
+          </RetainedPanel>
 
-          {activeTab === "synchronization" ? (
+          <RetainedPanel
+            active={activeTab === "synchronization"}
+            mounted={mountedTabs.has("synchronization")}
+          >
             <SynchronizationPage embedded />
-          ) : null}
+          </RetainedPanel>
 
-          {activeTab === "versioning" ? <VersioningPanel /> : null}
+          <RetainedPanel active={activeTab === "versioning"} mounted={mountedTabs.has("versioning")}>
+            <VersioningPanel />
+          </RetainedPanel>
         </Box>
       </Box>
     </Stack>

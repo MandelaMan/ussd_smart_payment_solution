@@ -22,7 +22,7 @@ export function PasswordInput(props: Omit<InputProps, "type">) {
         </IconButton>
       }
     >
-      <Input type={visible ? "text" : "password"} {...props} />
+      <Input type={visible ? "text" : "password"} {...props} data-no-draft="" />
     </InputGroup>
   );
 }

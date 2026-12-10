@@ -228,6 +228,9 @@ async function getStats(req, res, next) {
       tispFailed: 0,
       tispPending: 0,
       newInPeriod: 0,
+      newThisWeek: 0,
+      newThisMonth: 0,
+      lostThisMonth: 0,
       buildings: 0,
       agencies: 0,
       topBuildings: [],
@@ -269,11 +272,13 @@ async function getStats(req, res, next) {
               )
           ) AS total,
           (
-            SUM(CASE WHEN status = 'SUCCESS' THEN 1 ELSE 0 END)
+            COALESCE(SUM(CASE WHEN pt.status = 'SUCCESS' THEN 1 ELSE 0 END), 0)
             + (SELECT COUNT(*)
                FROM ${zohoDistinctPaymentsSql("WHERE payment_date >= ? AND payment_date < ?")} zp
               )
           ) AS success_count,
+          COUNT(pt.id) AS gateway_total,
+          COALESCE(SUM(CASE WHEN pt.status = 'SUCCESS' THEN 1 ELSE 0 END), 0) AS gateway_success,
           SUM(CASE WHEN status = 'FAILED' THEN 1 ELSE 0 END) AS failed_count,
           SUM(CASE WHEN status = 'PENDING' THEN 1 ELSE 0 END) AS pending_count,
           (
@@ -612,6 +617,8 @@ async function getStats(req, res, next) {
         failed: Number(mpesaStats.failed_count || 0),
         pending: Number(mpesaStats.pending_count || 0),
         revenue: Number(mpesaStats.total_revenue || 0),
+        gatewayAttempts: Number(mpesaStats.gateway_total || 0),
+        gatewaySuccess: Number(mpesaStats.gateway_success || 0),
         orgBalanceTotal,
       },
       today: {
@@ -1063,17 +1070,18 @@ async function listUnifiedTransactions(req, res, next) {
       }
     );
 
-    const countRows = await query(
-      `SELECT COUNT(*) AS total FROM (${UNIFIED_TX_SQL}) unified ${where}`,
-      params
-    );
+    const [countRows, rows] = await Promise.all([
+      query(
+        `SELECT COUNT(*) AS total FROM (${UNIFIED_TX_SQL}) unified ${where}`,
+        params
+      ),
+      query(
+        `SELECT * FROM (${UNIFIED_TX_SQL}) unified ${where}
+         ORDER BY ${sort.orderClause} LIMIT ? OFFSET ?`,
+        [...params, limitNum, offset]
+      ),
+    ]);
     const total = Number(countRows[0]?.total || 0);
-
-    const rows = await query(
-      `SELECT * FROM (${UNIFIED_TX_SQL}) unified ${where}
-       ORDER BY ${sort.orderClause} LIMIT ? OFFSET ?`,
-      [...params, limitNum, offset]
-    );
 
     return res.json({
       data: rows.map(formatUnifiedRow),

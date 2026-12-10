@@ -1,4 +1,6 @@
 import { useEffect, useState } from "react";
+import { useCustomerIpSuggestions } from "../../hooks/useCustomerIpSuggestions";
+import { FreeIpSelect } from "./FreeIpSelect";
 import {
   Box,
   Button,
@@ -17,14 +19,18 @@ import {
   type ApartmentOccupancy,
   type Building,
   type Customer,
+  type CustomerIpSuggestion,
+  type ReinstateBillingPreview,
 } from "../../lib/api";
 import {
   getBuildingIpRules,
+  isValidLastOctet,
   validateIpForBuilding,
 } from "../../lib/buildingIpRules";
 import { embeddedFieldInputStyles } from "../../theme";
 import { ModalShell } from "../ui/ModalShell";
 import { SelectField } from "../ui/SelectField";
+import { toaster } from "../ui/toaster";
 import {
   ApartmentHistoryTimeline,
   ApartmentHistoryTimelineSkeleton,
@@ -35,6 +41,7 @@ import type { CustomerAction } from "./CustomerActionMenu";
 import type { Product, PendingUpgrade, UpgradePaymentMethod, UpgradeQuote } from "../../lib/api";
 import { InstallationScheduleFields } from "../installations/InstallationScheduleFields";
 import { addCalendarDays, exhaustedPauseDaysMessage, pauseCreditLabel, resolvePauseBalance } from "../../lib/pauseCredit";
+import { equipmentCollectLabels, equipmentHoldDueDate } from "../../lib/equipmentHold";
 
 type Props = {
   customer: Customer | null;
@@ -48,8 +55,6 @@ type Props = {
   switchAssignmentMode: "auto" | "manual";
   switchTechnicianId: number | null;
   cancelNotes: string;
-  cancelOnuCollectedAt: string;
-  cancelDstvDecoderCollectedAt: string;
   pauseStartDate: string;
   pauseDays: string;
   pauseReason: string;
@@ -80,13 +85,26 @@ type Props = {
   onSwitchAssignmentModeChange: (value: "auto" | "manual") => void;
   onSwitchTechnicianIdChange: (value: number | null) => void;
   onNotesChange: (value: string) => void;
-  onOnuCollectedAtChange: (value: string) => void;
-  onDstvDecoderCollectedAtChange: (value: string) => void;
+  onPrepareReinstate: (createInvoice: boolean) => void;
   onPauseStartDateChange: (value: string) => void;
   onPauseDaysChange: (value: string) => void;
   onPauseReasonChange: (value: string) => void;
   onPauseModeChange: (value: "away" | "indefinite") => void;
 };
+
+function CancelEquipmentNotice({ customer }: { customer: Customer | null }) {
+  const due = formatDateOnly(equipmentHoldDueDate());
+  const items = equipmentCollectLabels(customer);
+  const place = isShopPremise(customer) ? "shop" : "apartment";
+  const gear = items.length
+    ? `The ${items.join(" and ")} stay in the ${place} until ${due}. A reminder is created for that day to collect them if the new tenant does not take the service.`
+    : "This package does not leave an ONU or decoder in the unit.";
+  return (
+    <Text fontSize="sm" color="fg.muted">
+      Zoho Books is marked inactive and the recurring invoice is deleted. TISP service stops now. {gear}
+    </Text>
+  );
+}
 
 function ModalHeader({
   title,
@@ -116,6 +134,26 @@ function ModalHeader({
       ) : null}
     </Box>
   );
+}
+
+function currentIpSuggestion(
+  ipAddress: string | null | undefined,
+  prefixes: string[]
+): CustomerIpSuggestion | null {
+  const ip = String(ipAddress || "").trim();
+  if (!ip) return null;
+  for (const prefix of prefixes) {
+    if (!ip.startsWith(prefix)) continue;
+    const host = ip.slice(prefix.length);
+    if (!isValidLastOctet(host) || String(Number(host)) !== host) continue;
+    return {
+      ip,
+      prefix,
+      lastOctet: Number(host),
+      reusedFromCancelled: false,
+    };
+  }
+  return null;
 }
 
 function MoveApartmentForm({
@@ -201,15 +239,40 @@ function MoveApartmentForm({
     }
   }, [ipRules?.prefixes, ipPrefix]);
 
+  const previewIpResult = needsIp
+    ? validateIpForBuilding(building, ipPrefix, ipLastOctet)
+    : { ok: true as const, ip: "" };
+  const previewIp = previewIpResult.ok ? previewIpResult.ip : "";
+  const {
+    plan: ipSuggestPlan,
+    loading: ipSuggestLoading,
+    error: ipSuggestError,
+    freeIpChoices,
+    typedIpReserved,
+    typedIpTaken,
+    typedIpReleasable,
+  } = useCustomerIpSuggestions({
+    enabled: needsIp && Boolean(building?.id) && Boolean(ipPrefix),
+    buildingId: building?.id ?? customer.buildingId ?? null,
+    prefix: ipPrefix,
+    lastOctet: ipLastOctet,
+    previewIp: previewIp || null,
+    ownIp: customer.ipAddress,
+  });
+  const currentChoice = currentIpSuggestion(customer.ipAddress, ipRules?.prefixes || []);
+  const ipChoices =
+    currentChoice && !freeIpChoices.some((item) => item.ip === currentChoice.ip)
+      ? [currentChoice, ...freeIpChoices].slice(0, 20)
+      : freeIpChoices;
+
   useEffect(() => {
     if (!needsIp) {
       setIpLastOctet("");
       onSwitchIpChange("");
       return;
     }
-    const result = validateIpForBuilding(building, ipPrefix, ipLastOctet);
-    onSwitchIpChange(result.ok ? result.ip : "");
-  }, [needsIp, building, ipPrefix, ipLastOctet, onSwitchIpChange]);
+    onSwitchIpChange(previewIp);
+  }, [needsIp, previewIp, onSwitchIpChange]);
 
   const apartmentOk =
     Boolean(newApartment.trim()) &&
@@ -217,7 +280,8 @@ function MoveApartmentForm({
     newApartment.trim().toUpperCase() !==
       String(customer.apartmentNumber || "").toUpperCase();
 
-  const ipOk = !needsIp || Boolean(switchIpAddress);
+  const ipOk =
+    !needsIp || (Boolean(switchIpAddress) && !typedIpTaken && !typedIpReserved);
   const installOk = Boolean(installationDate && installationTime);
   const canSubmit = apartmentOk && ipOk && installOk && !checking && !loading;
 
@@ -268,6 +332,22 @@ function MoveApartmentForm({
           <Field.Label>
             IP address for new {isShopPremise(customer) ? "unit" : "apartment"}
           </Field.Label>
+          <Stack gap={2} mb={3}>
+            <FreeIpSelect
+              choices={ipChoices}
+              previewIp={previewIp}
+              currentIp={customer.ipAddress}
+              loading={ipSuggestLoading}
+              disabled={loading}
+              onSelect={(suggestion) => {
+                setIpPrefix(suggestion.prefix);
+                setIpLastOctet(String(suggestion.lastOctet));
+              }}
+            />
+            <Text fontSize="xs" color="fg.muted">
+              or enter the address manually
+            </Text>
+          </Stack>
           <Flex
             direction={{ base: "column", sm: "row" }}
             gap={3}
@@ -332,6 +412,34 @@ function MoveApartmentForm({
               />
             </Flex>
           </Flex>
+          {ipSuggestError ? (
+            <Text mt={2} fontSize="sm" color="fg.muted">
+              Free addresses could not be loaded.
+            </Text>
+          ) : ipSuggestPlan && ipSuggestPlan.suggestions.length === 0 ? (
+            <Text mt={2} fontSize="sm" color="red.500">
+              {ipSuggestPlan.message || "Every address on this building is already taken."}
+              {customer.ipAddress
+                ? ` ${customer.ipAddress} is already on this customer and can stay with the move.`
+                : ""}
+            </Text>
+          ) : previewIp && typedIpReserved ? (
+            <Text mt={2} fontSize="sm" color="red.500">
+              {previewIp} is reserved. Choose another address.
+            </Text>
+          ) : previewIp && typedIpTaken ? (
+            <Text mt={2} fontSize="sm" color="red.500">
+              {previewIp} is already used.
+            </Text>
+          ) : previewIp && typedIpReleasable ? (
+            <Text mt={2} fontSize="sm" color="orange.600">
+              {previewIp} belonged to a cancelled customer.
+            </Text>
+          ) : previewIpResult.ok === false && ipLastOctet.trim() ? (
+            <Text mt={2} fontSize="sm" color="red.500">
+              {previewIpResult.error}
+            </Text>
+          ) : null}
         </Field.Root>
       ) : null}
 
@@ -382,8 +490,6 @@ export function CustomerActionDialog({
   switchAssignmentMode,
   switchTechnicianId,
   cancelNotes,
-  cancelOnuCollectedAt,
-  cancelDstvDecoderCollectedAt,
   pauseStartDate,
   pauseDays,
   pauseReason,
@@ -414,19 +520,23 @@ export function CustomerActionDialog({
   onSwitchAssignmentModeChange,
   onSwitchTechnicianIdChange,
   onNotesChange,
-  onOnuCollectedAtChange,
-  onDstvDecoderCollectedAtChange,
+  onPrepareReinstate,
   onPauseStartDateChange,
   onPauseDaysChange,
   onPauseReasonChange,
   onPauseModeChange,
 }: Props) {
-  const needsDstvDecoder =
-    Boolean(customer?.hasDstv) && Boolean(customer?.dstvSerialRequired);
-  const cancelFormValid =
-    cancelNotes.trim().length > 0 &&
-    Boolean(cancelOnuCollectedAt) &&
-    (!needsDstvDecoder || Boolean(cancelDstvDecoderCollectedAt));
+  function validateCancelStep1(): boolean {
+    if (!cancelNotes.trim()) {
+      toaster.create({
+        title: "Reason for cancellation is required",
+        type: "error",
+      });
+      return false;
+    }
+    return true;
+  }
+
   const pauseBalance = resolvePauseBalance(customer);
   const pauseDayCount = Math.max(0, Math.floor(Number(pauseDays) || 0));
   const pauseEndDate =
@@ -446,11 +556,42 @@ export function CustomerActionDialog({
     ? addCalendarDays(customer?.tispDueDate || pauseEndDate || pauseStartDate, pauseDayCount)
     : null;
   const [cancelStep, setCancelStep] = useState<1 | 2>(1);
+  const [reinstateStep, setReinstateStep] = useState<1 | 2>(1);
+  const [reinstateBilling, setReinstateBilling] = useState<ReinstateBillingPreview | null>(null);
+  const [reinstateBillingError, setReinstateBillingError] = useState("");
+  const [reinstateBillingLoading, setReinstateBillingLoading] = useState(false);
   const [deleteStep, setDeleteStep] = useState<1 | 2>(1);
 
   useEffect(() => {
     setCancelStep(1);
+    setReinstateStep(1);
     setDeleteStep(1);
+  }, [actionType, customer?.id]);
+
+  useEffect(() => {
+    if (actionType !== "reinstate" || !customer?.id) return;
+    let cancelled = false;
+    setReinstateBilling(null);
+    setReinstateBillingError("");
+    setReinstateBillingLoading(true);
+    api
+      .previewReinstateCustomer(customer.id)
+      .then((res) => {
+        if (!cancelled) setReinstateBilling(res);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setReinstateBillingError(
+            err instanceof Error ? err.message : "Could not check Zoho Books"
+          );
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setReinstateBillingLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [actionType, customer?.id]);
 
   if (!actionType) return null;
@@ -478,6 +619,7 @@ export function CustomerActionDialog({
       ? "Cancel & release shop"
       : "Cancel & release apartment";
   }
+  if (actionType === "reinstate") title = "Reinstate customer";
   if (actionType === "deletePermanent") title = "Wipe local records";
   if (actionType === "history") {
     title = isShopPremise(customer)
@@ -492,6 +634,7 @@ export function CustomerActionDialog({
     <ModalShell
       open
       onClose={onClose}
+      draftScope={customer ? `${actionType}:${customer.id}` : actionType}
       maxW={
         actionType === "history"
           ? "56rem"
@@ -772,11 +915,6 @@ export function CustomerActionDialog({
         {actionType === "cancel" ? (
           cancelStep === 1 ? (
             <Stack gap={4}>
-              <Text fontSize="sm" color="fg.muted">
-                Ends the subscription, marks Zoho inactive, stops TISP access, and
-                frees this {isShopPremise(customer) ? "shop unit" : "apartment number"} for a new
-                occupant. Customer history is kept.
-              </Text>
               <Field.Root w="full" required>
                 <Field.Label>Reason for cancellation</Field.Label>
                 <Input
@@ -785,32 +923,17 @@ export function CustomerActionDialog({
                   placeholder="e.g. Moved out, switched provider…"
                 />
               </Field.Root>
-              <Field.Root w="full" required>
-                <Field.Label>ONU collected on</Field.Label>
-                <Input
-                  type="date"
-                  value={cancelOnuCollectedAt}
-                  onChange={(e) => onOnuCollectedAtChange(e.target.value)}
-                />
-              </Field.Root>
-              {needsDstvDecoder ? (
-                <Field.Root w="full" required>
-                  <Field.Label>DSTV decoder collected on</Field.Label>
-                  <Input
-                    type="date"
-                    value={cancelDstvDecoderCollectedAt}
-                    onChange={(e) => onDstvDecoderCollectedAtChange(e.target.value)}
-                  />
-                </Field.Root>
-              ) : null}
+              <CancelEquipmentNotice customer={customer} />
               <Flex justify="flex-end" gap={2}>
                 <Button variant="ghost" onClick={onClose}>
                   Keep subscription
                 </Button>
                 <Button
                   colorPalette="red"
-                  disabled={!cancelFormValid}
-                  onClick={() => setCancelStep(2)}
+                  onClick={() => {
+                    if (!validateCancelStep1()) return;
+                    setCancelStep(2);
+                  }}
                 >
                   Continue
                 </Button>
@@ -822,7 +945,8 @@ export function CustomerActionDialog({
                 Cancel <strong>{formatTitleCase(customer?.fullName)}</strong> (
                 {customer?.customerNumber})? The{" "}
                 {isShopPremise(customer) ? "shop unit" : "apartment number"} is released for
-                reuse. This cannot be undone from here.
+                reuse. Service stops now. Equipment stays for one month. A cancelled customer
+                can be reinstated later.
               </Text>
               <Flex justify="flex-end" gap={2}>
                 <Button variant="ghost" onClick={() => setCancelStep(1)}>
@@ -830,6 +954,85 @@ export function CustomerActionDialog({
                 </Button>
                 <Button colorPalette="red" loading={loading} onClick={onSubmit}>
                   Yes, cancel & release
+                </Button>
+              </Flex>
+            </Stack>
+          )
+        ) : null}
+
+        {actionType === "reinstate" ? (
+          reinstateStep === 1 ? (
+            <Stack gap={4}>
+              <Text fontSize="sm" color="fg.muted">
+                Zoho Books is checked before service is restored. An open invoice keeps its due
+                date. The collection reminder is closed and the equipment stays in the{" "}
+                {isShopPremise(customer) ? "shop" : "apartment"}.
+              </Text>
+              {reinstateBillingLoading ? (
+                <Text fontSize="sm">Checking Zoho Books…</Text>
+              ) : reinstateBillingError ? (
+                <Text fontSize="sm" color="fg.error">
+                  {reinstateBillingError}
+                </Text>
+              ) : reinstateBilling?.needsNewInvoice ? (
+                <Text fontSize="sm">
+                  No invoice was found in Zoho Books. Create an invoice and send it to reinstate
+                  service. Service will be due {formatDateOnly(reinstateBilling.dueDate)}.
+                </Text>
+              ) : (
+                <Text fontSize="sm">
+                  {reinstateBilling?.note}{" "}
+                  {reinstateBilling?.dueDate
+                    ? `Service due ${formatDateOnly(reinstateBilling.dueDate)}.`
+                    : ""}
+                </Text>
+              )}
+              <Flex justify="flex-end" gap={2}>
+                <Button variant="ghost" onClick={onClose}>
+                  Keep cancelled
+                </Button>
+                <Button
+                  colorPalette="blue"
+                  disabled={
+                    reinstateBillingLoading ||
+                    Boolean(reinstateBillingError) ||
+                    !reinstateBilling?.dueDate
+                  }
+                  onClick={() => {
+                    onPrepareReinstate(reinstateBilling?.needsNewInvoice === true);
+                    setReinstateStep(2);
+                  }}
+                >
+                  {reinstateBilling?.needsNewInvoice ? "Create invoice and send" : "Continue"}
+                </Button>
+              </Flex>
+            </Stack>
+          ) : (
+            <Stack gap={4}>
+              <Text fontSize="sm" color="fg.muted">
+                {reinstateBilling?.needsNewInvoice ? (
+                  <>
+                    Create a Zoho invoice for{" "}
+                    <strong>{formatTitleCase(customer?.fullName)}</strong> (
+                    {customer?.customerNumber}), email it, and reinstate service? Service due{" "}
+                    {formatDateOnly(reinstateBilling?.dueDate)}.
+                  </>
+                ) : (
+                  <>
+                    Reinstate <strong>{formatTitleCase(customer?.fullName)}</strong> (
+                    {customer?.customerNumber})? {reinstateBilling?.note} Service due{" "}
+                    {formatDateOnly(reinstateBilling?.dueDate)}.
+                  </>
+                )}
+              </Text>
+              <Flex justify="flex-end" gap={2}>
+                <Button variant="ghost" onClick={() => setReinstateStep(1)}>
+                  Go back
+                </Button>
+                <Button colorPalette="blue" loading={loading} onClick={onSubmit}>
+                  {reinstateBilling?.needsNewInvoice
+                    ? "Create, send, and reinstate"
+                    : "Yes, reinstate"}
                 </Button>
               </Flex>
             </Stack>

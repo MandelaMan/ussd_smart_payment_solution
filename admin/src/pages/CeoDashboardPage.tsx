@@ -394,8 +394,8 @@ export function CeoDashboardPage() {
               />
               <PulseFigure
                 label="Collection rate"
-                value={`${kpis.collectionRate}%`}
-                hint="Paid vs invoiced"
+                value={kpis.collectionRate == null ? "—" : `${kpis.collectionRate}%`}
+                hint="Paid portion of invoices raised this period"
               />
             </Grid>
           </Box>

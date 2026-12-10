@@ -5,14 +5,13 @@ import {
   Button,
   Flex,
   IconButton,
-  Input,
   Spinner,
   Stack,
   Text,
   Textarea,
 } from "@chakra-ui/react";
 import { FiArrowLeft, FiSend } from "react-icons/fi";
-import { useDebouncedValue } from "../../hooks/useDebouncedValue";
+import { DeferredSearchInput } from "../ui/DeferredSearchInput";
 import { useMobileViewport } from "../../hooks/useMobileViewport";
 import { useVisibilityRefresh } from "../../hooks/useVisibilityRefresh";
 import {
@@ -21,7 +20,7 @@ import {
   type Lead,
   type LeadMessage,
 } from "../../lib/api";
-import { canMutateCustomers } from "../../lib/rbac";
+import { canUseCommunication } from "../../lib/rbac";
 import { useAuth } from "../../lib/authContext";
 import { toaster } from "../ui/toaster";
 import { InboxListSkeleton } from "../PageSkeletons";
@@ -79,12 +78,11 @@ type Props = {
 
 export function CustomerWhatsAppChannel({ initialLeadId = null }: Props) {
   const { user } = useAuth();
-  const canMutate = canMutateCustomers(user);
+  const canMutate = canUseCommunication(user);
   const isMobile = useMobileViewport();
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [loading, setLoading] = useState(true);
-  const [searchInput, setSearchInput] = useState("");
-  const search = useDebouncedValue(searchInput);
+  const [search, setSearch] = useState("");
   const [selectedCustomerId, setSelectedCustomerId] = useState<number | null>(
     null
   );
@@ -147,7 +145,18 @@ export function CustomerWhatsAppChannel({ initialLeadId = null }: Props) {
     async (customer: Customer, opts?: { silent?: boolean }) => {
       setSelectedCustomerId(customer.id);
       setSelectedCustomer(customer);
-      setDraft("");
+      if (!opts?.silent) setDraft("");
+      if (!customer.phone) {
+        setLead(null);
+        setMessages([]);
+        if (!opts?.silent) {
+          toaster.create({
+            type: "error",
+            title: "Customer has no phone number",
+          });
+        }
+        return;
+      }
       if (!opts?.silent) setChatLoading(true);
       try {
         const res = await api.getWhatsAppLeadByPhone(customer.phone);
@@ -209,7 +218,7 @@ export function CustomerWhatsAppChannel({ initialLeadId = null }: Props) {
   }, [messages, selectedCustomerId]);
 
   async function sendReply() {
-    if (!canMutate || !selectedCustomer || !draft.trim()) return;
+    if (!canMutate || !selectedCustomer?.phone || !draft.trim()) return;
     setSending(true);
     try {
       const res = await api.sendCustomerWhatsAppMessage({
@@ -273,11 +282,11 @@ export function CustomerWhatsAppChannel({ initialLeadId = null }: Props) {
             <Text fontWeight="700" fontSize="md" color="brand.800" mb={2}>
               Customers
             </Text>
-            <Input
+            <DeferredSearchInput
               size="sm"
               placeholder="Search by name or phone…"
-              value={searchInput}
-              onChange={(e) => setSearchInput(e.target.value)}
+              value={search}
+              onChange={setSearch}
               borderRadius="md"
               bg={fieldControlStyles.bg}
               boxShadow={fieldControlStyles.boxShadow}

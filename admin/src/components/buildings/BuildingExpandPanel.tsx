@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import {
+  Badge,
   Box,
   Button,
   Field,
@@ -13,11 +14,11 @@ import {
 import { FiEdit2, FiHome, FiPlus, FiTrash2 } from "react-icons/fi";
 import {
   api,
+  formatCurrency,
   formatDate,
   type Building,
   type BuildingOlt,
 } from "../../lib/api";
-import { ipRulesHint } from "../../lib/buildingIpRules";
 import { formatTitleCase } from "../../lib/formatText";
 import { toaster } from "../ui/toaster";
 import {
@@ -175,13 +176,41 @@ export function BuildingExpandPanel({
           value={building.dstvSetup === "headend_coax" ? "Headend coax" : "Decoder"}
         />
         <DetailCard
+          label="DSTV partner amount"
+          value={formatCurrency(
+            building.dstvPartnerAmount != null && building.dstvPartnerAmount > 0
+              ? building.dstvPartnerAmount
+              : 3370
+          )}
+        />
+        <DetailCard
           label="Assigned IP prefixes"
+          span={{ base: "1 / -1", md: "span 2" }}
           value={
-            building.ipSetup === "PPOE"
-              ? "Not applicable (PPOE)"
-              : building.ipPrefixes?.length
-                ? ipRulesHint(building)
-                : "None assigned"
+            building.ipSetup === "PPOE" ? (
+              "Not applicable (PPOE)"
+            ) : building.ipPrefixes?.length ? (
+              <Flex gap={1.5} flexWrap="wrap" pt={0.5}>
+                {building.ipPrefixes.map((prefix) => {
+                  const display = prefix.endsWith(".") ? `${prefix}x` : `${prefix}.x`;
+                  return (
+                    <Badge
+                      key={prefix}
+                      colorPalette="blue"
+                      variant="subtle"
+                      fontFamily="mono"
+                      fontSize="xs"
+                      px={2}
+                      py={0.5}
+                    >
+                      {display}
+                    </Badge>
+                  );
+                })}
+              </Flex>
+            ) : (
+              "None assigned"
+            )
           }
         />
         <DetailCard

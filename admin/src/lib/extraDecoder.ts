@@ -24,3 +24,27 @@ export function decoderSignupFee(
   const fee = Number.isFinite(unit) && unit > 0 ? unit : 2900;
   return decodersOwnedCount(extraCount) * fee;
 }
+
+/** Keep one serial slot per extra decoder, preserving values already entered. */
+export function resizeExtraDecoderSerials(
+  serials: readonly string[],
+  extraCount: unknown
+): string[] {
+  const count = normalizeExtraDecoderCount(extraCount);
+  const next = serials.slice(0, count).map((serial) => String(serial || ""));
+  while (next.length < count) next.push("");
+  return next;
+}
+
+/** Included decoder first, then each extra. Empty slots stay so they can be filled in. */
+export function decoderSerialSlots(
+  primary: string | null | undefined,
+  extras: readonly string[] | null | undefined,
+  extraCount: unknown
+): string[] {
+  const list = [
+    String(primary || "").trim(),
+    ...(extras || []).map((serial) => String(serial || "").trim()),
+  ];
+  return Array.from({ length: decodersOwnedCount(extraCount) }, (_, index) => list[index] || "");
+}

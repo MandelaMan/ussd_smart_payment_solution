@@ -17,6 +17,7 @@ import { api, type Pop } from "../../lib/api";
 import { toaster } from "../ui/toaster";
 import { SelectField } from "../ui/SelectField";
 import { AppDialog } from "../ui/AppDialog";
+import { PopCamCardsPanel } from "./PopCamCardsPanel";
 
 type Props = {
   open: boolean;
@@ -137,11 +138,6 @@ export function PopManageDialog({ open, onOpenChange, onChanged }: Props) {
         <Dialog.Title>Manage POPs</Dialog.Title>
       </Dialog.Header>
       <Dialog.Body overflowY="auto" flex="1" minH={0} maxH="min(75vh, 720px)">
-        <Text fontSize="sm" color="fg.muted" mb={4}>
-          C2B/B2B codes, IP setup, DSTV setup, and the IP prefix pool live on the POP.
-          Buildings under a POP get an address and assigned prefixes from that pool.
-        </Text>
-
         <Flex justify="space-between" align="center" mb={3}>
           <Heading size="sm">POPs</Heading>
           {!showForm ? (
@@ -220,9 +216,6 @@ export function PopManageDialog({ open, onOpenChange, onChanged }: Props) {
                 <Box gridColumn={{ md: "span 2" }}>
                   <Field.Root>
                     <Field.Label>IP prefix pool</Field.Label>
-                    <Text fontSize="xs" color="fg.muted" mb={2}>
-                      Buildings under this POP can only be assigned prefixes from this pool.
-                    </Text>
                     <Flex gap={2} mb={2}>
                       <Input
                         value={prefixInput}
@@ -287,6 +280,9 @@ export function PopManageDialog({ open, onOpenChange, onChanged }: Props) {
                 Cancel
               </Button>
             </Flex>
+            {editing ? (
+              <PopCamCardsPanel popId={editing.id} popName={editing.name} />
+            ) : null}
           </Box>
         ) : null}
 

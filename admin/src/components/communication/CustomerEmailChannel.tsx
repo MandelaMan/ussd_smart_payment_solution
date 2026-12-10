@@ -12,15 +12,26 @@ import {
 import {
   FiArrowLeft,
   FiExternalLink,
+  FiFileText,
   FiPaperclip,
   FiRefreshCw,
   FiSend,
+  FiUsers,
   FiX,
 } from "react-icons/fi";
-import { useDebouncedValue } from "../../hooks/useDebouncedValue";
+import { DeferredSearchInput } from "../ui/DeferredSearchInput";
 import { useMobileViewport } from "../../hooks/useMobileViewport";
-import { api, type Customer, type CustomerEmailMessage } from "../../lib/api";
-import { canMutateCustomers } from "../../lib/rbac";
+import {
+  api,
+  type Customer,
+  type CustomerEmailMessage,
+  type EmailTemplate,
+  type PackageCategory,
+  type Pop,
+} from "../../lib/api";
+import { SelectField } from "../ui/SelectField";
+import { RowCheckbox } from "../ui/RowCheckbox";
+import { canUseCommunication } from "../../lib/rbac";
 import { useAuth } from "../../lib/authContext";
 import { toaster } from "../ui/toaster";
 import { InboxListSkeleton } from "../PageSkeletons";
@@ -32,6 +43,10 @@ import {
   sanitizeEmailHtml,
 } from "../ui/RichTextEditor";
 import { EmailMessageBubble } from "./EmailMessageBubble";
+import { CcEmailInput } from "./CcEmailInput";
+import { TemplatePickerDialog } from "./TemplatePickerDialog";
+import { LockedEmailFooter } from "./LockedEmailFooter";
+import { ensureEmailFooter, stripEmailFooter } from "../../lib/emailFooter";
 
 type PendingAttachment = {
   fileName: string;
@@ -52,33 +67,11 @@ function customerName(customer: Customer): string {
   );
 }
 
-/** First letter capital, rest lowercase — e.g. ABDELRAHMAN → Abdelrahman */
-function formatGreetingName(value: string | null | undefined): string {
-  const raw = String(value || "").trim();
-  if (!raw) return "";
-  const first = raw.split(/\s+/)[0] || raw;
-  return first.charAt(0).toUpperCase() + first.slice(1).toLowerCase();
-}
-
-function defaultEmailSubject(customer: Customer): string {
-  const name =
-    formatGreetingName(customer.firstName) ||
-    formatGreetingName(customerName(customer)) ||
-    "Customer";
-  return `Dear ${name}`;
-}
-
 function initials(name: string): string {
   const parts = name.trim().split(/\s+/).filter(Boolean);
   if (!parts.length) return "?";
   if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
   return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
-}
-
-function replySubject(previous: string | undefined, fallback: string): string {
-  const base = (previous || fallback || "").trim();
-  if (!base) return "";
-  return /^re:\s*/i.test(base) ? base : `Re: ${base}`;
 }
 
 function fileToBase64(file: File): Promise<PendingAttachment> {
@@ -99,6 +92,19 @@ function fileToBase64(file: File): Promise<PendingAttachment> {
   });
 }
 
+const FREQUENCY_OPTIONS = [
+  { value: "", label: "All frequencies" },
+  { value: "monthly", label: "Monthly" },
+  { value: "quarterly", label: "Quarterly" },
+  { value: "yearly", label: "Yearly" },
+  { value: "custom", label: "Custom" },
+];
+
+function hasReachableEmail(customer: Customer): boolean {
+  if (String(customer.email || "").includes("@")) return true;
+  return customer.customerType === "B2B" && String(customer.agencyEmail || "").includes("@");
+}
+
 function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`;
@@ -107,14 +113,15 @@ function formatBytes(n: number): string {
 
 export function CustomerEmailChannel() {
   const { user } = useAuth();
-  const canMutate = canMutateCustomers(user);
+  const canMutate = canUseCommunication(user);
   const isMobile = useMobileViewport();
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [loading, setLoading] = useState(true);
-  const [searchInput, setSearchInput] = useState("");
-  const search = useDebouncedValue(searchInput);
+  const [search, setSearch] = useState("");
   const [selected, setSelected] = useState<Customer | null>(null);
   const [to, setTo] = useState("");
+  const [cc, setCc] = useState<string[]>([]);
+  const [suggestedCc, setSuggestedCc] = useState<string[]>([]);
   const [subject, setSubject] = useState("");
   const [body, setBody] = useState("");
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
@@ -128,8 +135,35 @@ export function CustomerEmailChannel() {
   const [threadLoading, setThreadLoading] = useState(false);
   const [emailOnly, setEmailOnly] = useState(false);
   const [poppedOut, setPoppedOut] = useState(false);
+  const [popId, setPopId] = useState("");
+  const [categoryId, setCategoryId] = useState("");
+  const [paymentFrequency, setPaymentFrequency] = useState("");
+  const [pops, setPops] = useState<Pop[]>([]);
+  const [categories, setCategories] = useState<PackageCategory[]>([]);
+  const [templates, setTemplates] = useState<EmailTemplate[]>([]);
+  const [templateId, setTemplateId] = useState("");
+  const [templatePickerOpen, setTemplatePickerOpen] = useState(false);
+  const [templatesLoading, setTemplatesLoading] = useState(false);
+  const [totalMatches, setTotalMatches] = useState(0);
+  const [bulkSelected, setBulkSelected] = useState<Map<number, Customer>>(new Map());
+  const [bulkComposing, setBulkComposing] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const threadEndRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    void api
+      .listPops({})
+      .then((res) => setPops(res.pops || res.data || []))
+      .catch(() => setPops([]));
+    void api
+      .getPackageCatalog()
+      .then((res) => setCategories(res.categories || []))
+      .catch(() => setCategories([]));
+    void api
+      .listEmailTemplates()
+      .then((res) => setTemplates(res.templates))
+      .catch(() => setTemplates([]));
+  }, []);
 
   const loadCustomers = useCallback(async () => {
     setLoading(true);
@@ -142,7 +176,11 @@ export function CustomerEmailChannel() {
         status: "active",
       };
       if (search.trim()) params.search = search.trim();
+      if (popId) params.popId = popId;
+      if (categoryId) params.categoryId = categoryId;
+      if (paymentFrequency) params.paymentFrequency = paymentFrequency;
       const res = await api.listCustomers(params);
+      setTotalMatches(res.pagination?.total ?? 0);
       const rows = Array.isArray(res.data) ? res.data : [];
       let sorted = [...rows].sort((a, b) =>
         customerName(a).localeCompare(customerName(b), undefined, {
@@ -161,7 +199,7 @@ export function CustomerEmailChannel() {
     } finally {
       setLoading(false);
     }
-  }, [search, emailOnly]);
+  }, [search, emailOnly, popId, categoryId, paymentFrequency]);
 
   useEffect(() => {
     void loadCustomers();
@@ -174,6 +212,7 @@ export function CustomerEmailChannel() {
         setMailConfigured(s.email.configured);
         if (s.email.fromAddress) setMailboxLabel(s.email.fromAddress);
         if (s.email.fromName) setMailboxName(s.email.fromName);
+        setSuggestedCc(s.email.suggestedCcEmails || []);
       })
       .catch(() => setMailConfigured(false));
   }, []);
@@ -189,14 +228,6 @@ export function CustomerEmailChannel() {
         setMessages(res.messages);
         if (res.mailbox?.fromAddress) setMailboxLabel(res.mailbox.fromAddress);
         if (res.mailbox?.fromName) setMailboxName(res.mailbox.fromName);
-        const last = res.messages[res.messages.length - 1];
-        if (last?.subject) {
-          setSubject((prev) =>
-            prev.trim()
-              ? prev
-              : replySubject(last.subject, defaultEmailSubject(customer))
-          );
-        }
       } catch (e) {
         toaster.create({
           type: "error",
@@ -215,12 +246,140 @@ export function CustomerEmailChannel() {
   }, [messages, selected?.id]);
 
   function pickCustomer(customer: Customer) {
+    setBulkSelected(new Map());
+    setBulkComposing(false);
     setSelected(customer);
     setTo(customer.email || "");
+    setCc([]);
     setAttachments([]);
     setBody("");
-    setSubject(defaultEmailSubject(customer));
+    setSubject("");
+    setTemplateId("");
     void loadConversation(customer);
+  }
+
+  function applyTemplate(template: EmailTemplate) {
+    setTemplateId(String(template.id));
+    setSubject(template.subject);
+    setBody(stripEmailFooter(template.bodyHtml));
+  }
+
+  function openTemplatePicker() {
+    setTemplatePickerOpen(true);
+    setTemplatesLoading(true);
+    void api
+      .listEmailTemplates()
+      .then((res) => setTemplates(res.templates))
+      .catch(() => undefined)
+      .finally(() => setTemplatesLoading(false));
+  }
+
+  const templateButton = canMutate ? (
+    <Button
+      size="xs"
+      variant="ghost"
+      colorPalette="brand"
+      px={1}
+      onClick={openTemplatePicker}
+      disabled={sending}
+    >
+      <FiFileText />
+      Use a template
+    </Button>
+  ) : null;
+
+  function leaveConversationForBulk() {
+    if (!selected) return;
+    setSelected(null);
+    setMessages([]);
+    setPoppedOut(false);
+  }
+
+  function toggleBulk(customer: Customer) {
+    leaveConversationForBulk();
+    setBulkSelected((prev) => {
+      const next = new Map(prev);
+      if (next.has(customer.id)) next.delete(customer.id);
+      else next.set(customer.id, customer);
+      return next;
+    });
+  }
+
+  const selectableCustomers = customers.filter(hasReachableEmail);
+  const bulkVisibleCount = selectableCustomers.filter((c) => bulkSelected.has(c.id)).length;
+  const allVisibleBulkSelected =
+    selectableCustomers.length > 0 && bulkVisibleCount === selectableCustomers.length;
+
+  function toggleBulkAll() {
+    leaveConversationForBulk();
+    setBulkSelected((prev) => {
+      const next = new Map(prev);
+      for (const c of selectableCustomers) {
+        if (allVisibleBulkSelected) next.delete(c.id);
+        else next.set(c.id, c);
+      }
+      return next;
+    });
+  }
+
+  function clearBulk() {
+    setBulkSelected(new Map());
+    setBulkComposing(false);
+  }
+
+  async function sendBulkEmail() {
+    if (!canMutate || !bulkSelected.size) return;
+    const count = bulkSelected.size;
+    if (!window.confirm(`Send this email to ${count} customer${count === 1 ? "" : "s"}?`)) {
+      return;
+    }
+    setSending(true);
+    try {
+      const html = isRichTextEmpty(body)
+        ? "<p>Please see the attached document(s).</p>"
+        : sanitizeEmailHtml(body);
+      const res = await api.sendBulkTemplateEmail({
+        customerIds: [...bulkSelected.keys()],
+        templateId: templateId ? Number(templateId) : undefined,
+        subject: subject.trim(),
+        body: templateId ? ensureEmailFooter(html) : html,
+        cc: cc.length ? cc : undefined,
+        attachments: attachments.map(({ fileName, contentType, contentBase64 }) => ({
+          fileName,
+          contentType,
+          contentBase64,
+        })),
+      });
+      if (res.failed === 0) {
+        toaster.create({
+          type: "success",
+          title: `Email sent to ${res.sent} customer${res.sent === 1 ? "" : "s"}`,
+        });
+        clearBulk();
+        setBody("");
+        setSubject("");
+        setAttachments([]);
+        setTemplateId("");
+      } else {
+        toaster.create({
+          type: res.sent > 0 ? "warning" : "error",
+          title: `Sent ${res.sent}, failed ${res.failed}`,
+          description: res.results.find((r) => !r.ok)?.error,
+        });
+        setBulkSelected((prev) => {
+          const next = new Map(prev);
+          for (const r of res.results) if (r.ok) next.delete(r.customerId);
+          return next;
+        });
+      }
+    } catch (e) {
+      toaster.create({
+        type: "error",
+        title: e instanceof Error ? e.message : "Failed to send emails",
+      });
+    } finally {
+      setSending(false);
+    }
   }
 
   function clearSelection() {
@@ -276,8 +435,10 @@ export function CustomerEmailChannel() {
       const res = await api.sendCustomerEmail({
         customerId: selected.id,
         subject: subject.trim(),
-        body: html,
+        body: templateId ? ensureEmailFooter(html) : html,
+        templateId: templateId ? Number(templateId) : undefined,
         to: to.trim() || undefined,
+        cc: cc.length ? cc : undefined,
         attachments: attachments.map(
           ({ fileName, contentType, contentBase64 }) => ({
             fileName,
@@ -288,6 +449,7 @@ export function CustomerEmailChannel() {
       });
       toaster.create({ type: "success", title: "Email sent" });
       setBody("");
+      setTemplateId("");
       setAttachments([]);
       if (res.message) {
         setMessages((prev) => [...prev, res.message as CustomerEmailMessage]);
@@ -309,13 +471,20 @@ export function CustomerEmailChannel() {
     Boolean(to.trim()) &&
     (!isRichTextEmpty(body) || attachments.length > 0);
 
-  const showList = !isMobile || !selected;
-  const showThread = !isMobile || Boolean(selected);
+  const bulkMode = bulkSelected.size > 0;
+  const canSendBulk =
+    Boolean(subject.trim()) && (!isRichTextEmpty(body) || attachments.length > 0);
+  const showList = !isMobile || (!selected && !bulkComposing);
+  const showThread = !isMobile || Boolean(selected) || bulkComposing;
   const selectedName = selected ? customerName(selected) : "";
 
   useEffect(() => {
     if (isMobile) setPoppedOut(false);
   }, [isMobile]);
+
+  useEffect(() => {
+    if (!bulkSelected.size) setBulkComposing(false);
+  }, [bulkSelected]);
 
   return (
     <Flex
@@ -331,6 +500,14 @@ export function CustomerEmailChannel() {
       direction={{ base: "column", lg: "row" }}
       position="relative"
     >
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        hidden
+        accept=".pdf,.doc,.docx,.xls,.xlsx,.png,.jpg,.jpeg,.gif,.txt,.csv,.zip"
+        onChange={(e) => void onPickFiles(e.target.files)}
+      />
       {showList ? (
         <Flex
           direction="column"
@@ -352,11 +529,11 @@ export function CustomerEmailChannel() {
                 {mailboxName}
               </Badge>
             </Flex>
-            <Input
+            <DeferredSearchInput
               size="sm"
               placeholder="Search customers…"
-              value={searchInput}
-              onChange={(e) => setSearchInput(e.target.value)}
+              value={search}
+              onChange={setSearch}
               borderRadius="md"
               bg={fieldControlStyles.bg}
               boxShadow={fieldControlStyles.boxShadow}
@@ -375,6 +552,93 @@ export function CustomerEmailChannel() {
                 {mailboxLabel}
               </Text>
             </Flex>
+            <Flex direction="column" gap={2} mt={2}>
+              <SelectField
+                size="sm"
+                fieldProps={{
+                  value: popId,
+                  onChange: (e) => setPopId(e.target.value),
+                  "aria-label": "Filter by POP",
+                }}
+              >
+                <option value="">All POPs</option>
+                {pops.map((pop) => (
+                  <option key={pop.id} value={String(pop.id)}>
+                    {pop.name}
+                  </option>
+                ))}
+              </SelectField>
+              <Flex gap={2}>
+                <SelectField
+                  size="sm"
+                  flex="1"
+                  minW={0}
+                  fieldProps={{
+                    value: categoryId,
+                    onChange: (e) => setCategoryId(e.target.value),
+                    "aria-label": "Filter by package category",
+                  }}
+                >
+                  <option value="">All categories</option>
+                  {categories.map((cat) => (
+                    <option key={cat.id} value={String(cat.id)}>
+                      {cat.name}
+                    </option>
+                  ))}
+                </SelectField>
+                <SelectField
+                  size="sm"
+                  flex="1"
+                  minW={0}
+                  fieldProps={{
+                    value: paymentFrequency,
+                    onChange: (e) => setPaymentFrequency(e.target.value),
+                    "aria-label": "Filter by billing frequency",
+                  }}
+                >
+                  {FREQUENCY_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </SelectField>
+              </Flex>
+            </Flex>
+            {canMutate ? (
+              <Flex align="center" justify="space-between" gap={2} mt={2}>
+                <Flex align="center" gap={2} minW={0}>
+                  <RowCheckbox
+                    checked={allVisibleBulkSelected}
+                    indeterminate={bulkVisibleCount > 0 && !allVisibleBulkSelected}
+                    disabled={selectableCustomers.length === 0}
+                    onChange={toggleBulkAll}
+                    aria-label="Select all customers with email"
+                  />
+                  <Text fontSize="xs" color="fg.muted" lineClamp={1}>
+                    {bulkMode
+                      ? `${bulkSelected.size} selected`
+                      : `Select all · ${totalMatches > customers.length ? `${customers.length} of ${totalMatches}` : customers.length} shown`}
+                  </Text>
+                </Flex>
+                {bulkMode ? (
+                  <Flex gap={1} flexShrink={0}>
+                    {isMobile ? (
+                      <Button
+                        size="xs"
+                        colorPalette="brand"
+                        onClick={() => setBulkComposing(true)}
+                      >
+                        <FiUsers />
+                        Compose
+                      </Button>
+                    ) : null}
+                    <Button size="xs" variant="ghost" onClick={clearBulk}>
+                      Clear
+                    </Button>
+                  </Flex>
+                ) : null}
+              </Flex>
+            ) : null}
           </Box>
           <Box flex="1" overflowY="auto" minH={0} WebkitOverflowScrolling="touch">
             {loading ? (
@@ -385,13 +649,22 @@ export function CustomerEmailChannel() {
               </Text>
             ) : (
               customers.map((customer) => {
-                const active = customer.id === selected?.id;
+                const checked = bulkSelected.has(customer.id);
+                const active = customer.id === selected?.id || checked;
                 const name = customerName(customer);
                 const missingEmail = !String(customer.email || "").trim();
                 return (
                   <Flex
                     key={customer.id}
-                    as="button"
+                    role="button"
+                    tabIndex={0}
+                    cursor="pointer"
+                    onKeyDown={(e) => {
+                      if (e.key !== "Enter" && e.key !== " ") return;
+                      e.preventDefault();
+                      if (bulkMode) toggleBulk(customer);
+                      else pickCustomer(customer);
+                    }}
                     w="full"
                     textAlign="left"
                     px={3}
@@ -404,8 +677,16 @@ export function CustomerEmailChannel() {
                     borderLeftWidth="3px"
                     borderLeftColor={active ? "brand.600" : "transparent"}
                     _hover={{ bg: active ? "brand.50" : "bg.muted" }}
-                    onClick={() => pickCustomer(customer)}
+                    onClick={() => (bulkMode ? toggleBulk(customer) : pickCustomer(customer))}
                   >
+                    {canMutate ? (
+                      <RowCheckbox
+                        checked={checked}
+                        disabled={!hasReachableEmail(customer)}
+                        onChange={() => toggleBulk(customer)}
+                        aria-label={`Select ${name}`}
+                      />
+                    ) : null}
                     <Flex
                       w="36px"
                       h="36px"
@@ -444,7 +725,171 @@ export function CustomerEmailChannel() {
 
       {showThread ? (
         <Flex direction="column" flex="1" minW={0} minH={0}>
-          {!selected ? (
+          {bulkMode && (!isMobile || bulkComposing) ? (
+            <>
+              <Flex
+                px={3}
+                py={2.5}
+                borderBottomWidth="1px"
+                borderColor="border"
+                align="center"
+                gap={2}
+                minH="56px"
+                flexShrink={0}
+              >
+                {isMobile ? (
+                  <IconButton
+                    aria-label="Back to list"
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => setBulkComposing(false)}
+                  >
+                    <FiArrowLeft />
+                  </IconButton>
+                ) : null}
+                <Box flex="1" minW={0}>
+                  <Text fontWeight="700" fontSize="sm" lineClamp={1}>
+                    Email {bulkSelected.size} customer{bulkSelected.size === 1 ? "" : "s"}
+                  </Text>
+                  <Text fontSize="xs" color="fg.muted" lineClamp={1}>
+                    Each customer receives their own copy · via {mailboxLabel}
+                  </Text>
+                </Box>
+                <Button size="xs" variant="ghost" onClick={clearBulk}>
+                  Cancel
+                </Button>
+              </Flex>
+              <Box flex="1" overflowY="auto" px={3} py={3} minH={0}>
+                <Flex gap={1.5} flexWrap="wrap" mb={3}>
+                  {[...bulkSelected.values()].map((c) => (
+                    <Flex
+                      key={c.id}
+                      align="center"
+                      gap={1}
+                      bg="brand.50"
+                      borderRadius="md"
+                      px={2}
+                      py={0.5}
+                      fontSize="xs"
+                    >
+                      <Text lineClamp={1} maxW="180px">
+                        {customerName(c)}
+                      </Text>
+                      <IconButton
+                        aria-label={`Remove ${customerName(c)}`}
+                        size="2xs"
+                        variant="ghost"
+                        onClick={() => toggleBulk(c)}
+                      >
+                        <FiX />
+                      </IconButton>
+                    </Flex>
+                  ))}
+                </Flex>
+                <Flex direction="column" gap={2}>
+                  <CcEmailInput
+                    value={cc}
+                    onChange={setCc}
+                    suggestions={suggestedCc}
+                    disabled={!canMutate}
+                    placeholder="Cc (optional)"
+                  />
+                  <Input
+                    size="sm"
+                    value={subject}
+                    onChange={(e) => setSubject(e.target.value)}
+                    placeholder="Subject"
+                    borderRadius="md"
+                    px={3}
+                    h="40px"
+                    bg={fieldControlStyles.bg}
+                    boxShadow={fieldControlStyles.boxShadow}
+                  />
+                  <Box>{templateButton}</Box>
+                  <RichTextEditor
+                    value={body}
+                    onChange={(value) =>
+                      setBody(templateId ? stripEmailFooter(value) : value)
+                    }
+                    disabled={!canMutate}
+                    placeholder="Write a message or use a template"
+                    minH="200px"
+                  />
+                  {templateId ? <LockedEmailFooter /> : null}
+                  <Text fontSize="2xs" color="fg.muted">
+                    Personalise with {"{{firstName}}"}, {"{{customerNumber}}"},{" "}
+                    {"{{packageName}}"}, {"{{popName}}"}
+                  </Text>
+                  {attachments.length > 0 ? (
+                    <Flex gap={1.5} flexWrap="wrap">
+                      {attachments.map((file) => (
+                        <Flex
+                          key={`${file.fileName}-${file.size}`}
+                          align="center"
+                          gap={1}
+                          bg="bg.muted"
+                          borderRadius="md"
+                          px={2}
+                          py={1}
+                          fontSize="xs"
+                        >
+                          <FiPaperclip />
+                          <Text lineClamp={1} maxW="140px">
+                            {file.fileName}
+                          </Text>
+                          <Text color="fg.muted">{formatBytes(file.size)}</Text>
+                          <IconButton
+                            aria-label="Remove attachment"
+                            size="2xs"
+                            variant="ghost"
+                            onClick={() =>
+                              setAttachments((prev) => prev.filter((a) => a !== file))
+                            }
+                          >
+                            <FiX />
+                          </IconButton>
+                        </Flex>
+                      ))}
+                    </Flex>
+                  ) : null}
+                </Flex>
+              </Box>
+              <Flex
+                px={3}
+                py={2.5}
+                borderTopWidth="1px"
+                borderColor="border"
+                gap={2}
+                align="center"
+                flexShrink={0}
+              >
+                <IconButton
+                  aria-label="Attach file"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={sending}
+                >
+                  <FiPaperclip />
+                </IconButton>
+                <Button
+                  size="sm"
+                  colorPalette="brand"
+                  loading={sending}
+                  disabled={!canSendBulk || bulkSelected.size > 500}
+                  onClick={() => void sendBulkEmail()}
+                >
+                  <FiSend />
+                  Send to {bulkSelected.size}
+                </Button>
+                {bulkSelected.size > 500 ? (
+                  <Text fontSize="xs" color="red.600">
+                    Max 500 per send
+                  </Text>
+                ) : null}
+              </Flex>
+            </>
+          ) : !selected ? (
             <Flex flex="1" align="center" justify="center" p={6} direction="column" gap={2}>
               <Text fontWeight="600" color="fg.muted">
                 Select a customer
@@ -501,26 +946,28 @@ export function CustomerEmailChannel() {
                     </Text>
                   </Text>
                 </Box>
-                {messages.length > 0 && !poppedOut && !isMobile ? (
+                <Flex align="center" gap={1} flexShrink={0}>
+                  {messages.length > 0 && !poppedOut && !isMobile ? (
+                    <IconButton
+                      aria-label="Pop out conversation"
+                      title="Pop out conversation"
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => setPoppedOut(true)}
+                    >
+                      <FiExternalLink />
+                    </IconButton>
+                  ) : null}
                   <IconButton
-                    aria-label="Pop out conversation"
-                    title="Pop out conversation"
+                    aria-label="Refresh conversation"
                     size="sm"
                     variant="ghost"
-                    onClick={() => setPoppedOut(true)}
+                    loading={threadLoading}
+                    onClick={() => void loadConversation(selected, to || undefined)}
                   >
-                    <FiExternalLink />
+                    <FiRefreshCw />
                   </IconButton>
-                ) : null}
-                <IconButton
-                  aria-label="Refresh conversation"
-                  size="sm"
-                  variant="ghost"
-                  loading={threadLoading}
-                  onClick={() => void loadConversation(selected, to || undefined)}
-                >
-                  <FiRefreshCw />
-                </IconButton>
+                </Flex>
               </Flex>
 
               {mailConfigured === false ? (
@@ -608,7 +1055,10 @@ export function CustomerEmailChannel() {
                 bg="bg.panel"
                 px={3}
                 py={2.5}
-                flexShrink={0}
+                flexShrink={1}
+                minH={0}
+                maxH="68%"
+                overflowY="auto"
               >
                 <Flex direction="column" gap={2} mb={2}>
                   <Flex
@@ -651,6 +1101,29 @@ export function CustomerEmailChannel() {
                       flexShrink={0}
                       whiteSpace="nowrap"
                     >
+                      Cc
+                    </Text>
+                    <CcEmailInput
+                      value={cc}
+                      onChange={setCc}
+                      suggestions={suggestedCc}
+                      exclude={[to]}
+                      disabled={!canMutate}
+                    />
+                  </Flex>
+                  <Flex
+                    align={{ base: "stretch", sm: "center" }}
+                    gap={{ base: 1, sm: 3 }}
+                    direction={{ base: "column", sm: "row" }}
+                  >
+                    <Text
+                      fontSize="sm"
+                      fontWeight="600"
+                      color="fg.muted"
+                      w={{ base: "auto", sm: "72px" }}
+                      flexShrink={0}
+                      whiteSpace="nowrap"
+                    >
                       Subject
                     </Text>
                     <Input
@@ -677,13 +1150,17 @@ export function CustomerEmailChannel() {
                     }
                   }}
                 >
+                  <Box mb={1}>{templateButton}</Box>
                   <RichTextEditor
                     value={body}
-                    onChange={setBody}
+                    onChange={(value) =>
+                      setBody(templateId ? stripEmailFooter(value) : value)
+                    }
                     disabled={!canMutate}
-                    placeholder="Write your reply…"
+                    placeholder="Write a message or use a template"
                     minH={isMobile ? "88px" : "110px"}
                   />
+                  {templateId ? <LockedEmailFooter /> : null}
                 </Box>
 
                 {attachments.length > 0 ? (
@@ -718,15 +1195,6 @@ export function CustomerEmailChannel() {
                     ))}
                   </Flex>
                 ) : null}
-
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  multiple
-                  hidden
-                  accept=".pdf,.doc,.docx,.xls,.xlsx,.png,.jpg,.jpeg,.gif,.txt,.csv,.zip"
-                  onChange={(e) => void onPickFiles(e.target.files)}
-                />
 
                 {canMutate ? (
                   <Flex gap={2} align="center" justify="space-between">
@@ -771,23 +1239,21 @@ export function CustomerEmailChannel() {
       <ModalShell
         open={Boolean(poppedOut && selected)}
         onClose={() => setPoppedOut(false)}
-        maxW="72rem"
+        maxW="76rem"
         closeOnBackdropClick={false}
+        showCloseButton={false}
+        fill
       >
-        <Flex
-          direction="column"
-          h={{ base: "100%", sm: "min(820px, calc(100dvh - 4rem))" }}
-          minH={0}
-          overflow="hidden"
-        >
+        <Flex direction="column" flex="1" minH={0} h="100%" overflow="hidden">
           <Flex
             px={4}
-            py={3}
+            py={2.5}
             borderBottomWidth="1px"
             borderColor="border"
             align="center"
             gap={2}
             flexShrink={0}
+            minH="56px"
           >
             <Flex
               w="40px"
@@ -811,17 +1277,34 @@ export function CustomerEmailChannel() {
                 {to || "Add customer email"} · via {mailboxLabel}
               </Text>
             </Box>
-            <IconButton
-              aria-label="Refresh conversation"
-              size="sm"
-              variant="ghost"
-              loading={threadLoading}
-              onClick={() =>
-                selected && void loadConversation(selected, to || undefined)
-              }
-            >
-              <FiRefreshCw />
-            </IconButton>
+            <Flex align="center" gap={2} flexShrink={0}>
+              <IconButton
+                aria-label="Refresh conversation"
+                size="sm"
+                variant="ghost"
+                loading={threadLoading}
+                onClick={() =>
+                  selected && void loadConversation(selected, to || undefined)
+                }
+              >
+                <FiRefreshCw />
+              </IconButton>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => setPoppedOut(false)}
+              >
+                Dock back
+              </Button>
+              <IconButton
+                aria-label="Close"
+                size="sm"
+                variant="ghost"
+                onClick={() => setPoppedOut(false)}
+              >
+                <FiX />
+              </IconButton>
+            </Flex>
           </Flex>
 
           <Box flex="1" overflowY="auto" px={4} py={3} bg="bg.muted" minH={0}>
@@ -836,6 +1319,7 @@ export function CustomerEmailChannel() {
                     key={`pop-${msg.id}`}
                     message={msg}
                     outboundLabel={mailboxName}
+                    fullWidth
                   />
                 ))}
               </Flex>
@@ -847,8 +1331,11 @@ export function CustomerEmailChannel() {
             borderColor="border"
             bg="bg.panel"
             px={4}
-            py={3}
-            flexShrink={0}
+            py={2.5}
+            flexShrink={1}
+            minH={0}
+            maxH="68%"
+            overflowY="auto"
           >
             <Flex direction="column" gap={2} mb={2}>
               <Flex align="center" gap={3}>
@@ -869,6 +1356,18 @@ export function CustomerEmailChannel() {
               </Flex>
               <Flex align="center" gap={3}>
                 <Text fontSize="sm" fontWeight="600" color="fg.muted" w="72px" flexShrink={0}>
+                  Cc
+                </Text>
+                <CcEmailInput
+                  value={cc}
+                  onChange={setCc}
+                  suggestions={suggestedCc}
+                  exclude={[to]}
+                  disabled={!canMutate}
+                />
+              </Flex>
+              <Flex align="center" gap={3}>
+                <Text fontSize="sm" fontWeight="600" color="fg.muted" w="72px" flexShrink={0}>
                   Subject
                 </Text>
                 <Input
@@ -885,16 +1384,20 @@ export function CustomerEmailChannel() {
               </Flex>
             </Flex>
             <Box w="full" mb={2}>
+              <Box mb={1}>{templateButton}</Box>
               <RichTextEditor
                 value={body}
-                onChange={setBody}
+                onChange={(value) =>
+                  setBody(templateId ? stripEmailFooter(value) : value)
+                }
                 disabled={!canMutate}
-                placeholder="Write your reply…"
-                minH="140px"
+                placeholder="Write a message or use a template"
+                minH="88px"
               />
+              {templateId ? <LockedEmailFooter /> : null}
             </Box>
             {canMutate ? (
-              <Flex gap={2}>
+              <Flex gap={2} align="center">
                 <Button
                   size="sm"
                   variant="outline"
@@ -914,14 +1417,19 @@ export function CustomerEmailChannel() {
                   <FiSend />
                   Send
                 </Button>
-                <Button size="sm" variant="ghost" onClick={() => setPoppedOut(false)}>
-                  Dock back
-                </Button>
               </Flex>
             ) : null}
           </Box>
         </Flex>
       </ModalShell>
+
+      <TemplatePickerDialog
+        open={templatePickerOpen}
+        onClose={() => setTemplatePickerOpen(false)}
+        templates={templates}
+        loading={templatesLoading && templates.length === 0}
+        onSelect={applyTemplate}
+      />
     </Flex>
   );
 }

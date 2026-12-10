@@ -6,6 +6,7 @@ const {
   deleteRecurringInvoice_JS,
   resumeRecurringInvoice_JS,
   getInvoices_JS,
+  updateInvoice_JS,
   resolveInvoiceEmailContactPersons,
   associateEmailContactPersonsOnOpenInvoices,
   resolveZohoInvoiceTransactionSeries,
@@ -20,14 +21,18 @@ const {
   computeSignupRecurringWindow,
   computeRecurringStartBeforeDue,
   clampRecurringStartDate,
+  coerceRecurringStartAfterToday,
 } = require("../utils/billingPeriod");
 const {
   mapPaymentFrequencyToRecurrence,
-  recurrenceMatches,
+  recurrenceConflicts,
+  cadenceFromRecurringProfile,
   isActiveRecurring,
   selectRecurringProfileToUpdate,
   listRecurringIdsToRemove,
-  recurringMatchesCustomerRefs,
+  recurringProfileId,
+  selectProfilesForCustomer,
+  profilesToReplaceForCustomer,
   recurringIdsForCustomerRemoval,
 } = require("../utils/zohoRecurrence");
 const { invalidateCustomerZoho } = require("../utils/zohoInvoiceCache");
@@ -127,33 +132,71 @@ function buildRecurringProfileName(
   return `${number} - ${freqLabel} Invoice`;
 }
 
+function dedupeRecurringRows(rows = []) {
+  const seen = new Set();
+  const merged = [];
+  for (const row of rows) {
+    const id = recurringProfileId(row);
+    const key = id || JSON.stringify(row);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(row);
+  }
+  return merged;
+}
+
+/**
+ * Active profiles are loaded without filter_by. Zoho's Status.All filter can
+ * come back empty or error, which used to look like "no profile" and caused a
+ * second recurring invoice to be created next to the current one.
+ */
+async function listContactRecurringInvoices(contactId) {
+  if (!contactId) return [];
+  let active = [];
+  try {
+    active = await getRecurringInvoices_JS({
+      customer_id: contactId,
+      per_page: 200,
+      throwOnError: true,
+    });
+  } catch (e) {
+    throw new Error(
+      `Could not list Zoho recurring invoices: ${e.message || e}`
+    );
+  }
+
+  const extras = [];
+  for (const filter_by of ["Status.Stopped", "Status.Expired"]) {
+    try {
+      const rows = await getRecurringInvoices_JS({
+        customer_id: contactId,
+        per_page: 200,
+        filter_by,
+        throwOnError: true,
+      });
+      extras.push(...(rows || []));
+    } catch (e) {
+      console.warn(
+        `Zoho recurring list ${filter_by} skipped:`,
+        e.message || e
+      );
+    }
+  }
+
+  return dedupeRecurringRows([...(active || []), ...extras]);
+}
+
 async function listMatchedRecurringForCustomer(
   contactId,
   customerNumber,
   previousCustomerNumber = null
 ) {
-  const list = await getRecurringInvoices_JS({
-    customer_id: contactId,
-    per_page: 50,
-    filter_by: "Status.All",
-  });
+  const rows = await listContactRecurringInvoices(contactId);
   const refs = [
     String(customerNumber || "").trim().toUpperCase(),
     String(previousCustomerNumber || "").trim().toUpperCase(),
   ].filter(Boolean);
-
-  const rows = list || [];
-  const matched = rows.filter((row) =>
-    recurringMatchesCustomerRefs(row, refs)
-  );
-  if (matched.length) return matched;
-
-  // After apartment/type change, fall back to the only active profile on the contact.
-  const active = rows.filter(isActiveRecurring);
-  if (previousCustomerNumber && active.length === 1) {
-    return [active[0]];
-  }
-  return [];
+  return selectProfilesForCustomer(rows, contactId, refs);
 }
 
 async function listActiveRecurringForCustomer(
@@ -196,40 +239,78 @@ async function deleteMatchedRecurringForCustomer(
   if (!contactId || !customerNumber) {
     return { deleted: 0, matched: 0, failed: 0 };
   }
-  const list = await getRecurringInvoices_JS({
-    customer_id: contactId,
-    per_page: 200,
-    filter_by: "Status.All",
-  });
-  const ids = recurringIdsForCustomerRemoval(list || [], [
-    customerNumber,
-    previousCustomerNumber,
-  ]);
+  const refs = [customerNumber, previousCustomerNumber];
+  const listIds = async () =>
+    recurringIdsForCustomerRemoval(
+      (await listContactRecurringInvoices(contactId)) || [],
+      refs,
+      contactId
+    );
+  const ids = await listIds();
   let deleted = 0;
-  let failed = 0;
-  for (const id of ids) {
+  const errors = new Map();
+  const attempt = async (id) => {
     try {
       await deleteRecurringInvoice_JS(id);
-      deleted += 1;
+      errors.delete(id);
+      return true;
     } catch (e) {
-      failed += 1;
+      errors.set(id, e.message || String(e));
       console.warn(
         `delete recurring ${id} for ${customerNumber} failed:`,
         e.message || e
       );
+      return false;
     }
+  };
+  for (const id of ids) {
+    if (await attempt(id)) deleted += 1;
   }
-  return { deleted, matched: ids.length, failed };
+
+  // Cancelled customers must not keep stopped leftovers: re-list and retry
+  // anything still on the contact (a first DELETE can fail after the stop).
+  let remaining = ids;
+  try {
+    remaining = await listIds();
+    for (const id of remaining) {
+      if (await attempt(id)) deleted += 1;
+    }
+    remaining = await listIds();
+  } catch (e) {
+    console.warn(
+      `re-check recurring removal for ${customerNumber} failed:`,
+      e.message || e
+    );
+    remaining = [...errors.keys()];
+  }
+  return {
+    deleted,
+    matched: ids.length,
+    failed: remaining.length,
+    remainingIds: remaining,
+    errors: remaining.map((id) => errors.get(id)).filter(Boolean),
+  };
 }
 
-/** Delete previous Zoho recurring profiles. Stopped leftovers are removed, not kept. */
-async function removeRecurringProfiles(profiles = [], { keepId = "" } = {}) {
+/**
+ * Delete previous Zoho recurring profiles. Stopped leftovers are removed, not kept.
+ * strict: a failed delete aborts so we do not add a second active profile.
+ */
+async function removeRecurringProfiles(profiles = [], { keepId = "", strict = false } = {}) {
+  const failures = [];
   for (const extraId of listRecurringIdsToRemove(profiles, keepId)) {
     try {
       await deleteRecurringInvoice_JS(extraId);
     } catch (e) {
-      console.warn("delete Zoho recurring profile failed:", e.message || e);
+      const message = e.message || String(e);
+      failures.push(`${extraId}: ${message}`);
+      console.warn("delete Zoho recurring profile failed:", message);
     }
+  }
+  if (strict && failures.length) {
+    throw new Error(
+      `Could not remove the current Zoho recurring invoice (${failures.join("; ")})`
+    );
   }
 }
 
@@ -401,13 +482,170 @@ async function updateRecurringProfileFields(
   }
 }
 
+async function loadKeeperRecurringProfile(profiles, recurrence) {
+  const list = Array.isArray(profiles) ? profiles : [];
+  const active = list.filter(isActiveRecurring);
+  const pool = active.length ? active : list;
+  const loaded = [];
+  for (const row of pool) {
+    const id = recurringProfileId(row);
+    if (!id) continue;
+    const full = (await getRecurringInvoice_JS(id)) || row;
+    loaded.push({
+      id,
+      row,
+      full,
+      conflicts: recurrenceConflicts(full, recurrence),
+    });
+  }
+  const proven = loaded.find(
+    (item) => !item.conflicts && cadenceFromRecurringProfile(item.full)
+  );
+  if (proven) return proven;
+  return loaded.find((item) => !item.conflicts) || null;
+}
+
+/**
+ * Delete every recurring profile on this contact that belongs to the customer,
+ * including list rows that omit the name. keepId is the replacement to retain.
+ * Throws if any previous profile is still there, so we never add a second one.
+ */
+async function deleteRecurringProfilesForReplacement(
+  contactId,
+  customerNumber,
+  previousCustomerNumber,
+  keepId = ""
+) {
+  const refs = [customerNumber, previousCustomerNumber].filter(Boolean);
+  const keep = String(keepId || "");
+  const sweep = async () => {
+    const rows = await listContactRecurringInvoices(contactId);
+    return profilesToReplaceForCustomer(rows, contactId, refs).filter(
+      (row) => recurringProfileId(row) !== keep
+    );
+  };
+  let extras = await sweep();
+  if (!extras.length) return;
+  await removeRecurringProfiles(extras, { strict: true });
+  extras = await sweep();
+  if (extras.length) {
+    throw new Error(
+      "Could not remove the current Zoho recurring invoice before saving the new one"
+    );
+  }
+}
+
+async function clearOtherActiveRecurring(
+  contactId,
+  customerNumber,
+  previousCustomerNumber,
+  keepId = ""
+) {
+  const keep = String(keepId || "");
+  const sweep = async () => {
+    const remaining = await listMatchedRecurringForCustomer(
+      contactId,
+      customerNumber,
+      previousCustomerNumber
+    );
+    return remaining.filter((row) => recurringProfileId(row) !== keep);
+  };
+
+  let extras = await sweep();
+  if (!extras.length) return;
+  await removeRecurringProfiles(extras, { strict: true });
+  extras = await sweep();
+  if (extras.length) {
+    throw new Error(
+      "Could not remove the current Zoho recurring invoice before saving the correct one"
+    );
+  }
+}
+
+const RECURRING_LOCK_TIMEOUT_SEC = 90;
+const recurringLockChains = new Map();
+
+/**
+ * Serialize recurring create/update per Zoho contact. Two overlapping saves
+ * would both see "no profile", both create one, then each sweep deletes the
+ * other's. In-process chain covers the API; MySQL GET_LOCK covers the worker.
+ */
+async function withRecurringLock(contactId, fn) {
+  const key = String(contactId || "").trim();
+  if (!key) return fn();
+
+  const previous = recurringLockChains.get(key) || Promise.resolve();
+  let release;
+  const current = new Promise((resolve) => {
+    release = resolve;
+  });
+  const chain = previous.then(() => current);
+  recurringLockChains.set(key, chain);
+  await previous;
+
+  let conn = null;
+  const lockName = `zoho_recurring:${key}`.slice(0, 64);
+  try {
+    try {
+      const { getPool } = require("../config/db");
+      conn = await getPool().getConnection();
+      const [rows] = await conn.query("SELECT GET_LOCK(?, ?) AS got", [
+        lockName,
+        RECURRING_LOCK_TIMEOUT_SEC,
+      ]);
+      if (Number(rows?.[0]?.got) !== 1) {
+        throw new Error(
+          "Another Zoho recurring update for this customer is still running. Try again shortly."
+        );
+      }
+    } catch (e) {
+      if (conn) {
+        conn.release();
+        conn = null;
+      }
+      if (/still running/.test(e.message || "")) throw e;
+      console.warn("Zoho recurring DB lock unavailable:", e.message || e);
+    }
+    return await fn();
+  } finally {
+    if (conn) {
+      try {
+        await conn.query("SELECT RELEASE_LOCK(?)", [lockName]);
+      } catch {
+        /* lock drops with the session */
+      }
+      conn.release();
+    }
+    release();
+    if (recurringLockChains.get(key) === chain) {
+      recurringLockChains.delete(key);
+    }
+  }
+}
+
 /**
  * Create or update the Zoho recurring invoice profile for a customer.
+ * A customer ends with exactly one profile: the matching one is updated (or
+ * all are removed and one is created) and every other profile is deleted.
+ * recreateFromDueDate deletes every current profile first, then creates one
+ * whose next invoice is after today (7 days before the due date, or the
+ * following cycle when that day is today or earlier). Updating start_date on
+ * the live profile sends an invoice when that date is today.
  * On apartment / account renumber (previousCustomerNumber), always rename
  * profile name + order number to the new customer number — even when package
  * price is missing (identity-only update).
  */
-async function ensureRecurringSubscription(customer, zohoContact, options = {}) {
+function ensureRecurringSubscription(customer, zohoContact, options = {}) {
+  return withRecurringLock(zohoContact?.contact_id, () =>
+    ensureRecurringSubscriptionUnlocked(customer, zohoContact, options)
+  );
+}
+
+async function ensureRecurringSubscriptionUnlocked(
+  customer,
+  zohoContact,
+  options = {}
+) {
   const amount = Number(customer.packagePrice || 0);
   const previousCustomerNumber = options.previousCustomerNumber
     ? String(options.previousCustomerNumber).trim().toUpperCase()
@@ -482,86 +720,119 @@ async function ensureRecurringSubscription(customer, zohoContact, options = {}) 
     console.warn("referral overlay on recurring lines failed:", e.message);
   }
 
-  if (existing?.recurring_invoice_id || existing?.recurringinvoice_id) {
-    const id = String(existing.recurring_invoice_id || existing.recurringinvoice_id);
-    // List payloads omit cadence fields. Load the profile before deciding
-    // whether Zoho actually needs a new recurring invoice.
-    const full = (await getRecurringInvoice_JS(id)) || existing;
-    if (recurrenceMatches(full, recurrence)) {
-      if (!isActiveRecurring(full)) {
-        try {
-          await resumeRecurringInvoice_JS(id);
-        } catch (e) {
-          console.warn("resume recurring before update failed:", e.message);
-        }
-      }
-      const syncLineItems = options.syncLineItems !== false;
-      const result = await updateRecurringProfileFields(id, {
-        recurrenceName,
-        referenceNumber,
-        lineItems: syncLineItems ? lineItem : null,
-        customer,
-        zohoContact,
-      });
-      await applyRecurringInvoiceEmailCcs(id, zohoContact);
-      let startDateApplied = null;
-      if (options.startDate) {
-        try {
-          startDateApplied = clampRecurringStartDate(options.startDate);
-          const shifted = await applyRecurringStartDate(
-            id,
-            startDateApplied,
-            full.next_invoice_date || full.start_date
-          );
-          if (shifted) result.updated = shifted;
-        } catch (e) {
-          console.warn(
-            "Zoho recurring start_date update failed:",
-            e.message || e
-          );
-        }
-      }
+  const keeper = options.recreateFromDueDate
+    ? null
+    : await loadKeeperRecurringProfile(matchedProfiles, recurrence);
+  if (keeper) {
+    const id = keeper.id;
+    const full = keeper.full;
+    if (!isActiveRecurring(full)) {
       try {
-        await associateEmailContactPersonsOnOpenInvoices(zohoContact.contact_id, {
-          contact: zohoContact,
-        });
+        await resumeRecurringInvoice_JS(id);
+      } catch (e) {
+        console.warn("resume recurring before update failed:", e.message);
+      }
+    }
+    const syncLineItems = options.syncLineItems !== false;
+    const result = await updateRecurringProfileFields(id, {
+      recurrenceName,
+      referenceNumber,
+      lineItems: syncLineItems ? lineItem : null,
+      customer,
+      zohoContact,
+    });
+    await applyRecurringInvoiceEmailCcs(id, zohoContact);
+    let startDateApplied = null;
+    let startDateWarning = null;
+    if (options.startDate) {
+      try {
+        startDateApplied = clampRecurringStartDate(options.startDate);
+        const shifted = await applyRecurringStartDate(
+          id,
+          startDateApplied,
+          full.next_invoice_date || full.start_date
+        );
+        if (shifted) result.updated = shifted;
       } catch (e) {
         console.warn(
-          "Zoho open-invoice contact person repair skipped:",
+          "Zoho recurring start_date update failed:",
           e.message || e
         );
+        startDateWarning = `Next invoice date not moved to ${startDateApplied}: ${
+          e.message || e
+        }`;
+        startDateApplied = null;
       }
-      await removeRecurringProfiles(matchedProfiles, { keepId: id });
-      return {
-        created: false,
-        updated: true,
-        recurringInvoiceId: id,
-        recurring: result.updated,
-        recurrenceName,
-        referenceNumber,
-        startDate: startDateApplied || undefined,
-        lineItemsUpdated: result.lineItemsUpdated,
-        warning: result.warning,
-        previousCustomerNumber: previousCustomerNumber || undefined,
-      };
     }
-
     try {
-      await deleteRecurringInvoice_JS(id);
+      await associateEmailContactPersonsOnOpenInvoices(zohoContact.contact_id, {
+        contact: zohoContact,
+      });
     } catch (e) {
-      console.warn("delete recurring before recreate failed:", e.message);
-      throw e;
+      console.warn(
+        "Zoho open-invoice contact person repair skipped:",
+        e.message || e
+      );
     }
-    await removeRecurringProfiles(matchedProfiles);
+    // Wrong-cadence profiles (for example the old monthly invoice) are
+    // deleted before we report success. Zoho will not change frequency
+    // on an existing profile, so leftovers must not stay active.
+    await removeRecurringProfiles(matchedProfiles, { keepId: id, strict: true });
+    await clearOtherActiveRecurring(
+      zohoContact.contact_id,
+      customer.customerNumber,
+      previousCustomerNumber,
+      id
+    );
+    return {
+      created: false,
+      updated: true,
+      recurringInvoiceId: id,
+      recurring: result.updated,
+      recurrenceName,
+      referenceNumber,
+      startDate: startDateApplied || undefined,
+      startDateWarning: startDateWarning || undefined,
+      lineItemsUpdated: result.lineItemsUpdated,
+      warning: result.warning,
+      previousCustomerNumber: previousCustomerNumber || undefined,
+    };
   }
 
-  const startDate = clampRecurringStartDate(
-    options.startDate ||
-      computeSignupRecurringWindow({
+  if (options.recreateFromDueDate) {
+    await deleteRecurringProfilesForReplacement(
+      zohoContact.contact_id,
+      customer.customerNumber,
+      previousCustomerNumber,
+      ""
+    );
+  } else if (matchedProfiles.length) {
+    await removeRecurringProfiles(matchedProfiles, { strict: true });
+    await clearOtherActiveRecurring(
+      zohoContact.contact_id,
+      customer.customerNumber,
+      previousCustomerNumber,
+      ""
+    );
+  }
+
+  const startDate = options.recreateFromDueDate
+    ? coerceRecurringStartAfterToday(options.startDate, {
         paymentFrequency: customer.paymentFrequency,
         customPeriodDays: customer.customPeriodDays,
-      }).startDate
-  );
+      })
+    : clampRecurringStartDate(
+        options.startDate ||
+          computeSignupRecurringWindow({
+            paymentFrequency: customer.paymentFrequency,
+            customPeriodDays: customer.customPeriodDays,
+          }).startDate
+      );
+  if (options.recreateFromDueDate && !startDate) {
+    throw new Error(
+      "Could not schedule the next recurring invoice from the due date"
+    );
+  }
 
   const { resolveZohoPaymentTerms } = require("../utils/billingPeriod");
   const terms = resolveZohoPaymentTerms(customer);
@@ -586,9 +857,26 @@ async function ensureRecurringSubscription(customer, zohoContact, options = {}) 
   }
 
   await applyRecurringInvoiceEmailCcs(created.recurring_invoice_id, zohoContact);
-  await removeRecurringProfiles(matchedProfiles, {
-    keepId: String(created.recurring_invoice_id),
-  });
+  const createdId = String(created.recurring_invoice_id);
+  if (options.recreateFromDueDate) {
+    await deleteRecurringProfilesForReplacement(
+      zohoContact.contact_id,
+      customer.customerNumber,
+      previousCustomerNumber,
+      createdId
+    );
+  } else {
+    await removeRecurringProfiles(matchedProfiles, {
+      keepId: createdId,
+      strict: true,
+    });
+    await clearOtherActiveRecurring(
+      zohoContact.contact_id,
+      customer.customerNumber,
+      previousCustomerNumber,
+      createdId
+    );
+  }
   try {
     await associateEmailContactPersonsOnOpenInvoices(zohoContact.contact_id, {
       contact: zohoContact,
@@ -610,6 +898,57 @@ async function ensureRecurringSubscription(customer, zohoContact, options = {}) 
     startDate,
     previousCustomerNumber: previousCustomerNumber || undefined,
   };
+}
+
+/**
+ * Point open Zoho invoices that still use the previous customer number at the
+ * new number. Paid and void invoices are left as history. A locked invoice
+ * does not fail the apartment move.
+ */
+async function renameZohoInvoiceReferences(
+  contactId,
+  previousCustomerNumber,
+  nextCustomerNumber
+) {
+  const { selectInvoicesToRenumber } = require("../utils/apartmentMoveSync");
+  if (!contactId) return { updated: 0, failed: 0, matched: 0 };
+  let invoices = [];
+  try {
+    invoices = await getInvoices_JS({
+      customer_id: contactId,
+      per_page: 200,
+      page: 1,
+    });
+  } catch (e) {
+    console.warn(
+      "Zoho invoice list for apartment renumber failed:",
+      e.message || e
+    );
+    return { updated: 0, failed: 0, matched: 0, error: e.message || String(e) };
+  }
+
+  const targets = selectInvoicesToRenumber(
+    invoices,
+    previousCustomerNumber,
+    nextCustomerNumber
+  );
+  let updated = 0;
+  let failed = 0;
+  for (const row of targets) {
+    try {
+      await updateInvoice_JS(row.invoiceId, {
+        reference_number: row.referenceNumber,
+      });
+      updated += 1;
+    } catch (e) {
+      failed += 1;
+      console.warn(
+        `Zoho invoice ${row.invoiceId} reference renumber failed:`,
+        e.message || e
+      );
+    }
+  }
+  return { updated, failed, matched: targets.length };
 }
 
 async function updateZohoContactDetails(customer, zohoContact) {
@@ -788,6 +1127,15 @@ async function pushCustomerBillingToZoho(ctx, options = {}) {
     );
   }
 
+  let invoiceReferences = null;
+  if (renumbering && updatedContact?.contact_id) {
+    invoiceReferences = await renameZohoInvoiceReferences(
+      updatedContact.contact_id,
+      previousCustomerNumber,
+      customer.customerNumber
+    );
+  }
+
   let recurring = null;
   if (syncRecurring) {
     recurring = await ensureRecurringSubscription(customer, updatedContact, {
@@ -836,6 +1184,7 @@ async function pushCustomerBillingToZoho(ctx, options = {}) {
     companyName: updatedContact?.company_name || customer.customerNumber || null,
     companyNameUpdated: companyNameUpdated || renumbering,
     previousCustomerNumber: previousCustomerNumber || undefined,
+    invoiceReferences,
     recurring,
   };
 }
@@ -846,9 +1195,11 @@ module.exports = {
   ensureRecurringSubscription,
   syncRecurringStartToDueDate,
   updateZohoContactDetails,
+  renameZohoInvoiceReferences,
   renumberZohoContactCustomerNumber,
   pushCustomerBillingToZoho,
   isActiveRecurring,
   selectRecurringProfileToUpdate,
   deleteMatchedRecurringForCustomer,
+  listContactRecurringInvoices,
 };

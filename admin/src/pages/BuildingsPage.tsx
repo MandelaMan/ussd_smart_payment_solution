@@ -1,5 +1,5 @@
 import { Fragment, type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useDebouncedValue } from "../hooks/useDebouncedValue";
+import { DeferredSearchInput, useSearchQuery } from "../components/ui/DeferredSearchInput";
 import { useVisibilityRefresh } from "../hooks/useVisibilityRefresh";
 import { mergeInfinitePage, useMobileViewport } from "../hooks/useMobileViewport";
 import { useTableSort } from "../hooks/useTableSort";
@@ -21,7 +21,9 @@ import {
   FiChevronRight,
   FiHome,
   FiServer,
+  FiTrendingUp,
 } from "react-icons/fi";
+import { Link as RouterLink } from "react-router-dom";
 import { api, formatDate, isForbiddenError, type Building, type ListPagination, type Pop } from "../lib/api";
 import { useAuth } from "../lib/authContext";
 import { canMutateConfig, hasPermission } from "../lib/rbac";
@@ -46,8 +48,9 @@ import { MobileDataCard, MobileDataList, ResponsiveListViews } from "../componen
 import { MobilePageChrome } from "../components/ui/MobilePageChrome";
 import { ListPageStickyChrome, ListPageTableSection } from "../components/ui/ListPageStickyChrome";
 import { BuildingExpandPanel } from "../components/buildings/BuildingExpandPanel";
+import { PopCamCardsPanel } from "../components/buildings/PopCamCardsPanel";
 import { PopManageDialog } from "../components/buildings/PopManageDialog";
-import { DataTableExportButton } from "../components/ui/DataTableExportButton";
+import { ModuleReportsButton } from "../components/module/ModuleReportsButton";
 import { buildingExportColumns } from "../lib/dataTableExportColumns";
 import {
   exportTableData,
@@ -94,6 +97,7 @@ export function BuildingsPage() {
   const { user } = useAuth();
   const isMobile = useMobileViewport();
   const canMutate = canMutateConfig(user);
+  const canViewPipeline = hasPermission(user, "buildings.pipeline_view");
   const canViewPops = hasPermission(user, "pops.view");
   const seeded = seedListState<Building>(DEFAULT_BUILDINGS_CACHE_KEY);
   const [buildings, setBuildings] = useState<Building[]>(() => seeded.rows);
@@ -107,12 +111,15 @@ export function BuildingsPage() {
   const buildingsRef = useRef(buildings);
   buildingsRef.current = buildings;
   const [error, setError] = useState("");
-  const [searchInput, setSearchInput] = useState("");
-  const [search, setSearch] = useState("");
-  const debouncedSearchInput = useDebouncedValue(searchInput);
+  const { query: search, commit: commitSearch } = useSearchQuery();
   const [ipSetup, setIpSetup] = useState("");
   const [page, setPage] = useState(1);
   const [expanded, setExpanded] = useState<number | null>(null);
+  const applySearch = (next: string) => {
+    if (!commitSearch(next)) return;
+    setPage(1);
+    setExpanded(null);
+  };
   const [showForm, setShowForm] = useState(false);
   const [showManagePops, setShowManagePops] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -123,6 +130,7 @@ export function BuildingsPage() {
   const [formPopId, setFormPopId] = useState<number | "">("");
   const [name, setName] = useState("");
   const [buildingCode, setBuildingCode] = useState("");
+  const [dstvPartnerAmount, setDstvPartnerAmount] = useState("3370");
   const [ipPrefixes, setIpPrefixes] = useState<string[]>([]);
   const [addressAttention, setAddressAttention] = useState("");
   const [addressStreet, setAddressStreet] = useState("");
@@ -237,14 +245,6 @@ export function BuildingsPage() {
   }
 
   useEffect(() => {
-    const next = debouncedSearchInput.trim();
-    if (next === search) return;
-    setSearch(next);
-    setPage(1);
-    setExpanded(null);
-  }, [debouncedSearchInput, search]);
-
-  useEffect(() => {
     void loadPops();
   }, [loadPops]);
 
@@ -289,6 +289,13 @@ export function BuildingsPage() {
     setBuildingCode(
       (building.buildingCode || building.c2bCode || "").toUpperCase()
     );
+    setDstvPartnerAmount(
+      String(
+        building.dstvPartnerAmount != null && building.dstvPartnerAmount > 0
+          ? building.dstvPartnerAmount
+          : 3370
+      )
+    );
     setIpPrefixes(building.ipPrefixes || []);
     setAddressAttention(building.addressAttention || "");
     setAddressStreet(building.addressStreet || "");
@@ -309,6 +316,7 @@ export function BuildingsPage() {
     setFormPopId("");
     setName("");
     setBuildingCode("");
+    setDstvPartnerAmount("3370");
     setIpPrefixes([]);
     setAddressAttention("");
     setAddressStreet("");
@@ -318,6 +326,12 @@ export function BuildingsPage() {
     setAddressState("");
     setAddressZip("");
     setAddressCountry("Kenya");
+  }
+
+  function parsedDstvPartnerAmount() {
+    const n = Number(dstvPartnerAmount);
+    if (!Number.isFinite(n) || n <= 0) return null;
+    return Math.round(n * 100) / 100;
   }
 
   function togglePrefix(prefix: string) {
@@ -335,6 +349,11 @@ export function BuildingsPage() {
       toaster.create({ title: "Select a POP", type: "warning" });
       return;
     }
+    const amount = parsedDstvPartnerAmount();
+    if (amount == null) {
+      toaster.create({ title: "Enter a valid DSTV partner amount", type: "warning" });
+      return;
+    }
     setSubmitting(true);
     try {
       const popIsStatic = selectedPop?.ipSetup === "STATIC";
@@ -342,6 +361,7 @@ export function BuildingsPage() {
         name,
         popId: formPopId,
         buildingCode: buildingCode.trim() || null,
+        dstvPartnerAmount: amount,
         ipPrefixes: popIsStatic ? ipPrefixes : [],
         ...buildingAddressPayload(),
       });
@@ -367,6 +387,11 @@ export function BuildingsPage() {
       toaster.create({ title: "Select a POP", type: "warning" });
       return;
     }
+    const amount = parsedDstvPartnerAmount();
+    if (amount == null) {
+      toaster.create({ title: "Enter a valid DSTV partner amount", type: "warning" });
+      return;
+    }
     setEditSubmitting(true);
     try {
       const popIsStatic = selectedPop?.ipSetup === "STATIC";
@@ -374,6 +399,7 @@ export function BuildingsPage() {
         name,
         popId: formPopId,
         buildingCode: buildingCode.trim() || null,
+        dstvPartnerAmount: amount,
         ipPrefixes: popIsStatic ? ipPrefixes : [],
         ...buildingAddressPayload(),
       });
@@ -437,8 +463,8 @@ export function BuildingsPage() {
           <ListPageStickyChrome>
             <MobilePageChrome
         title="Buildings"
-        searchValue={searchInput}
-        onSearchChange={setSearchInput}
+        searchValue={search}
+        onSearchChange={applySearch}
         searchPlaceholder="Name or codes…"
         filterTitle="Filters"
         activeFilterCount={ipSetup ? 1 : 0}
@@ -496,22 +522,55 @@ export function BuildingsPage() {
             onClick: () => handleSort("createdAt", "desc"),
           },
         ]}
+        headerActions={
+          canViewPipeline ? (
+            <Button asChild size="sm" variant="ghost" aria-label="Pipeline">
+              <RouterLink to="/buildings/pipeline">
+                <FiTrendingUp />
+              </RouterLink>
+            </Button>
+          ) : undefined
+        }
         desktopActions={
-          <Flex gap={2} align="center" flexWrap="wrap">
-            <DataTableExportButton
-              entityLabel="buildings"
-              viewCount={buildings.length}
-              totalCount={pagination.total}
-              loading={exporting}
-              onExport={handleExport}
+          <Flex gap={2} align="center" flexShrink={0}>
+            <ModuleReportsButton
+              moduleKey="buildings"
+              size="sm"
+              tableExport={{
+                entityLabel: "buildings",
+                viewCount: buildings.length,
+                totalCount: pagination.total,
+                loading: exporting,
+                onExport: handleExport,
+              }}
             />
+            {canViewPipeline ? (
+              <Button asChild size="sm" variant="outline" colorPalette="brand">
+                <RouterLink to="/buildings/pipeline">
+                  <FiTrendingUp />
+                  Pipeline
+                </RouterLink>
+              </Button>
+            ) : null}
             {canMutate ? (
               <>
-                <Button variant="outline" onClick={() => setShowManagePops(true)}>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  colorPalette="brand"
+                  onClick={() => setShowManagePops(true)}
+                >
                   <FiServer />
                   Manage POPs
                 </Button>
-                <Button colorPalette="brand" onClick={() => { setShowForm(!showForm); resetForm(); }}>
+                <Button
+                  size="sm"
+                  colorPalette="brand"
+                  onClick={() => {
+                    setShowForm(!showForm);
+                    resetForm();
+                  }}
+                >
                   <FiHome />
                   Add Building
                 </Button>
@@ -523,11 +582,11 @@ export function BuildingsPage() {
 
             <FilterToolbar embedded>
           <FilterField label="Search" flex={FILTER_FLEX.search} minW={0} hideOnMobile>
-            <Input
+            <DeferredSearchInput
               size="sm"
               placeholder="Name or codes…"
-              value={searchInput}
-              onChange={(e) => setSearchInput(e.target.value)}
+              value={search}
+              onChange={applySearch}
               borderRadius="md"
             />
           </FilterField>
@@ -560,6 +619,7 @@ export function BuildingsPage() {
             selectedPop={selectedPop}
             name={name} setName={setName}
             buildingCode={buildingCode} setBuildingCode={setBuildingCode}
+            dstvPartnerAmount={dstvPartnerAmount} setDstvPartnerAmount={setDstvPartnerAmount}
             ipPrefixes={ipPrefixes} togglePrefix={togglePrefix}
             addressAttention={addressAttention} setAddressAttention={setAddressAttention}
             addressStreet={addressStreet} setAddressStreet={setAddressStreet}
@@ -711,7 +771,12 @@ export function BuildingsPage() {
       </DataTableCard>
       </ListPageTableSection>
 
-      <AppDialog open={!!editing} onOpenChange={(d) => !d.open && closeEdit()} maxW="3xl">
+      <AppDialog
+        open={!!editing}
+        onOpenChange={(d) => !d.open && closeEdit()}
+        maxW="3xl"
+        draftScope={editing ? `building:${editing.id}` : undefined}
+      >
         <Dialog.Header pr={12} flexShrink={0}>
           <Dialog.Title>Edit building</Dialog.Title>
         </Dialog.Header>
@@ -723,6 +788,7 @@ export function BuildingsPage() {
             selectedPop={selectedPop}
             name={name} setName={setName}
             buildingCode={buildingCode} setBuildingCode={setBuildingCode}
+            dstvPartnerAmount={dstvPartnerAmount} setDstvPartnerAmount={setDstvPartnerAmount}
             ipPrefixes={ipPrefixes} togglePrefix={togglePrefix}
             addressAttention={addressAttention} setAddressAttention={setAddressAttention}
             addressStreet={addressStreet} setAddressStreet={setAddressStreet}
@@ -761,6 +827,7 @@ function BuildingForm({
   selectedPop,
   name, setName,
   buildingCode, setBuildingCode,
+  dstvPartnerAmount, setDstvPartnerAmount,
   ipPrefixes, togglePrefix,
   addressAttention, setAddressAttention,
   addressStreet, setAddressStreet,
@@ -779,6 +846,7 @@ function BuildingForm({
   selectedPop?: Pop;
   name: string; setName: (v: string) => void;
   buildingCode: string; setBuildingCode: (v: string) => void;
+  dstvPartnerAmount: string; setDstvPartnerAmount: (v: string) => void;
   ipPrefixes: string[];
   togglePrefix: (prefix: string) => void;
   addressAttention: string; setAddressAttention: (v: string) => void;
@@ -829,6 +897,16 @@ function BuildingForm({
             onChange={(e) => setBuildingCode(e.target.value.toUpperCase())}
             maxLength={10}
             fontFamily="mono"
+          />
+        </Field.Root>
+        <Field.Root required>
+          <Field.Label>DSTV partner amount (KES)</Field.Label>
+          <Input
+            type="number"
+            min={1}
+            step="0.01"
+            value={dstvPartnerAmount}
+            onChange={(e) => setDstvPartnerAmount(e.target.value)}
           />
         </Field.Root>
         {showPrefixPicker ? (
@@ -951,6 +1029,27 @@ function BuildingForm({
           </Field.Root>
         </Grid>
       </Box>
+
+      {typeof formPopId === "number" && formPopId > 0 ? (
+        <Box
+          mt={6}
+          borderWidth="1px"
+          borderColor="border"
+          borderRadius="lg"
+          bg="bg.subtle"
+          px={3}
+          py={3}
+        >
+          <Heading size="sm" mb={2}>
+            DSTV setup
+          </Heading>
+          <PopCamCardsPanel
+            popId={formPopId}
+            popName={selectedPop?.name || `POP #${formPopId}`}
+            embedded
+          />
+        </Box>
+      ) : null}
 
       <Flex gap={2} mt={4}>
         <Button type="submit" colorPalette="brand" loading={submitting}>{submitLabel}</Button>

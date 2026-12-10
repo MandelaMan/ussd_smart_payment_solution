@@ -7,6 +7,7 @@ const {
   dstvCustomerSql,
   dstvProductSql,
   currentPartnerCustomerScope,
+  toPartnerSafeCustomer,
 } = require("../../api/rbac/partnerAccess");
 
 describe("partner access types", () => {
@@ -53,6 +54,16 @@ describe("partner access types", () => {
     assert.equal(partnerCanViewCustomer(investor, { hasDstv: false }), true);
   });
 
+  it("DSTV type wins over internet markers when both are present", () => {
+    const access = resolvePartnerAccess({
+      role: "user",
+      permissions: ["dashboard.partner", "partner.dstv", "partner.internet"],
+      groups: [{ slug: "partner-dstv" }, { slug: "customer-relations" }],
+    });
+    assert.equal(access.type, "dstv");
+    assert.equal(access.customerScope, "dstv");
+  });
+
   it("DSTV SQL fragments are empty unless scope is active", () => {
     assert.equal(dstvCustomerSql("c"), "");
     assert.equal(dstvProductSql("p"), "");
@@ -62,5 +73,44 @@ describe("partner access types", () => {
       assert.ok(dstvProductSql("p").includes("p.has_dstv = 1"));
     });
     assert.equal(currentPartnerCustomerScope(), "all");
+  });
+
+  it("partner-safe customer strips personal fields and keeps metrics", () => {
+    const access = resolvePartnerAccess({
+      role: "user",
+      permissions: ["dashboard.partner", "partner.dstv"],
+      groups: [{ slug: "partner-dstv" }],
+    });
+    const safe = toPartnerSafeCustomer(
+      {
+        id: 9,
+        customerNumber: "AZ-C101",
+        firstName: "Jane",
+        lastName: "Doe",
+        fullName: "Jane Doe",
+        phone: "254700000000",
+        email: "jane@example.com",
+        buildingName: "Azalea",
+        productName: "DSTV Compact",
+        hasDstv: true,
+        dstvDecoderSerial: "IUC123",
+        subscriptionStatus: "Active",
+        status: "active",
+        staffNotes: "private",
+        tispPassword: "secret",
+      },
+      access
+    );
+    assert.equal(safe.partnerSafe, true);
+    assert.equal(safe.customerNumber, "AZ-C101");
+    assert.equal(safe.dstvDecoderSerial, "IUC123");
+    assert.equal(safe.buildingName, "Azalea");
+    assert.equal(safe.customerType, null);
+    assert.equal(safe.firstName, null);
+    assert.equal(safe.phone, null);
+    assert.equal(safe.email, null);
+    assert.equal(safe.fullName, null);
+    assert.equal(safe.staffNotes, undefined);
+    assert.equal(safe.tispPassword, undefined);
   });
 });

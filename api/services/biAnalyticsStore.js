@@ -2,7 +2,12 @@ const { query } = require("../config/db");
 const { getReportAnalytics } = require("./reportAnalyticsStore");
 const { getLeadStats } = require("./leadStore");
 const { formatProductNameForDisplay } = require("../utils/productNameDisplay");
-const { zohoDistinctPaymentsSql } = require("../utils/collectedRevenueSql");
+const {
+  zohoDistinctPaymentsSql,
+  mpesaReceiptNotInZohoSql,
+  openZohoInvoiceSql,
+  raisedZohoInvoiceSql,
+} = require("../utils/collectedRevenueSql");
 const {
   MRR_EXPR,
   resolveDateRange,
@@ -24,7 +29,8 @@ async function getMonthlyRevenueSeries(filters, months = 12) {
        FROM payment_transactions pt
        JOIN customers c ON UPPER(c.customer_number) = UPPER(pt.account_reference)
        LEFT JOIN products p ON p.id = c.product_id
-       WHERE pt.created_at >= DATE_SUB(CURDATE(), INTERVAL ? MONTH)${filterSql}
+       WHERE pt.created_at >= DATE_SUB(CURDATE(), INTERVAL ? MONTH)
+         AND ${mpesaReceiptNotInZohoSql("pt")}${filterSql}
        GROUP BY DATE_FORMAT(pt.created_at, '%Y-%m')
        UNION ALL
        SELECT DATE_FORMAT(zp.payment_date, '%Y-%m') AS month,
@@ -53,15 +59,23 @@ async function getMonthlyRevenueSeries(filters, months = 12) {
 async function getCollectionPerformance(filters, months = 12) {
   const { sql: filterSql, params: filterParams } = buildCustomerFilters(filters);
   const rows = await query(
-    `SELECT DATE_FORMAT(zi.invoice_date, '%Y-%m') AS month,
-      COALESCE(SUM(zi.total), 0) AS invoiced,
-      COALESCE(SUM(GREATEST(COALESCE(zi.total, 0) - COALESCE(zi.balance_due, 0), 0)), 0) AS paid,
-      COALESCE(SUM(GREATEST(COALESCE(zi.balance_due, 0), 0)), 0) AS outstanding
-     FROM zoho_customer_invoices zi
-     JOIN customers c ON c.id = zi.customer_id
-     LEFT JOIN products p ON p.id = c.product_id
-     WHERE zi.invoice_date >= DATE_SUB(CURDATE(), INTERVAL ? MONTH)${filterSql}
-     GROUP BY DATE_FORMAT(zi.invoice_date, '%Y-%m')
+    `SELECT DATE_FORMAT(t.invoice_date, '%Y-%m') AS month,
+      COALESCE(SUM(t.total), 0) AS invoiced,
+      COALESCE(SUM(GREATEST(t.total - t.balance_due, 0)), 0) AS paid,
+      COALESCE(SUM(t.balance_due), 0) AS outstanding
+     FROM (
+       SELECT zi.invoice_id,
+              MIN(zi.invoice_date) AS invoice_date,
+              MAX(zi.total) AS total,
+              MAX(GREATEST(COALESCE(zi.balance_due, 0), 0)) AS balance_due
+       FROM zoho_customer_invoices zi
+       JOIN customers c ON c.id = zi.customer_id
+       LEFT JOIN products p ON p.id = c.product_id
+       WHERE zi.invoice_date >= DATE_SUB(CURDATE(), INTERVAL ? MONTH)
+         AND ${raisedZohoInvoiceSql("zi")}${filterSql}
+       GROUP BY zi.invoice_id
+     ) t
+     GROUP BY DATE_FORMAT(t.invoice_date, '%Y-%m')
      ORDER BY month ASC`,
     [months, ...filterParams]
   ).catch(() => []);
@@ -188,14 +202,31 @@ async function getPaymentStatusDistribution(filters) {
   const rows = await query(
     `SELECT
       CASE
-        WHEN LOWER(c.subscription_status) LIKE '%suspend%' THEN 'Suspended'
-        WHEN LOWER(c.subscription_status) LIKE '%active%' THEN 'Paid'
-        WHEN c.last_payment_date IS NULL THEN 'Pending'
-        ELSE 'Overdue'
+        WHEN COALESCE(b.overdue_bal, 0) > 0 THEN 'Overdue'
+        WHEN COALESCE(b.open_bal, 0) > 0 THEN 'Outstanding'
+        WHEN c.last_payment_date IS NOT NULL THEN 'Paid'
+        ELSE 'Unbilled'
       END AS payment_status,
       COUNT(*) AS count
      FROM customers c
      LEFT JOIN products p ON p.id = c.product_id
+     LEFT JOIN (
+       SELECT customer_id,
+              SUM(balance_due) AS open_bal,
+              SUM(CASE
+                WHEN due_date IS NOT NULL AND due_date < CURDATE() THEN balance_due
+                ELSE 0 END) AS overdue_bal
+       FROM (
+         SELECT zi.customer_id,
+                zi.invoice_id,
+                MAX(zi.balance_due) AS balance_due,
+                MIN(zi.due_date) AS due_date
+         FROM zoho_customer_invoices zi
+         WHERE ${openZohoInvoiceSql("zi")}
+         GROUP BY zi.customer_id, zi.invoice_id
+       ) x
+       GROUP BY customer_id
+     ) b ON b.customer_id = c.id
      WHERE c.status = 'active'${filterSql}
      GROUP BY 1`,
     filterParams
@@ -208,17 +239,23 @@ async function getDebtAging(filters) {
   const rows = await query(
     `SELECT
       CASE
-        WHEN DATEDIFF(CURDATE(), zi.due_date) <= 0 THEN 'Current'
-        WHEN DATEDIFF(CURDATE(), zi.due_date) BETWEEN 1 AND 30 THEN '30 Days'
-        WHEN DATEDIFF(CURDATE(), zi.due_date) BETWEEN 31 AND 60 THEN '60 Days'
-        WHEN DATEDIFF(CURDATE(), zi.due_date) BETWEEN 61 AND 90 THEN '90 Days'
+        WHEN DATEDIFF(CURDATE(), t.due_date) <= 0 THEN 'Current'
+        WHEN DATEDIFF(CURDATE(), t.due_date) BETWEEN 1 AND 30 THEN '30 Days'
+        WHEN DATEDIFF(CURDATE(), t.due_date) BETWEEN 31 AND 60 THEN '60 Days'
+        WHEN DATEDIFF(CURDATE(), t.due_date) BETWEEN 61 AND 90 THEN '90 Days'
         ELSE '120+ Days'
       END AS bucket,
-      COALESCE(SUM(zi.balance_due), 0) AS amount
-     FROM zoho_customer_invoices zi
-     JOIN customers c ON c.id = zi.customer_id
-     LEFT JOIN products p ON p.id = c.product_id
-     WHERE zi.balance_due > 0${filterSql}
+      COALESCE(SUM(t.balance_due), 0) AS amount
+     FROM (
+       SELECT zi.invoice_id,
+              MAX(zi.balance_due) AS balance_due,
+              MIN(COALESCE(zi.due_date, zi.invoice_date)) AS due_date
+       FROM zoho_customer_invoices zi
+       JOIN customers c ON c.id = zi.customer_id
+       LEFT JOIN products p ON p.id = c.product_id
+       WHERE ${openZohoInvoiceSql("zi")}${filterSql}
+       GROUP BY zi.invoice_id
+     ) t
      GROUP BY bucket`,
     filterParams
   ).catch(() => []);
@@ -351,9 +388,7 @@ async function getBiDashboard(filters = {}) {
   const clvByPackage = revenueByPackage.map((p) => {
     const arpu = p.customers > 0 ? p.monthlyRevenue / p.customers : 0;
     const clv =
-      monthlyChurnFraction > 0
-        ? Math.round(arpu / monthlyChurnFraction)
-        : Math.round(arpu * 24);
+      monthlyChurnFraction > 0 ? Math.round(arpu / monthlyChurnFraction) : null;
     return { package: p.package, clv };
   });
 

@@ -20,6 +20,17 @@ async function listAssignees(req, res, next) {
   }
 }
 
+async function listDueReminders(req, res, next) {
+  try {
+    const { localClock } = require("../services/noteFollowUpReminderEmails");
+    const asOf = localClock().today;
+    const reminders = await store.listDueForUser(req.user?.id, asOf);
+    return res.json({ ok: true, asOf, reminders });
+  } catch (err) {
+    return next(err);
+  }
+}
+
 async function listActionItems(req, res, next) {
   try {
     const mine =
@@ -180,6 +191,7 @@ module.exports = {
   listTypes,
   listAssignees,
   listActionItems,
+  listDueReminders,
   getActionItem,
   createActionItem,
   updateActionItem,

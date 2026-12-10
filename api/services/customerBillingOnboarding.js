@@ -18,6 +18,7 @@ const {
   computeInvoiceDueDate,
   computeTrialEndDate,
   computeSignupRecurringWindow,
+  resolveFutureRecurringStartFromDue,
   resolveZohoPaymentTerms,
 } = require("../utils/billingPeriod");
 const {
@@ -28,6 +29,7 @@ const {
   mapContextToCustomer,
   ensureRecurringSubscription,
 } = require("./customerZohoSync");
+const { isBlockingOpenInvoice } = require("../utils/mpesaInvoiceMatching");
 const integrationSnapshot = require("../repositories/integrationSnapshot.repository");
 
 const ZOHO_INVOICE_TAX_INCLUSIVE =
@@ -113,6 +115,8 @@ async function findSignupInvoiceForCustomer(contactId, customer) {
     customer_id: contactId,
     per_page: 200,
     page: 1,
+    sort_column: "date",
+    sort_order: "A",
   });
 
   const matching = (invoices || []).filter(
@@ -121,6 +125,25 @@ async function findSignupInvoiceForCustomer(contactId, customer) {
       (invoiceMatchesCustomer(inv, customer.customerNumber, prefix) ||
         (storedId && String(inv.invoice_id) === String(storedId)))
   );
+
+  const blocking = (invoices || [])
+    .filter((inv) => {
+      if (!invoiceBelongsToCurrentCustomer(inv, customer)) return false;
+      if (!isBlockingOpenInvoice(inv)) return false;
+      if (isB2BCustomer(customer)) {
+        return (
+          invoiceMatchesCustomer(inv, customer.customerNumber, prefix) ||
+          (storedId && String(inv.invoice_id) === String(storedId))
+        );
+      }
+      return true;
+    })
+    .sort((a, b) => {
+      const left = String(a.date || a.created_time || "");
+      const right = String(b.date || b.created_time || "");
+      return left.localeCompare(right);
+    });
+  if (blocking.length) return blocking[0];
 
   if (!matching.length) return null;
 
@@ -736,6 +759,9 @@ async function createSignupInvoice(customer, zohoContact, options = {}) {
  * phone / name), only link+update — do not auto-create signup or recurring
  * invoices (unless forceBilling). Use edit-customer options (or retry with
  * forceBilling) for those.
+ * options.skipSignupInvoice — existing-customer import: no signup invoice and
+ * no customer email. A recurring profile is always created from
+ * options.serviceDueDate (7 days before that due, never starting today).
  *
  * options.paymentAlreadyMade + paymentMethod — create signup invoice and
  * reconcile / mark paid based on channel:
@@ -785,7 +811,8 @@ async function onboardNewCustomerBilling(customerId, options = {}) {
       } = require("./agencyZohoBilling");
       return await syncAgencyBillingAfterManagedHouseAdded(
         ctx.agency_id,
-        customerId
+        customerId,
+        { skipSignupInvoice: options.skipSignupInvoice === true }
       );
     } catch (e) {
       try {
@@ -915,9 +942,11 @@ async function onboardNewCustomerBilling(customerId, options = {}) {
       !skipSignupInvoice &&
       (contactCreated || forceBilling || paymentAlreadyMade || retiredFormer);
 
-    // Existing-customer import: never issue or email the onboarding invoice.
-    // A Zoho contact that already existed is linked only. A contact we had to
-    // create still gets a recurring profile so later cycles can bill.
+    // Existing-customer import: never issue or email an onboarding invoice.
+    // Always create or replace the Zoho Books recurring profile from the due
+    // date they entered, including when the Zoho contact already existed.
+    // The profile starts 7 days before that due. If that day is today or
+    // earlier, the following cycle is used so Zoho does not email an invoice now.
     if (skipSignupInvoice) {
       invoice = {
         created: false,
@@ -927,28 +956,31 @@ async function onboardNewCustomerBilling(customerId, options = {}) {
         invoiceNumber: null,
         emailed: false,
       };
-      if (!contactCreated) {
+      const initialDue =
+        options.serviceDueDate || computeInvoiceDueDate(customer);
+      const scheduled = resolveFutureRecurringStartFromDue({
+        dueDate: initialDue,
+        paymentFrequency: customer.paymentFrequency,
+        customPeriodDays: customer.customPeriodDays,
+      });
+      if (!scheduled?.startDate) {
         recurring = {
           created: false,
-          skipped: true,
-          reason: "existing_zoho_contact",
+          updated: false,
+          error: "Could not schedule the next recurring invoice from the due date",
+          serviceDueDate: initialDue,
         };
       } else {
-        const initialDue =
-          options.serviceDueDate || computeInvoiceDueDate(customer);
-        const recurringWindow = computeSignupRecurringWindow({
-          signupDate: new Date(),
-          paymentFrequency: customer.paymentFrequency,
-          customPeriodDays: customer.customPeriodDays,
-        });
         try {
           recurring = await ensureRecurringSubscription(customer, zohoContact, {
-            startDate: recurringWindow.startDate,
+            startDate: scheduled.startDate,
+            recreateFromDueDate: true,
           });
           if (recurring && typeof recurring === "object") {
             recurring.serviceDueDate = initialDue;
-            recurring.nextCycleDue = recurringWindow.nextCycleDue;
-            recurring.startDate = recurringWindow.startDate;
+            recurring.nextCycleDue = scheduled.dueDate;
+            recurring.startDate = recurring.startDate || scheduled.startDate;
+            recurring.emailed = false;
           }
         } catch (e) {
           console.error("existing-customer recurring setup failed:", e.message);
@@ -957,8 +989,8 @@ async function onboardNewCustomerBilling(customerId, options = {}) {
             updated: false,
             error: e.message || "recurring_setup_failed",
             serviceDueDate: initialDue,
-            nextCycleDue: recurringWindow.nextCycleDue,
-            startDate: recurringWindow.startDate,
+            nextCycleDue: scheduled.dueDate,
+            startDate: scheduled.startDate,
           };
         }
       }
@@ -1192,13 +1224,20 @@ async function onboardNewCustomerBilling(customerId, options = {}) {
 
       // Always create/ensure recurring profile after signup invoice
       // (both advance-paid and unpaid → invoice emailed paths).
-      // First invoice due = Net 7/30. Next service due = signup + payment
-      // frequency. Recurring starts 7 days before that next due
+      // Unpaid: first invoice due = Net 7/30. Next service due = signup +
+      // payment frequency. Recurring starts 7 days before that next due
       // (e.g. created 14 Aug monthly → due 14 Sep → invoice 7 Sep).
+      // Already paid for the package: the paid period starts on the payment
+      // date, and the next due is that date plus the selected frequency.
+      const paidThrough =
+        paymentAlreadyMade && coverage.includePackage && options.paymentDate
+          ? String(options.paymentDate).slice(0, 10)
+          : null;
       const initialDue =
         options.serviceDueDate ||
         computeInvoiceDueDate(customer);
       const signupAnchor =
+        paidThrough ||
         invoice?.period?.startDate ||
         invoice?.invoiceDate ||
         new Date();
@@ -1307,9 +1346,7 @@ async function onboardNewCustomerBilling(customerId, options = {}) {
                 ? "zoho_invoice_created"
                 : "zoho_customer_linked",
         title: skipSignupInvoice
-          ? contactCreated
-            ? "Existing customer added (no onboarding invoice)"
-            : "Existing Zoho contact linked (no onboarding invoice)"
+          ? "Existing customer added (no email or onboarding invoice)"
           : linkedExisting
             ? "Existing Zoho contact linked"
             : hasTrial
@@ -1324,9 +1361,21 @@ async function onboardNewCustomerBilling(customerId, options = {}) {
         message: skipSignupInvoice
           ? `${customer.customerNumber}: ${
               contactCreated
-                ? "no Zoho match — contact created"
+                ? "Zoho contact created"
                 : "linked existing Zoho contact"
-            } — onboarding invoice not sent`
+            } — no email, no onboarding invoice${
+              recurring?.created || recurring?.updated
+                ? ` — recurring starts ${recurring.startDate || "next cycle"}${
+                    recurring.serviceDueDate
+                      ? ` (due ${String(recurring.serviceDueDate).slice(0, 10)})`
+                      : ""
+                  }`
+                : ` — recurring not created${
+                    recurring?.error || recurring?.reason
+                      ? `: ${recurring.error || recurring.reason}`
+                      : ""
+                  }`
+            }`
           : linkedExisting
             ? `${customer.customerNumber}: linked existing Zoho contact — signup/recurring skipped (use edit to bill)`
             : hasTrial
@@ -1349,7 +1398,8 @@ async function onboardNewCustomerBilling(customerId, options = {}) {
                   }`
                 : `${customer.customerNumber} linked in Zoho Books`,
         source: "zoho",
-        status: invoice.paymentError
+        status: invoice.paymentError ||
+          (skipSignupInvoice && !(recurring?.created || recurring?.updated))
           ? "failed"
           : invoice.emailed || invoice.receiptEmailed
             ? "pending"
@@ -1984,9 +2034,10 @@ async function attachZohoPaymentToSignupInvoice({
 }
 
 /**
- * Email payment receipt after advance payment is applied:
- * 1) Paid invoice PDF via Zoho invoice email (primary receipt)
- * 2) Customer payment email when Zoho supports it for the payment id
+ * Email one payment receipt after an advance payment is applied.
+ * Prefer the Zoho customer-payment receipt. Email the paid invoice only when
+ * that call does not send — sending both delivers two "Payment receipt" emails.
+ * A receipt already recorded for this signup invoice is not sent again.
  */
 async function emailAdvancePaymentReceipt({
   customer,
@@ -2040,9 +2091,43 @@ async function emailAdvancePaymentReceipt({
     `<p>Regards,<br/>Starlynx Billing</p>`,
   ].join("");
 
+  if (invoiceId && customer?.id) {
+    try {
+      const tracking = await customerStore.getCustomerById(customer.id);
+      if (
+        tracking?.zohoSignupInvoiceEmailedAt &&
+        String(tracking.zohoSignupInvoiceId || "") === invoiceId
+      ) {
+        return { emailed: false, reason: "already_recorded" };
+      }
+    } catch (e) {
+      console.warn(
+        "advance payment receipt idempotency check failed:",
+        e.message
+      );
+    }
+  }
+
+  const paymentId = payResult?.zoho_payment_id
+    ? String(payResult.zoho_payment_id)
+    : "";
   let emailed = false;
 
-  if (invoiceId) {
+  if (paymentId) {
+    try {
+      emailed = await emailCustomerPayment_JS({
+        payment_id: paymentId,
+        to_mail_ids: [toEmail],
+        cc_mail_ids: ccMailIds,
+        subject,
+        body,
+      });
+    } catch (e) {
+      console.warn("advance payment Zoho payment email failed:", e.message);
+    }
+  }
+
+  if (!emailed && invoiceId) {
     try {
       emailed = await emailInvoice_JS({
         invoice_id: invoiceId,
@@ -2051,31 +2136,18 @@ async function emailAdvancePaymentReceipt({
         subject,
         body,
       });
-      if (emailed) {
-        await customerStore.recordSignupInvoiceDelivery(customer.id, invoiceId, {
-          emailed: true,
-        });
-      }
     } catch (e) {
       console.error("advance payment invoice receipt email failed:", e.message);
     }
   }
 
-  const paymentId = payResult.zoho_payment_id
-    ? String(payResult.zoho_payment_id)
-    : "";
-  if (paymentId) {
+  if (emailed && invoiceId && customer?.id) {
     try {
-      const paymentEmailed = await emailCustomerPayment_JS({
-        payment_id: paymentId,
-        to_mail_ids: [toEmail],
-        cc_mail_ids: ccMailIds,
-        subject,
-        body,
+      await customerStore.recordSignupInvoiceDelivery(customer.id, invoiceId, {
+        emailed: true,
       });
-      if (paymentEmailed) emailed = true;
     } catch (e) {
-      console.warn("advance payment Zoho payment email failed:", e.message);
+      console.warn("advance payment receipt delivery record failed:", e.message);
     }
   }
 

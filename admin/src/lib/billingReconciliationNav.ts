@@ -27,13 +27,13 @@ export const BILLING_GAP_STATUSES = [
 ] as const;
 
 export const BILLING_GAP_ISSUE_LABELS: Record<string, string> = {
-  connected_without_payment: "Free service (overdue/unpaid)",
-  paid_but_disconnected: "Paid up, disconnected",
+  connected_without_payment: "Service on, unpaid",
+  paid_but_disconnected: "Paid, service off",
   no_zoho_link: "Not in Zoho Books",
-  recurring_invoice_stopped: "Recurring invoice stopped",
-  missing_invoice: "Missing invoice",
-  disconnected_not_invoiced: "Disconnected, not invoiced",
-  skipped_payment: "Skipped monthly payment",
+  recurring_invoice_stopped: "Invoices stopped",
+  missing_invoice: "No invoice this period",
+  disconnected_not_invoiced: "Off and not invoiced",
+  skipped_payment: "Missed a month",
   no_gaps: "No gaps",
 };
 

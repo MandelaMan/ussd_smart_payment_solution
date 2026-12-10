@@ -17,6 +17,7 @@ import {
 import { ADMIN_AUDIT_EVENT_TYPES } from "../lib/activityFeed";
 import { DataTableLoadingSkeleton, MobileCardListSkeleton } from "../components/PageSkeletons";
 import { FilterField } from "../components/module/FilterField";
+import { ModuleReportsButton } from "../components/module/ModuleReportsButton";
 import { FILTER_FLEX, FilterToolbar } from "../components/ui/FilterToolbar";
 import { EmptyState, ListPageStack } from "../components/ui/pageLayout";
 import { MobileDataCard, MobileDataList, ResponsiveListViews } from "../components/ui/MobileDataList";
@@ -338,10 +339,10 @@ export function ActivityAuditPage() {
           <ListPageStickyChrome>
             <MobilePageChrome
               title="Activity"
-              description="Admin audit of customer changes — who changed what"
               filterTitle="Filters"
               activeFilterCount={activeFilterCount}
               onClearFilters={resetFilters}
+              desktopActions={<ModuleReportsButton moduleKey="activity_audit" />}
               filterContent={
                 <ActivityFilters
                   actorUserId={actorUserId}

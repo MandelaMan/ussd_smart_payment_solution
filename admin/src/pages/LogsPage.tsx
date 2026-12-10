@@ -1,12 +1,11 @@
-import { Fragment, useCallback, useEffect, useState } from "react";
-import { useDebouncedValue } from "../hooks/useDebouncedValue";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
+import { DeferredSearchInput, useSearchQuery } from "../components/ui/DeferredSearchInput";
 import { mergeInfinitePage, useMobileViewport } from "../hooks/useMobileViewport";
 import { useTableSort } from "../hooks/useTableSort";
 import {
   Badge,
   Button,
   Flex,
-  Input,
   Table,
   Text,
 } from "@chakra-ui/react";
@@ -15,7 +14,7 @@ import {
   FiChevronRight,
   FiRefreshCw,
 } from "react-icons/fi";
-import { api, formatDateTime, type ApiCallLog } from "../lib/api";
+import { api, ApiError, formatDateTime, type ApiCallLog } from "../lib/api";
 import { LogExpandPanel } from "../components/LogExpandPanel";
 import { DataTableLoadingSkeleton, MobileCardListSkeleton } from "../components/PageSkeletons";
 import { FilterField } from "../components/module/FilterField";
@@ -67,9 +66,7 @@ export function LogsPage({ embedded = false }: { embedded?: boolean } = {}) {
   const isMobile = useMobileViewport();
   const [service, setService] = useState("");
   const [status, setStatus] = useState("");
-  const [searchInput, setSearchInput] = useState("");
-  const [search, setSearch] = useState("");
-  const debouncedSearchInput = useDebouncedValue(searchInput);
+  const { query: search, commit: commitSearch } = useSearchQuery();
   const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -82,14 +79,26 @@ export function LogsPage({ embedded = false }: { embedded?: boolean } = {}) {
     pages: 1,
   });
   const [expanded, setExpanded] = useState<number | null>(null);
+  const applySearch = (next: string) => {
+    if (!commitSearch(next)) return;
+    setPage(1);
+    setExpanded(null);
+  };
   const [retryingId, setRetryingId] = useState<number | null>(null);
   const [exporting, setExporting] = useState(false);
+  const loadRequestRef = useRef(0);
+  const loadAbortRef = useRef<AbortController | null>(null);
   const { sorts, toggleSort, sortQuery } = useTableSort<LogSortKey>({
     sortBy: "createdAt",
     sortDir: "desc",
   });
 
   const load = useCallback(async () => {
+    const requestId = ++loadRequestRef.current;
+    loadAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
+
     const append = isMobile && page > 1;
     if (append) setLoadingMore(true);
     else setLoading(true);
@@ -104,14 +113,19 @@ export function LogsPage({ embedded = false }: { embedded?: boolean } = {}) {
       if (search) params.search = search;
       params.sortBy = sortQuery.sortBy;
       params.sortDir = sortQuery.sortDir;
-      const res = await api.listLogs(params);
+      const res = await api.listLogs(params, { signal: controller.signal });
+      if (requestId !== loadRequestRef.current) return;
       setRows((prev) => mergeInfinitePage(prev, res.data, page, isMobile, (row) => row.id));
       setPagination(res.pagination);
     } catch (e) {
+      if (requestId !== loadRequestRef.current) return;
+      if (e instanceof ApiError && (e.status === 499 || /cancelled/i.test(e.message))) return;
       setError(e instanceof Error ? e.message : "Failed to load logs");
     } finally {
-      setLoading(false);
-      setLoadingMore(false);
+      if (requestId === loadRequestRef.current) {
+        setLoading(false);
+        setLoadingMore(false);
+      }
     }
   }, [page, search, status, service, sortQuery.sortBy, sortQuery.sortDir, isMobile]);
 
@@ -124,14 +138,6 @@ export function LogsPage({ embedded = false }: { embedded?: boolean } = {}) {
     setPage(1);
     setExpanded(null);
   }
-
-  useEffect(() => {
-    const next = debouncedSearchInput.trim();
-    if (next === search) return;
-    setSearch(next);
-    setPage(1);
-    setExpanded(null);
-  }, [debouncedSearchInput, search]);
 
   useEffect(() => {
     load();
@@ -242,21 +248,23 @@ export function LogsPage({ embedded = false }: { embedded?: boolean } = {}) {
                   flex={FILTER_FLEX.search}
                   minW={0}
                 >
-                  <Input
+                  <DeferredSearchInput
                     size="sm"
                     placeholder="Endpoint, customer, error…"
-                    value={searchInput}
-                    onChange={(e) => setSearchInput(e.target.value)}
+                    value={search}
+                    onChange={applySearch}
                   />
                 </FilterField>
                 <FilterField label="Service" flex={FILTER_FLEX.standard} minW={0}>
                   <SelectField
                     size="sm"
+                    persistDraft={false}
                     fieldProps={{
                       value: service,
                       onChange: (e) => {
                         setService(e.target.value);
                         setPage(1);
+                        setExpanded(null);
                       },
                     }}
                   >
@@ -269,11 +277,13 @@ export function LogsPage({ embedded = false }: { embedded?: boolean } = {}) {
                 <FilterField label="Status" flex={FILTER_FLEX.standard} minW={0}>
                   <SelectField
                     size="sm"
+                    persistDraft={false}
                     fieldProps={{
                       value: status,
                       onChange: (e) => {
                         setStatus(e.target.value);
                         setPage(1);
+                        setExpanded(null);
                       },
                     }}
                   >
@@ -288,8 +298,8 @@ export function LogsPage({ embedded = false }: { embedded?: boolean } = {}) {
             <ListPageStickyChrome>
               <MobilePageChrome
           title="Logs"
-          searchValue={searchInput}
-          onSearchChange={setSearchInput}
+          searchValue={search}
+          onSearchChange={applySearch}
           searchPlaceholder="Endpoint, customer, error…"
           sortOptions={[
             {
@@ -344,11 +354,11 @@ export function LogsPage({ embedded = false }: { embedded?: boolean } = {}) {
             minW={0}
             hideOnMobile
           >
-            <Input
+            <DeferredSearchInput
               size="sm"
               placeholder="Endpoint, customer, error…"
-              value={searchInput}
-              onChange={(e) => setSearchInput(e.target.value)}
+              value={search}
+              onChange={applySearch}
             />
           </FilterField>
           <FilterField
@@ -359,11 +369,13 @@ export function LogsPage({ embedded = false }: { embedded?: boolean } = {}) {
           >
             <SelectField
               size="sm"
+              persistDraft={false}
               fieldProps={{
                 value: service,
                 onChange: (e) => {
                   setService(e.target.value);
                   setPage(1);
+                  setExpanded(null);
                 },
               }}
             >
@@ -381,11 +393,13 @@ export function LogsPage({ embedded = false }: { embedded?: boolean } = {}) {
           >
             <SelectField
               size="sm"
+              persistDraft={false}
               fieldProps={{
                 value: status,
                 onChange: (e) => {
                   setStatus(e.target.value);
                   setPage(1);
+                  setExpanded(null);
                 },
               }}
             >
@@ -407,14 +421,14 @@ export function LogsPage({ embedded = false }: { embedded?: boolean } = {}) {
       ) : null}
 
       <DataTableCard
-        loading={loading && rows.length === 0}
+        loading={loading && !loadingMore}
         loadingMore={loadingMore}
         loadedCount={rows.length}
         pagination={pagination}
         onPageChange={setPage}
         itemLabel="logs"
       >
-        {loading && rows.length === 0 ? (
+        {loading && !loadingMore ? (
           <ResponsiveListViews
             fill
             mobile={<MobileCardListSkeleton fill variant="card" fieldCount={2} />}

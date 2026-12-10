@@ -143,18 +143,20 @@ function mapStoredPayment(row) {
   };
 }
 
+function amountFromRecurringPayload(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const total = Number(raw.total);
+  if (Number.isFinite(total)) return total;
+  const bcyTotal = Number(raw.bcy_total);
+  if (Number.isFinite(bcyTotal)) return bcyTotal;
+  return null;
+}
+
 function mapStoredRecurring(row) {
+  const raw = parseJson(row.raw_json, {});
   let status = row.status || null;
-  if ((!status || status === "unknown") && row.raw_json) {
-    try {
-      const raw =
-        typeof row.raw_json === "string"
-          ? JSON.parse(row.raw_json)
-          : row.raw_json;
-      status = raw?.recurrence_status || raw?.status || status;
-    } catch {
-      /* ignore */
-    }
+  if ((!status || status === "unknown") && raw && typeof raw === "object") {
+    status = raw.recurrence_status || raw.status || status;
   }
   return {
     id: String(row.recurring_invoice_id),
@@ -162,6 +164,7 @@ function mapStoredRecurring(row) {
     recurrence_status: status || "unknown",
     nextInvoiceDate: row.next_invoice_date || null,
     lastSentDate: row.last_sent_date || null,
+    total: amountFromRecurringPayload(raw),
   };
 }
 
@@ -456,11 +459,24 @@ async function loadCustomerBillingSnapshot(customerId, options = {}) {
     payments.length > 0;
 
   const hasData = hasZoho || Boolean(tispRow);
+  let zohoContactStatus = null;
+  if (contactRow?.raw_json) {
+    try {
+      const raw =
+        typeof contactRow.raw_json === "string"
+          ? JSON.parse(contactRow.raw_json)
+          : contactRow.raw_json;
+      zohoContactStatus = raw?.status || null;
+    } catch {
+      zohoContactStatus = null;
+    }
+  }
 
   return {
     hasData,
     stale: Boolean(contactRow && !contactFresh),
     zohoContactId: contactRow?.zoho_contact_id || null,
+    zohoContactStatus,
     creditBalance:
       contactRow?.credit_balance != null ? Number(contactRow.credit_balance) : 0,
     invoices,

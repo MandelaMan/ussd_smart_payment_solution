@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { CONNECTIVITY_RESTORED_EVENT } from "../lib/connectivity";
+import { useScreenActive } from "../lib/screenActivity";
 
 /** Poll interval for live Home dashboards while the tab is visible. */
 export const LIVE_REFRESH_INTERVAL_MS = 15_000;
@@ -14,6 +15,20 @@ export function useVisibilityRefresh(onRefresh: () => void, intervalMs = 0) {
   const onRefreshRef = useRef(onRefresh);
   onRefreshRef.current = onRefresh;
   const readyRef = useRef(false);
+  const screenActive = useScreenActive();
+  const screenActiveRef = useRef(screenActive);
+  screenActiveRef.current = screenActive;
+  const wasActiveRef = useRef(false);
+
+  useEffect(() => {
+    if (!screenActive) return;
+    if (!wasActiveRef.current) {
+      wasActiveRef.current = true;
+      return;
+    }
+    if (!readyRef.current) return;
+    onRefreshRef.current();
+  }, [screenActive]);
 
   useEffect(() => {
     // Skip the first focus/visibility burst after mount.
@@ -23,6 +38,7 @@ export function useVisibilityRefresh(onRefresh: () => void, intervalMs = 0) {
 
     const refresh = () => {
       if (!readyRef.current) return;
+      if (!screenActiveRef.current) return;
       if (document.visibilityState !== "visible") return;
       onRefreshRef.current();
     };

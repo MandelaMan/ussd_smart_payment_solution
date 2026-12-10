@@ -8,6 +8,83 @@ export type VersionEntry = {
 /** Product versioning log — feature releases only (newest first). */
 export const VERSION_LOG: VersionEntry[] = [
   {
+    version: "1.30.0",
+    date: "2026-11-25",
+    title: "DSTV partner reports stay DSTV-only",
+    features: [
+      "DSTV partners only see DSTV operational reports: IUC roster, DSTV by POP/building, CAM cards, active/disconnected, and package mix.",
+      "Internal finance, churn, occupancy, and internet collection reports are hidden from the DSTV partner catalog.",
+      "DSTV accounts can be filtered by POP and building. C2B/B2B type is not shown to DSTV partners.",
+      "DSTV partner filter bar keeps Search, POP, Building, DSTV package category, and Status only.",
+      "Partner reports never expose contact columns (name, phone, email, unit, and similar).",
+      "DSTV partner reports show each building's DSTV partner amount (default KES 3,370) — not retail package prices — and totals use those rates.",
+      "DSTV partner overview Expected (30/90 days) uses each building's DSTV partner amount, not retail invoice prices.",
+      "Admins revise per-building DSTV partner amounts and CAM cards when creating or editing a building in Buildings.",
+    ],
+  },
+  {
+    version: "1.29.0",
+    date: "2026-11-25",
+    title: "Apartonet IPTV on the customer list",
+    features: [
+      "Bulk selection can create real Startlyx media-server accounts for Apartonet and Apartonet + DSTV customers.",
+      "Creating a new Apartonet or Apartonet + DSTV customer also provisions a real media-server account (default package from IPTV settings).",
+      "Upgrade, downgrade, and package edits re-check Apartonet vs Apartonet + DSTV and create, update, or disconnect the media-server account to match.",
+      "A normal disconnect or subscription cancel also disconnects that customer on the media server when an IPTV account exists.",
+      "The overdue TISP job and billing-gap suspend also disconnect Apartonet customers on the media server when service is suspended.",
+      "IPTV Users marks only customer-number usernames as Real, and hides Use in test on those rows.",
+    ],
+  },
+  {
+    version: "1.28.0",
+    date: "2026-11-10",
+    title: "Reminders stay up when they are due",
+    features: [
+      "A tagged reminder stays at the top of the app from the due date until it is marked done.",
+      "The tagged person gets one email the day before that date.",
+    ],
+  },
+  {
+    version: "1.27.0",
+    date: "2026-11-10",
+    title: "Reinstate a cancelled customer",
+    features: [
+      "A cancelled customer can be put back in service from the customer menu.",
+      "Zoho is checked first. An open invoice keeps its due date. When none is found, you can create an invoice and send it to reinstate service.",
+      "Zoho Books is marked active again and the recurring invoice is recreated. TISP service runs until the due date you choose.",
+      "The collection reminder is closed and the ONU or decoders stay in the unit.",
+    ],
+  },
+  {
+    version: "1.26.0",
+    date: "2026-11-10",
+    title: "Cancel now, collect equipment a month later",
+    features: [
+      "Cancelling a customer marks them inactive in Zoho Books, deletes the recurring invoice, and stops TISP service immediately.",
+      "The ONU and any DSTV decoders stay in the unit for one month. A reminder due that day lists exactly what that package leaves behind.",
+      "If a new tenant takes the unit before then, the collection reminder is closed and the equipment stays.",
+    ],
+  },
+  {
+    version: "1.25.0",
+    date: "2026-11-03",
+    title: "API keys for outside tools and agents",
+    features: [
+      "Settings → API keys issues a bearer key for /api/v1. The secret is shown once and stored only as a hash.",
+      "A key can read customers, payments, packages, buildings, and leads, and can create a lead. Refunds, disconnects, passwords, and settings stay on the admin session.",
+      "Each key is limited to scopes the owner already has, plus an optional expiry, IP allowlist, and per-minute rate limit.",
+    ],
+  },
+  {
+    version: "1.24.0",
+    date: "2026-10-09",
+    title: "Building sales pipeline",
+    features: [
+      "Building pipeline tracks sites from first find through contact, proposal, agreement, and onboarding",
+      "A won lead can be turned into a building on a POP, or linked to a building that already exists",
+    ],
+  },
+  {
     version: "1.23.0",
     date: "2026-09-24",
     title: "Customer cancellation report",

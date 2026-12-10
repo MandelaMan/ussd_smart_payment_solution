@@ -1,5 +1,6 @@
 const express = require("express");
 const {
+  loginNotice,
   login,
   logout,
   me,
@@ -37,6 +38,7 @@ function noStoreCache(_req, res, next) {
 }
 
 router.use(noStoreCache);
+router.get("/login-notice", loginNotice);
 router.post("/login", authApiLimiter, loginLimiter, login);
 router.post(
   "/recover-account",

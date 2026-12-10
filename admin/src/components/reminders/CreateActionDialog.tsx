@@ -21,7 +21,7 @@ import { DateField } from "../ui/DateField";
 import { SelectField } from "../ui/SelectField";
 import { RowCheckbox } from "../ui/RowCheckbox";
 import { toaster } from "../ui/toaster";
-import { useDebouncedValue } from "../../hooks/useDebouncedValue";
+import { DeferredSearchInput } from "../ui/DeferredSearchInput";
 import { useAuth } from "../../lib/authContext";
 import { normalizeRole } from "../../lib/rbac";
 import { useNotifications } from "../notifications/NotificationProvider";
@@ -39,6 +39,15 @@ type Props = {
   customer?: PrefillCustomer | Customer | null;
 };
 
+function toPrefill(customer?: PrefillCustomer | Customer | null): PrefillCustomer | null {
+  if (!customer) return null;
+  return {
+    id: customer.id,
+    customerNumber: customer.customerNumber ?? undefined,
+    fullName: customer.fullName ?? undefined,
+  };
+}
+
 export function CreateActionDialog({ open, onClose, onCreated, customer }: Props) {
   const { user } = useAuth();
   const { refresh: refreshNotifications } = useNotifications();
@@ -54,9 +63,8 @@ export function CreateActionDialog({ open, onClose, onCreated, customer }: Props
   const [notifyCustomer, setNotifyCustomer] = useState(false);
   const [saving, setSaving] = useState(false);
   const [search, setSearch] = useState("");
-  const [picked, setPicked] = useState<PrefillCustomer | null>(customer || null);
+  const [picked, setPicked] = useState<PrefillCustomer | null>(() => toPrefill(customer));
   const [results, setResults] = useState<PrefillCustomer[]>([]);
-  const debouncedSearch = useDebouncedValue(search, 250);
 
   const selectedType = useMemo(
     () => types.find((t) => t.key === typeKey) || null,
@@ -75,7 +83,7 @@ export function CreateActionDialog({ open, onClose, onCreated, customer }: Props
     setNotifyCustomer(false);
     setSearch("");
     setResults([]);
-    setPicked(customer || null);
+    setPicked(toPrefill(customer));
     void api.listActionTypes().then((res) => {
       setTypes(res.types || []);
       if (res.types?.length && !res.types.some((t) => t.key === "customer_move_out")) {
@@ -97,7 +105,7 @@ export function CreateActionDialog({ open, onClose, onCreated, customer }: Props
 
   useEffect(() => {
     if (!open || customer) return;
-    const q = debouncedSearch.trim();
+    const q = search.trim();
     if (q.length < 2) {
       setResults([]);
       return;
@@ -111,7 +119,7 @@ export function CreateActionDialog({ open, onClose, onCreated, customer }: Props
           (res.data || []).map((c) => ({
             id: c.id,
             customerNumber: c.customerNumber,
-            fullName: c.fullName,
+            fullName: c.fullName ?? undefined,
           }))
         );
       })
@@ -121,7 +129,7 @@ export function CreateActionDialog({ open, onClose, onCreated, customer }: Props
     return () => {
       cancelled = true;
     };
-  }, [debouncedSearch, open, customer]);
+  }, [search, open, customer]);
 
   function addExtra() {
     const label = extraStep.trim();
@@ -184,12 +192,8 @@ export function CreateActionDialog({ open, onClose, onCreated, customer }: Props
   return (
     <AppDialog open={open} onOpenChange={(d) => !d.open && onClose()} maxW="lg">
       <Box px={5} py={4} overflowY="auto">
-        <Text fontWeight="semibold" mb={1} pr={8}>
+        <Text fontWeight="semibold" mb={4} pr={8}>
           New reminder
-        </Text>
-        <Text fontSize="sm" color="fg.muted" mb={4}>
-          Tag teammates so they get a notification bubble. Customer-linked
-          reminders also send the customer an email.
         </Text>
 
         <Stack gap={3}>
@@ -208,11 +212,6 @@ export function CreateActionDialog({ open, onClose, onCreated, customer }: Props
                 </option>
               ))}
             </SelectField>
-            {selectedType?.description ? (
-              <Text fontSize="xs" color="fg.muted" mt={1}>
-                {selectedType.description}
-              </Text>
-            ) : null}
           </Field.Root>
 
           {customer ? (
@@ -255,12 +254,13 @@ export function CreateActionDialog({ open, onClose, onCreated, customer }: Props
                 </Flex>
               ) : (
                 <>
-                  <Input
+                  <DeferredSearchInput
                     size="md"
                     h="40px"
+                    delayMs={250}
                     placeholder="Search name or account number"
                     value={search}
-                    onChange={(e) => setSearch(e.target.value)}
+                    onChange={setSearch}
                   />
                   {results.length ? (
                     <Stack gap={0} mt={1} borderWidth="1px" borderRadius="md" overflow="hidden">

@@ -16,10 +16,7 @@ export const PAGE_STACK_GAP = { base: 3, lg: 3 } as const;
 export const mobileStickyHeaderProps = {
   bg: { base: "bg.panel", lg: "transparent" },
   px: { base: 4, lg: 0 },
-  pt: {
-    base: "max(0.75rem, calc(env(safe-area-inset-top, 0px) + 0.35rem))",
-    lg: 0,
-  },
+  pt: { base: "calc(0.75rem + var(--app-safe-top, 0px))", lg: 0 },
   pb: { base: 3, lg: 0 },
   borderBottomWidth: { base: "1px", lg: "0px" },
   borderBottomColor: "border.muted",

@@ -35,12 +35,23 @@ async function ensureReqPermissionSet(req) {
 }
 
 /**
+ * Cookie administrators bypass permission lists.
+ * API keys never do — a key owned by an administrator is limited to its scopes.
+ */
+function unconstrainedAdmin(req) {
+  if (!req?.user) return false;
+  if (req.authMethod === "api_key") return false;
+  return isAdministrator(req.user.role);
+}
+
+/**
  * True when the authenticated user may perform `key`.
  * Administrators always pass; other users need the key on this request.
+ * API-key calls are scoped even when the key owner is an administrator.
  */
 function hasReqPermission(req, key) {
   if (!req?.user || !key) return false;
-  if (isAdministrator(req.user.role)) return true;
+  if (unconstrainedAdmin(req)) return true;
   if (req.userPermissionSet instanceof Set) {
     return req.userPermissionSet.has(key);
   }
@@ -61,7 +72,7 @@ function requirePermission(...keys) {
         return res.status(401).json({ error: "Authentication required" });
       }
       if (!required.length) return next();
-      if (isAdministrator(req.user.role)) return next();
+      if (unconstrainedAdmin(req)) return next();
 
       const set = await ensureReqPermissionSet(req);
       const ok = required.some((k) => set.has(k));
@@ -85,7 +96,7 @@ function requireAllPermissions(...keys) {
       if (!req.user) {
         return res.status(401).json({ error: "Authentication required" });
       }
-      if (isAdministrator(req.user.role)) return next();
+      if (unconstrainedAdmin(req)) return next();
       const set = await ensureReqPermissionSet(req);
       for (const key of required) {
         if (!set.has(key)) {
@@ -107,7 +118,7 @@ function requireAdministrator(req, res, next) {
   if (!req.user) {
     return res.status(401).json({ error: "Authentication required" });
   }
-  if (!isAdministrator(req.user.role)) {
+  if (req.authMethod === "api_key" || !isAdministrator(req.user.role)) {
     return res.status(403).json({ error: "Administrator role required" });
   }
   return next();

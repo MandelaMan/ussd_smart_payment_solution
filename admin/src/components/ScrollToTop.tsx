@@ -1,6 +1,10 @@
 import { useEffect } from "react";
 import { useLocation } from "react-router-dom";
 
+function isShown(el: HTMLElement) {
+  return el.getClientRects().length > 0;
+}
+
 /** Jump the app's main scroll pane (and window) to the top. */
 export function scrollAppToTop() {
   const main = document.querySelector<HTMLElement>("[data-app-scroll-root]");
@@ -10,6 +14,8 @@ export function scrollAppToTop() {
     main.scrollLeft = 0;
   }
   document.querySelectorAll<HTMLElement>("[data-list-table-scroll]").forEach((el) => {
+    // Hidden kept-alive screens keep their own scroll position.
+    if (!isShown(el)) return;
     el.scrollTo({ top: 0, left: 0, behavior: "auto" });
     el.scrollTop = 0;
   });

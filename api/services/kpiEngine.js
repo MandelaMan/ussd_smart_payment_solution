@@ -5,25 +5,50 @@
  * Do not re-implement MRR / ARPU / collection rate / churn elsewhere.
  *
  * Definitions (canonical):
- * - MRR: sum of frequency-normalized package_price for status=active customers
- * - ARR: MRR × 12
- * - ARPU: MRR / active customers
- * - Revenue (collected): SUCCESS M-Pesa amounts plus each Zoho payment_id once
- *   (agency remittances are stored on every customer of that Zoho contact)
- * - Collection Rate: Revenue(collected in period) / MRR × 100
- *   (period collections vs current monthly recurring obligation)
- * - Outstanding Balance: SUM(zoho balance_due > 0)
- * - Expected Collections: upcoming invoice forecast anticipatedAmount (horizon days)
- * - Churn Rate: cancelled-in-period / (active + cancelled-in-period) × 100
- * - Active Customers: status = active
- * - Suspended Customers: active account with suspended/unknown TISP subscription
- * - CLV: ARPU / monthlyChurnFraction; if churn=0 → ARPU × 24
- * - Payment Success Rate: SUCCESS txns / all txns in period × 100
- * - Average Days to Pay: avg (payment_date - invoice_date) for paid Zoho invoices in period
+ * - MRR (booked): frequency-normalized package_price for status=active accounts
+ * - MRR (in service): same, limited to subscription_status = active
+ * - ARR: MRR × 12 (booked, unless a caller asks for in-service)
+ * - ARPU: MRR / active customers (booked). In-service ARPU uses in-service MRR.
+ * - Revenue (collected): each Zoho payment_id once, plus M-Pesa SUCCESS receipts
+ *   that are not already a Zoho reference (agency remittances are copied onto
+ *   every customer of that contact and must not be summed per house)
+ * - Collection rate: amount paid on invoices raised in the period ÷ those invoices.
+ *   Cash collected in the period is separate — it also includes older debt.
+ *   Void and draft documents are not invoices. Null when nothing was raised.
+ * - Outstanding: one balance per open Zoho invoice (void/draft excluded)
+ * - Overdue: open balance whose due date is before today
+ * - Expected collections: upcoming invoice forecast anticipatedAmount
+ * - Churn: cancellations dated in the period (cancel event, else move-out,
+ *   else updated_at) / (active + those cancellations)
+ * - Active customers: status = active
+ * - In service: active account whose subscription status is active
+ * - Suspended: active account that is not in service (TISP suspended, not on
+ *   TISP, unknown, or otherwise not live)
+ * - CLV: ARPU / monthly churn. Null when the period has no churn — a 24-month
+ *   placeholder is not a measured lifetime value.
+ * - Gateway payment success: SUCCESS M-Pesa attempts / all M-Pesa attempts.
+ *   Null when there were no gateway attempts (do not report 0%).
+ * - Invoice settlement: raised invoices with no balance left / invoices raised
+ * - Average days to pay: payment date minus invoice date, using the invoice
+ *   number stored on the Zoho payment payload
  */
 
 const { query } = require("../config/db");
-const { zohoDistinctPaymentsSql } = require("../utils/collectedRevenueSql");
+const {
+  periodCollectionsSql,
+  collectionDateParams,
+  openZohoInvoiceSql,
+  raisedZohoInvoiceSql,
+} = require("../utils/collectedRevenueSql");
+
+/** Cancel moment: the cancel event, else the move-out row, else the account update. */
+const CANCEL_AT_EXPR = `COALESCE(
+  (SELECT MAX(e.created_at) FROM customer_events e
+    WHERE e.customer_id = c.id AND e.event_type = 'cancel'),
+  (SELECT MAX(h.moved_out_at) FROM apartment_history h
+    WHERE h.customer_id = c.id AND h.reason = 'cancel'),
+  c.updated_at
+)`;
 
 const METRIC_DICTIONARY = [
   { key: "mrr", label: "Monthly Recurring Revenue (MRR)", unit: "KES" },
@@ -104,9 +129,10 @@ function computeArpu(mrr, activeCustomers) {
   return active > 0 ? round0((Number(mrr) || 0) / active) : 0;
 }
 
-function computeCollectionRate(collected, mrr) {
-  const expected = Number(mrr) || 0;
-  if (expected <= 0) return 0;
+/** Cash collected ÷ invoices raised. Null when the period raised nothing. */
+function computeCollectionRate(collected, invoiced) {
+  const expected = Number(invoiced) || 0;
+  if (expected <= 0) return null;
   return round1(((Number(collected) || 0) / expected) * 100);
 }
 
@@ -120,7 +146,7 @@ function computeChurnRate(churned, active) {
 function computeClv(arpu, churnRatePct) {
   const monthlyChurnFraction = (Number(churnRatePct) || 0) / 100;
   if (monthlyChurnFraction > 0) return round0((Number(arpu) || 0) / monthlyChurnFraction);
-  return round0((Number(arpu) || 0) * 24);
+  return null;
 }
 
 /**
@@ -156,6 +182,9 @@ function buildCustomerFilters(filters = {}) {
   } else if (filters.hasDstv === "false" || filters.hasDstv === false) {
     clauses.push("(p.has_dstv = 0 OR p.has_dstv IS NULL)");
   }
+  if (filters.excludeB2b) {
+    clauses.push("UPPER(COALESCE(c.customer_type, '')) <> 'B2B'");
+  }
   if (filters.internetOnly === "true") {
     clauses.push("(p.has_dstv = 0 OR p.has_dstv IS NULL)");
   } else if (filters.internetTv === "true") {
@@ -182,8 +211,7 @@ async function getKpiSnapshot(filters = {}, rangeInput = {}) {
     [mrrRow],
     [revenueNow],
     [revenuePrev],
-    [zohoRevenueNow],
-    [zohoRevenuePrev],
+    [invoicedRow],
     [outstanding],
     [dstvRow],
     [paymentMix],
@@ -205,7 +233,7 @@ async function getKpiSnapshot(filters = {}, rangeInput = {}) {
           THEN 1 ELSE 0 END) AS suspended,
         SUM(CASE WHEN c.status = 'active' AND (LOWER(c.subscription_status) LIKE '%disconnect%' OR LOWER(c.subscription_status) LIKE '%inactive%') THEN 1 ELSE 0 END) AS disconnected,
         SUM(CASE WHEN c.created_at >= ? AND c.created_at <= ? THEN 1 ELSE 0 END) AS new_customers,
-        SUM(CASE WHEN c.status = 'cancelled' AND c.updated_at >= ? AND c.updated_at <= ? THEN 1 ELSE 0 END) AS churned
+        SUM(CASE WHEN c.status = 'cancelled' AND ${CANCEL_AT_EXPR} >= ? AND ${CANCEL_AT_EXPR} <= ? THEN 1 ELSE 0 END) AS churned
        FROM customers c
        LEFT JOIN products p ON p.id = c.product_id
        WHERE 1=1${filterSql}`,
@@ -214,7 +242,7 @@ async function getKpiSnapshot(filters = {}, rangeInput = {}) {
     query(
       `SELECT
         SUM(CASE WHEN c.created_at >= ? AND c.created_at <= ? THEN 1 ELSE 0 END) AS new_customers,
-        SUM(CASE WHEN c.status = 'cancelled' AND c.updated_at >= ? AND c.updated_at <= ? THEN 1 ELSE 0 END) AS churned,
+        SUM(CASE WHEN c.status = 'cancelled' AND ${CANCEL_AT_EXPR} >= ? AND ${CANCEL_AT_EXPR} <= ? THEN 1 ELSE 0 END) AS churned,
         SUM(CASE WHEN c.status = 'active' THEN 1 ELSE 0 END) AS active
        FROM customers c
        LEFT JOIN products p ON p.id = c.product_id
@@ -222,52 +250,68 @@ async function getKpiSnapshot(filters = {}, rangeInput = {}) {
       [...prevDateParams, ...prevDateParams, ...filterParams]
     ),
     query(
-      `SELECT COALESCE(SUM(${MRR_EXPR}), 0) AS mrr
+      `SELECT COALESCE(SUM(${MRR_EXPR}), 0) AS mrr,
+              COALESCE(SUM(CASE
+                WHEN LOWER(TRIM(COALESCE(c.subscription_status, ''))) = 'active' THEN ${MRR_EXPR}
+                ELSE 0 END), 0) AS mrr_in_service
        FROM customers c
        LEFT JOIN products p ON p.id = c.product_id
        WHERE c.status = 'active'${filterSql}`,
       filterParams
     ),
     query(
-      `SELECT COALESCE(SUM(CASE WHEN pt.status = 'SUCCESS' THEN pt.amount ELSE 0 END), 0) AS revenue
-       FROM payment_transactions pt
-       JOIN customers c ON UPPER(c.customer_number) = UPPER(pt.account_reference)
-       LEFT JOIN products p ON p.id = c.product_id
-       WHERE pt.created_at >= ? AND pt.created_at <= ?${filterSql}`,
-      [...dateParams, ...filterParams]
-    ),
-    query(
-      `SELECT COALESCE(SUM(CASE WHEN pt.status = 'SUCCESS' THEN pt.amount ELSE 0 END), 0) AS revenue
-       FROM payment_transactions pt
-       JOIN customers c ON UPPER(c.customer_number) = UPPER(pt.account_reference)
-       LEFT JOIN products p ON p.id = c.product_id
-       WHERE pt.created_at >= ? AND pt.created_at <= ?${filterSql}`,
-      [...prevDateParams, ...filterParams]
-    ),
-    query(
-      `SELECT COALESCE(SUM(zp.amount), 0) AS revenue
-       FROM ${zohoDistinctPaymentsSql("WHERE payment_date >= ? AND payment_date <= ?")} zp
-       JOIN customers c ON c.id = zp.customer_id
+      `SELECT COALESCE(SUM(pay.amount), 0) AS revenue
+       FROM ${periodCollectionsSql()} pay
+       JOIN customers c ON c.id = pay.customer_id
        LEFT JOIN products p ON p.id = c.product_id
        WHERE 1=1${filterSql}`,
+      [...collectionDateParams(range.from, range.to), ...filterParams]
+    ),
+    query(
+      `SELECT COALESCE(SUM(pay.amount), 0) AS revenue
+       FROM ${periodCollectionsSql()} pay
+       JOIN customers c ON c.id = pay.customer_id
+       LEFT JOIN products p ON p.id = c.product_id
+       WHERE 1=1${filterSql}`,
+      [...collectionDateParams(prev.from, prev.to), ...filterParams]
+    ),
+    query(
+      `SELECT
+         COALESCE(SUM(t.total), 0) AS invoiced,
+         COALESCE(SUM(t.balance_due), 0) AS still_due,
+         COUNT(*) AS invoice_count,
+         COALESCE(SUM(CASE WHEN t.balance_due <= 0.5 THEN 1 ELSE 0 END), 0) AS settled_count
+       FROM (
+         SELECT zi.invoice_id,
+                MAX(zi.total) AS total,
+                MAX(GREATEST(COALESCE(zi.balance_due, 0), 0)) AS balance_due
+         FROM zoho_customer_invoices zi
+         JOIN customers c ON c.id = zi.customer_id
+         LEFT JOIN products p ON p.id = c.product_id
+         WHERE zi.invoice_date >= ? AND zi.invoice_date <= ?
+           AND ${raisedZohoInvoiceSql("zi")}${filterSql}
+         GROUP BY zi.invoice_id
+       ) t`,
       [range.from, range.to, ...filterParams]
-    ),
+    ).catch(() => [{ invoiced: 0, still_due: 0, invoice_count: 0, settled_count: 0 }]),
     query(
-      `SELECT COALESCE(SUM(zp.amount), 0) AS revenue
-       FROM ${zohoDistinctPaymentsSql("WHERE payment_date >= ? AND payment_date <= ?")} zp
-       JOIN customers c ON c.id = zp.customer_id
-       LEFT JOIN products p ON p.id = c.product_id
-       WHERE 1=1${filterSql}`,
-      [prev.from, prev.to, ...filterParams]
-    ),
-    query(
-      `SELECT COALESCE(SUM(zi.balance_due), 0) AS outstanding
-       FROM zoho_customer_invoices zi
-       JOIN customers c ON c.id = zi.customer_id
-       LEFT JOIN products p ON p.id = c.product_id
-       WHERE zi.balance_due > 0${filterSql}`,
+      `SELECT
+         COALESCE(SUM(t.balance_due), 0) AS outstanding,
+         COALESCE(SUM(CASE WHEN t.overdue = 1 THEN t.balance_due ELSE 0 END), 0) AS overdue
+       FROM (
+         SELECT zi.invoice_id,
+                MAX(zi.balance_due) AS balance_due,
+                MAX(CASE
+                  WHEN COALESCE(zi.due_date, zi.invoice_date) < CURDATE() THEN 1
+                  ELSE 0 END) AS overdue
+         FROM zoho_customer_invoices zi
+         JOIN customers c ON c.id = zi.customer_id
+         LEFT JOIN products p ON p.id = c.product_id
+         WHERE ${openZohoInvoiceSql("zi")}${filterSql}
+         GROUP BY zi.invoice_id
+       ) t`,
       filterParams
-    ).catch(() => [{ outstanding: 0 }]),
+    ).catch(() => [{ outstanding: 0, overdue: 0 }]),
     query(
       `SELECT
         SUM(CASE WHEN c.status = 'active' AND p.has_dstv = 1 THEN 1 ELSE 0 END) AS tv_subscribers
@@ -287,15 +331,26 @@ async function getKpiSnapshot(filters = {}, rangeInput = {}) {
       [...dateParams, ...filterParams]
     ).catch(() => [{ total_txns: 0, success_txns: 0 }]),
     query(
-      `SELECT AVG(DATEDIFF(zp.payment_date, zi.invoice_date)) AS avg_days
-       FROM zoho_customer_payments zp
-       JOIN zoho_customer_invoices zi ON zi.invoice_id = zp.invoice_id
-       JOIN customers c ON c.id = zp.customer_id
-       LEFT JOIN products p ON p.id = c.product_id
-       WHERE zp.payment_date >= ? AND zp.payment_date <= ?
-         AND zi.invoice_date IS NOT NULL
-         AND zp.payment_date IS NOT NULL${filterSql}`,
-      [...dateParams, ...filterParams]
+      `SELECT AVG(DATEDIFF(p.payment_date, i.invoice_date)) AS avg_days
+       FROM (
+         SELECT payment_id,
+                MIN(payment_date) AS payment_date,
+                MAX(NULLIF(TRIM(JSON_UNQUOTE(JSON_EXTRACT(raw_json, '$.invoice_numbers'))), '')) AS invoice_numbers
+         FROM zoho_customer_payments
+         WHERE payment_date >= ? AND payment_date <= ?
+           AND payment_id IS NOT NULL AND TRIM(payment_id) <> ''
+         GROUP BY payment_id
+       ) p
+       JOIN (
+         SELECT invoice_number, MIN(invoice_date) AS invoice_date
+         FROM zoho_customer_invoices
+         WHERE invoice_number IS NOT NULL AND TRIM(invoice_number) <> ''
+           AND invoice_date IS NOT NULL
+         GROUP BY invoice_number
+       ) i ON i.invoice_number = TRIM(SUBSTRING_INDEX(p.invoice_numbers, ',', 1))
+       WHERE p.invoice_numbers IS NOT NULL
+         AND DATEDIFF(p.payment_date, i.invoice_date) >= 0`,
+      [range.from, range.to]
     ).catch(() => [{ avg_days: null }]),
   ]);
 
@@ -306,19 +361,31 @@ async function getKpiSnapshot(filters = {}, rangeInput = {}) {
   const prevChurned = Number(prevCounts?.churned || 0);
   const prevActive = Number(prevCounts?.active || 0);
   const mrr = round0(mrrRow?.mrr);
-  const collected = Number(revenueNow?.revenue || 0) + Number(zohoRevenueNow?.revenue || 0);
-  const collectedPrev = Number(revenuePrev?.revenue || 0) + Number(zohoRevenuePrev?.revenue || 0);
+  const mrrInService = round0(mrrRow?.mrr_in_service);
+  const collected = Number(revenueNow?.revenue || 0);
+  const collectedPrev = Number(revenuePrev?.revenue || 0);
+  const invoiced = round0(invoicedRow?.invoiced);
+  const periodInvoiceBalance = round0(invoicedRow?.still_due);
+  const settledOnPeriodInvoices = Math.max(0, invoiced - periodInvoiceBalance);
+  const invoiceCount = Number(invoicedRow?.invoice_count || 0);
+  const settledInvoiceCount = Number(invoicedRow?.settled_count || 0);
   const outstandingBal = Number(outstanding?.outstanding || 0);
-  const collectionRate = computeCollectionRate(collected, mrr);
+  const overdueBal = Number(outstanding?.overdue || 0);
+  const collectionRate = computeCollectionRate(settledOnPeriodInvoices, invoiced);
   const churnRate = computeChurnRate(churned, active);
   const prevChurnRate = computeChurnRate(prevChurned, prevActive);
+  const inServiceCustomers = Number(counts?.tisp_active || 0);
   const arpu = computeArpu(mrr, active);
-  const clvEstimate = computeClv(arpu, churnRate);
+  const arpuInService = computeArpu(mrrInService, inServiceCustomers);
+  const clvEstimate = computeClv(arpuInService, churnRate);
   const arr = computeArr(mrr);
+  const arrInService = computeArr(mrrInService);
   const totalTxns = Number(paymentMix?.total_txns || 0);
   const successTxns = Number(paymentMix?.success_txns || 0);
   const paymentSuccessRate =
-    totalTxns > 0 ? round1((successTxns / totalTxns) * 100) : 0;
+    totalTxns > 0 ? round1((successTxns / totalTxns) * 100) : null;
+  const invoiceSettlementRate =
+    invoiceCount > 0 ? round1((settledInvoiceCount / invoiceCount) * 100) : null;
   const avgDaysToPay =
     avgPay?.avg_days != null ? round1(avgPay.avg_days) : null;
 
@@ -330,18 +397,29 @@ async function getKpiSnapshot(filters = {}, rangeInput = {}) {
     totalSuspendedCustomers: Number(counts?.suspended || 0),
     totalDisconnectedCustomers: Number(counts?.disconnected || 0),
     mrr,
+    mrrInService,
     arr,
+    arrInService,
     revenueCollectedThisMonth: round0(collected),
+    invoiced,
+    periodInvoiceBalance,
+    settledOnPeriodInvoices,
+    invoiceCount,
+    settledInvoiceCount,
+    invoiceSettlementRate,
     outstandingInvoiceBalance: round0(outstandingBal),
+    overdueBalance: round0(overdueBal),
     collectionRate,
     newCustomersThisMonth: newCustomers,
     customerChurnRate: churnRate,
     activeTvSubscribers: Number(dstvRow?.tv_subscribers || 0),
     arpu,
+    arpuInService,
+    inServiceCustomers,
     avgCustomerLifetimeValue: clvEstimate,
     paymentSuccessRate,
     avgDaysToPay,
-    invoiceSuccessRate: null, // requires Zoho status taxonomy; filled when invoice pipeline is complete
+    invoiceSuccessRate: invoiceSettlementRate,
     avgInstallationTimeDays: null,
     activeSupportTickets: null,
     networkUptimePct: null,
@@ -367,6 +445,8 @@ async function getExpectedCollections(options = {}) {
   const forecast = await getUpcomingInvoiceForecast({
     days,
     startDate: options.startDate,
+    endDate: options.endDate,
+    includeB2b: options.includeB2b !== false,
   });
   return {
     horizonDays: days,

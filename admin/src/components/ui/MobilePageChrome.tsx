@@ -5,7 +5,6 @@ import {
   Flex,
   Heading,
   IconButton,
-  Input,
   InputGroup,
   Text,
 } from "@chakra-ui/react";
@@ -20,6 +19,7 @@ import { scrollAppToTop } from "../ScrollToTop";
 import { NotificationBell } from "../notifications/NotificationBell";
 import { MobileFixedHeader } from "./MobileFixedHeader";
 import { mobileStickyHeaderProps } from "./pageLayout";
+import { DeferredSearchInput } from "./DeferredSearchInput";
 import { MobileFilterSheet } from "./MobileFilterSheet";
 
 export type MobileFilterChip = {
@@ -44,6 +44,8 @@ type MobilePageChromeProps = {
   chipsTrailing?: ReactNode;
   searchValue?: string;
   onSearchChange?: (value: string) => void;
+  /** Pause before `onSearchChange`. Default matches list-page search debounce. */
+  searchDelayMs?: number;
   searchPlaceholder?: string;
   /** Advanced filters rendered in a bottom sheet on mobile. */
   filterContent?: ReactNode;
@@ -76,6 +78,7 @@ export function MobilePageChrome({
   chipsTrailing,
   searchValue,
   onSearchChange,
+  searchDelayMs = 350,
   searchPlaceholder = "Search…",
   filterContent,
   activeFilterCount = 0,
@@ -89,6 +92,7 @@ export function MobilePageChrome({
   children,
 }: MobilePageChromeProps) {
   const mobileSearch = useMobileSearchOptional();
+  const bindSearchValue = mobileSearch?.bindSearchValue;
   const searchInputRef = useRef<HTMLInputElement>(null);
   const [filterOpen, setFilterOpen] = useState(false);
   const [sortOpen, setSortOpen] = useState(false);
@@ -101,9 +105,9 @@ export function MobilePageChrome({
   const activeSort = sortOptions?.find((option) => option.active);
 
   useEffect(() => {
-    if (!mobileSearch || !hasSearch) return;
-    mobileSearch.bindSearchValue(searchValue ?? "");
-  }, [mobileSearch, hasSearch, searchValue]);
+    if (!hasSearch || !bindSearchValue) return;
+    bindSearchValue(searchValue ?? "");
+  }, [hasSearch, searchValue, bindSearchValue]);
 
   useEffect(() => {
     if (!searchOpen) return;
@@ -143,17 +147,15 @@ export function MobilePageChrome({
               <FiArrowLeft size={20} />
             </IconButton>
             <InputGroup flex={1} minW={0} startElement={<FiSearch size={16} />}>
-              <Input
+              <DeferredSearchInput
                 ref={searchInputRef}
                 size="md"
                 h="44px"
                 placeholder={searchPlaceholder}
                 value={searchValue}
-                onChange={(e) => {
-                  const next = e.target.value;
-                  mobileSearch?.setSearchValue(next);
-                  onSearchChange(next);
-                }}
+                delayMs={searchDelayMs}
+                onDraftChange={(next) => mobileSearch?.setSearchValue(next)}
+                onChange={onSearchChange}
                 borderRadius="full"
                 bg="bg.muted"
                 border="none"
@@ -422,7 +424,7 @@ export function MobileFAB({
 
   const shared = {
     position: "fixed" as const,
-    bottom: `calc(${MOBILE_BOTTOM_NAV_OFFSET} + var(--app-bottom-inset, 0px))`,
+    bottom: `calc(${MOBILE_BOTTOM_NAV_OFFSET} + var(--app-fixed-bottom, 0px))`,
     right: 4,
     zIndex: 25,
     display: { base: "flex", lg: "none" } as const,

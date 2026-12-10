@@ -1,6 +1,9 @@
 const { query } = require("../config/db");
 const { liveCustomerNumber } = require("../utils/customerNumber");
-const { normalizeSubscriptionStatus } = require("../utils/subscriptionStatus");
+const {
+  normalizeSubscriptionStatus,
+  subscriptionStatusForDisplay,
+} = require("../utils/subscriptionStatus");
 const { attributeDocumentAmount, unitWeight } = require("../utils/b2bDocumentAttribution");
 const { projectRecurringDatesInSpan } = require("../utils/billingMatrixProjection");
 const {
@@ -10,16 +13,48 @@ const {
 } = require("./kpiEngine");
 const { monthYearLabel } = require("./billingForecastStore");
 const {
+  periodCollectionsSql,
+  collectionDateParams,
+  raisedZohoInvoiceSql,
+  dedupedOpenInvoiceIdsSql,
+} = require("../utils/collectedRevenueSql");
+const { formatProductNameForDisplay } = require("../utils/productNameDisplay");
+const {
+  listDstvRosterSerials,
+  formatDstvRosterSerialSlots,
+} = require("../utils/dstvSetup");
+const {
   runWithPartnerCustomerScope,
   dstvCustomerSql,
   dstvProductSql,
   dstvPaymentSql,
   kpiFiltersForPartnerScope,
 } = require("../rbac/partnerAccess");
+const { resolveReportModules } = require("../rbac/moduleReports");
+const { STAGE_LABELS } = require("./buildingPipelineRules");
+const { toCalendarDate, todayInTimeZone } = require("../utils/overdueTispDueDate");
+const {
+  DEFAULT_DSTV_PARTNER_BASE_AMOUNT,
+  resolveDstvPartnerBaseAmount,
+  envDstvPartnerBaseAmount,
+  buildingDstvPartnerAmount,
+} = require("../utils/dstvPartnerAmount");
+
+/** Per-row price fields rewritten to the DSTV partner base amount. */
+const DSTV_PARTNER_UNIT_PRICE_KEYS = new Set([
+  "package_price",
+  "price",
+  "unit_amount",
+]);
+
+function dstvPartnerAmountLabel() {
+  return "DSTV amount (KES)";
+}
 
 /**
  * Report catalog. `family` is the Reports IA grouping.
  * `category` kept for backward compatibility (= family for most).
+ * `modules` (optional) lists host modules for in-module report tabs.
  */
 const REPORT_DEFINITIONS = [
   // —— Executive ——
@@ -54,7 +89,7 @@ const REPORT_DEFINITIONS = [
   {
     id: "revenue-summary",
     title: "Revenue Summary",
-    description: "Daily revenue, transaction counts, and success/failure breakdown.",
+    description: "Cash collected by day from Zoho Books, plus M-Pesa receipts not already in Books.",
     category: "Financial",
     family: "Financial",
     dateFilter: true,
@@ -86,26 +121,35 @@ const REPORT_DEFINITIONS = [
   {
     id: "outstanding-invoices",
     title: "Outstanding Invoices",
-    description: "Zoho invoices with balance due greater than zero.",
+    description:
+      "Invoices that still have a balance, sent between the dates you choose. Each row shows whether it is unpaid or only partly paid. A past period is what you failed to collect. A future period is what you still hope to collect.",
     category: "Financial",
     family: "Financial",
-    dateFilter: false,
+    dateFilter: true,
+    defaultDateSpan: "all",
+    datePresets: "open",
+    b2bChoice: true,
   },
   {
     id: "ar-aging",
     title: "Accounts Receivable Aging",
-    description: "Outstanding invoice balances bucketed 0–30 / 31–60 / 61–90 / 90+ days.",
+    description:
+      "Open Zoho balances, each invoice once: current, then 1–30 / 31–60 / 61–90 / 90+ days past due. Filter by the dates the invoices were sent. Paid invoices are left out.",
     category: "Financial",
     family: "Financial",
-    dateFilter: false,
+    dateFilter: true,
+    defaultDateSpan: "all",
+    datePresets: "open",
+    b2bChoice: true,
   },
   {
     id: "collections-summary",
     title: "Collections Summary",
-    description: "Successful collections by day with totals for the period.",
+    description: "Retired duplicate of Revenue Summary. Cash collected by day already lives there.",
     category: "Financial",
     family: "Financial",
     dateFilter: true,
+    hidden: true,
   },
   {
     id: "revenue-by-package",
@@ -118,10 +162,11 @@ const REPORT_DEFINITIONS = [
   {
     id: "revenue-by-customer",
     title: "Revenue by Customer",
-    description: "Highest-paying customers ranked by total successful payments.",
+    description: "Retired duplicate of Top Customers by Spend.",
     category: "Financial",
     family: "Financial",
     dateFilter: true,
+    hidden: true,
   },
   {
     id: "revenue-by-region",
@@ -133,11 +178,15 @@ const REPORT_DEFINITIONS = [
   },
   {
     id: "forecast-vs-actual-revenue",
-    title: "Forecast vs Actual Revenue",
-    description: "MRR obligation vs collected revenue for the selected period.",
+    title: "Invoices Sent",
+    description:
+      "Invoices raised between the dates you choose, and whether each one was paid. A past period shows how much you failed to collect. A future period shows which are already paid and how much you still hope to collect.",
     category: "Financial",
     family: "Financial",
     dateFilter: true,
+    defaultDateSpan: "month",
+    datePresets: "collection",
+    b2bChoice: true,
   },
   {
     id: "deferred-revenue",
@@ -161,7 +210,7 @@ const REPORT_DEFINITIONS = [
   {
     id: "collection-efficiency",
     title: "Collection Efficiency",
-    description: "Daily payment success rates and collection performance.",
+    description: "Cash collected by day. Gateway success is reported only when M-Pesa attempts exist.",
     category: "Billing",
     family: "Billing",
     dateFilter: true,
@@ -178,11 +227,12 @@ const REPORT_DEFINITIONS = [
     id: "invoices-vs-payments",
     title: "Invoices vs Payments",
     description:
-      "Zoho Books invoices raised in a selected month versus Zoho payments received that month.",
+      "Invoices raised in a selected month, with whether each one was paid, set next to cash Zoho recorded that month. A past month shows what you failed to collect. A future month shows what is already paid and what you still hope to collect.",
     category: "Billing",
     family: "Billing",
     dateFilter: false,
     monthFilter: true,
+    b2bChoice: true,
   },
   {
     id: "customer-monthly-billing-matrix",
@@ -232,6 +282,43 @@ const REPORT_DEFINITIONS = [
     dateFilter: false,
   },
   {
+    id: "overdue-customers",
+    title: "Overdue Customers",
+    description:
+      "Customers with an unpaid invoice whose due date falls in a date range or a month, and that due date has already passed. Compares the invoice due date with the service due date.",
+    category: "Billing",
+    family: "Billing",
+    modules: ["billing", "customers"],
+    dateFilter: false,
+    periodChoice: true,
+  },
+  {
+    id: "due-soon-customers",
+    title: "Coming Due (1–7 days)",
+    description:
+      "Active customers with an unpaid invoice due in the next 1–7 days — still current, but about to go overdue and risk suspension. Defaults to tomorrow through a week ahead.",
+    category: "Billing",
+    family: "Billing",
+    modules: ["billing", "customers"],
+    dateFilter: true,
+    defaultDateSpan: "dueSoon",
+    datePresets: "dueSoon",
+    b2bChoice: true,
+  },
+  {
+    id: "due-soon-customers",
+    title: "Coming Due (1–7 days)",
+    description:
+      "Active customers with an unpaid invoice due in the next 1–7 days — still current, but about to go overdue and risk suspension. Defaults to tomorrow through a week ahead.",
+    category: "Billing",
+    family: "Billing",
+    modules: ["billing", "customers"],
+    dateFilter: true,
+    defaultDateSpan: "dueSoon",
+    datePresets: "dueSoon",
+    b2bChoice: true,
+  },
+  {
     id: "failed-billing",
     title: "Failed Billing",
     description: "Alias of failed payment attempts for billing ops.",
@@ -259,38 +346,53 @@ const REPORT_DEFINITIONS = [
   },
 
   // —— Forecasting ——
+  // Line-item schedule. Renewals Due, Invoice Generation Forecast, and
+  // Subscription Renewal Forecast used this same runner and are hidden below.
   {
     id: "upcoming-invoices",
     title: "Upcoming Invoice Schedule",
-    description: "Invoices scheduled in the near term and anticipated collection amount.",
+    description:
+      "Invoices scheduled between the dates you choose, and the amount expected to be collected. Renewals and trial first invoices are included.",
     category: "Forecasting",
     family: "Forecasting",
     dateFilter: false,
+    forecastWindow: true,
+    defaultHorizonDays: 7,
+    b2bChoice: true,
   },
   {
     id: "expected-collections",
     title: "Expected Collections",
     description:
-      "Forward-looking expected invoice value for the next 30 days, by month. Includes C2B recurring/trial invoices and B2B managed houses (agency discount applied).",
+      "Expected invoice value for the dates you choose, by month. Includes C2B recurring and trial invoices and B2B managed houses (agency discount applied).",
     category: "Forecasting",
     family: "Forecasting",
     dateFilter: false,
+    forecastWindow: true,
+    defaultHorizonDays: 30,
+    b2bChoice: true,
   },
   {
     id: "renewals-due",
     title: "Renewals Due",
-    description: "Customers with upcoming recurring invoice dates.",
+    description: "Retired duplicate of Upcoming Invoice Schedule.",
     category: "Forecasting",
     family: "Forecasting",
     dateFilter: false,
+    forecastWindow: true,
+    defaultHorizonDays: 30,
+    b2bChoice: true,
+    hidden: true,
   },
   {
     id: "mrr-arr-forecast",
     title: "MRR / ARR Forecast",
-    description: "Current secured MRR and ARR from the metric engine.",
+    description:
+      "Current booked MRR and ARR. A snapshot of today's run-rate, not a date projection.",
     category: "Forecasting",
     family: "Forecasting",
     dateFilter: false,
+    b2bChoice: true,
   },
   {
     id: "at-risk-revenue",
@@ -299,6 +401,7 @@ const REPORT_DEFINITIONS = [
     category: "Forecasting",
     family: "Forecasting",
     dateFilter: false,
+    b2bChoice: true,
   },
   {
     id: "cash-flow-projection",
@@ -312,26 +415,38 @@ const REPORT_DEFINITIONS = [
   {
     id: "invoice-generation-forecast",
     title: "Invoice Generation Forecast",
-    description: "Same horizon as upcoming invoices — scheduled invoice count and value.",
+    description: "Retired duplicate of Upcoming Invoice Schedule.",
     category: "Forecasting",
     family: "Forecasting",
     dateFilter: false,
+    forecastWindow: true,
+    defaultHorizonDays: 7,
+    b2bChoice: true,
+    hidden: true,
   },
   {
     id: "subscription-renewal-forecast",
     title: "Subscription Renewal Forecast",
-    description: "Renewals due in the next 30 days.",
+    description: "Retired duplicate of Upcoming Invoice Schedule.",
     category: "Forecasting",
     family: "Forecasting",
     dateFilter: false,
+    forecastWindow: true,
+    defaultHorizonDays: 30,
+    b2bChoice: true,
+    hidden: true,
   },
   {
     id: "revenue-forecast",
     title: "Revenue Forecast",
-    description: "Expected collections vs current MRR obligation.",
+    description:
+      "Expected collections for the dates you choose, set next to current MRR and open receivables.",
     category: "Forecasting",
     family: "Forecasting",
     dateFilter: false,
+    forecastWindow: true,
+    defaultHorizonDays: 30,
+    b2bChoice: true,
   },
 
   // —— Customer ——
@@ -365,6 +480,16 @@ const REPORT_DEFINITIONS = [
     description: "Subscriber counts per package, Mbps tier, and building.",
     category: "Customer",
     family: "Customer",
+    dateFilter: false,
+  },
+  {
+    id: "package-tisp-catalog",
+    title: "Package Catalog",
+    description:
+      "Every package, including inactive ones, with the name sent to TISP and its price.",
+    category: "Customer",
+    family: "Customer",
+    modules: ["packages"],
     dateFilter: false,
   },
   {
@@ -403,9 +528,28 @@ const REPORT_DEFINITIONS = [
   {
     id: "dstv-iuc-roster",
     title: "DSTV IUC / Serial Roster",
-    description: "DSTV customers with IUC/serial, building, and status.",
+    description:
+      "DSTV customers. IUC/serial, customer number, and building are always included; other customer columns can be added or removed.",
     category: "Customer",
     family: "Customer",
+    dateFilter: false,
+  },
+  {
+    id: "pop-cam-cards",
+    title: "POP CAM Card Inventory",
+    description:
+      "CAM card serial numbers registered per POP. One POP can hold multiple CAM cards.",
+    category: "Network",
+    family: "Network",
+    dateFilter: false,
+  },
+  {
+    id: "dstv-customers-by-pop-building",
+    title: "DSTV Customers by POP & Building",
+    description:
+      "DSTV account counts rolled up by POP and by building — active, disconnected, paused, and IUC coverage. No personal customer details.",
+    category: "Network",
+    family: "Network",
     dateFilter: false,
   },
   {
@@ -488,20 +632,20 @@ const REPORT_DEFINITIONS = [
   {
     id: "installation-report",
     title: "Installation Report",
-    description: "Requires field-service install events — Phase 2.",
+    description: "Field installation jobs with status, schedule, building, and technician.",
     category: "Network",
     family: "Network",
+    modules: ["installations"],
     dateFilter: true,
-    available: false,
   },
   {
     id: "technician-performance",
     title: "Technician Performance",
-    description: "Requires technician assignment data — Phase 2.",
+    description: "Installation job counts by assigned technician and status.",
     category: "Network",
     family: "Network",
+    modules: ["installations"],
     dateFilter: true,
-    available: false,
   },
   {
     id: "bandwidth-utilization",
@@ -541,11 +685,11 @@ const REPORT_DEFINITIONS = [
   {
     id: "user-activity",
     title: "User Activity",
-    description: "Requires admin activity audit log — catalogued.",
+    description: "Admin activity log entries for the selected period.",
     category: "Audit",
     family: "Audit",
+    modules: ["activity_audit"],
     dateFilter: true,
-    available: false,
   },
   {
     id: "invoice-audit-trail",
@@ -592,9 +736,192 @@ const REPORT_DEFINITIONS = [
     dateFilter: true,
     available: false,
   },
+
+  // —— Module-owned reports (every nav module hosts at least one) ——
+  {
+    id: "leads-pipeline-summary",
+    title: "Leads Pipeline Summary",
+    description: "Prospect counts by status and source.",
+    category: "Customer",
+    family: "Customer",
+    modules: ["leads"],
+    dateFilter: false,
+  },
+  {
+    id: "leads-by-source",
+    title: "Leads by Source",
+    description: "Open and converted leads grouped by acquisition source.",
+    category: "Customer",
+    family: "Customer",
+    modules: ["leads"],
+    dateFilter: false,
+  },
+  {
+    id: "communication-volume",
+    title: "Communication Volume",
+    description: "Customer email message counts by direction for the selected period.",
+    category: "Customer",
+    family: "Customer",
+    modules: ["communication"],
+    dateFilter: true,
+  },
+  {
+    id: "email-template-catalog",
+    title: "Email Template Catalog",
+    description: "Configured customer email templates and last update time.",
+    category: "Customer",
+    family: "Customer",
+    modules: ["communication"],
+    dateFilter: false,
+  },
+  {
+    id: "campaign-roster",
+    title: "Campaign Roster",
+    description: "Acquisition campaigns with status, discount, and date window.",
+    category: "Customer",
+    family: "Customer",
+    modules: ["campaigns"],
+    dateFilter: false,
+  },
+  {
+    id: "campaign-performance",
+    title: "Campaign Performance",
+    description: "Campaign conversions and attributed discounts — catalogued for Phase 2.",
+    category: "Customer",
+    family: "Customer",
+    modules: ["campaigns"],
+    dateFilter: true,
+    available: false,
+  },
+  {
+    id: "action-items-aging",
+    title: "Reminders Aging",
+    description: "Open action items by age, status, type, and assignees.",
+    category: "Audit",
+    family: "Audit",
+    modules: ["action_items"],
+    dateFilter: false,
+  },
+  {
+    id: "action-items-by-type",
+    title: "Reminders by Type",
+    description: "Action item counts grouped by type and status.",
+    category: "Audit",
+    family: "Audit",
+    modules: ["action_items"],
+    dateFilter: false,
+  },
+  {
+    id: "iptv-connection-settings",
+    title: "IPTV Connection Settings",
+    description: "Startlyx console URL and whether admin credentials are configured (password never shown).",
+    category: "Network",
+    family: "Network",
+    modules: ["iptv"],
+    dateFilter: false,
+  },
+  {
+    id: "iptv-subscriber-roster",
+    title: "IPTV Subscriber Roster",
+    description: "Live Startlyx subscriber export — catalogued for Phase 2.",
+    category: "Network",
+    family: "Network",
+    modules: ["iptv"],
+    dateFilter: false,
+    available: false,
+  },
+  {
+    id: "iptv-packages-catalog",
+    title: "IPTV Packages Catalog",
+    description: "Catalogued Startlyx package inventory report — Phase 2.",
+    category: "Network",
+    family: "Network",
+    modules: ["iptv"],
+    dateFilter: false,
+    available: false,
+  },
+  {
+    id: "settings-change-log",
+    title: "Settings Change Log",
+    description: "Application configuration changes — catalogued for Phase 2.",
+    category: "Audit",
+    family: "Audit",
+    modules: ["settings"],
+    dateFilter: true,
+    available: false,
+  },
+  {
+    id: "apartment-occupancy-detail",
+    title: "Apartment Occupancy Detail",
+    description: "Unit-level occupancy and tenure by building — catalogued for Phase 2.",
+    category: "Network",
+    family: "Network",
+    modules: ["apartments"],
+    dateFilter: false,
+    available: false,
+  },
+  {
+    id: "vacant-apartments",
+    title: "Vacant Apartments",
+    description: "Apartment units with no active customer occupancy.",
+    category: "Network",
+    family: "Network",
+    modules: ["apartments"],
+    dateFilter: false,
+  },
+  {
+    id: "admin-users-roster",
+    title: "Admin Users Roster",
+    description: "Admin accounts with role, job title, and active status.",
+    category: "Audit",
+    family: "Audit",
+    modules: ["users"],
+    dateFilter: false,
+  },
+  {
+    id: "building-pipeline-summary",
+    title: "Building Pipeline Summary",
+    description: "Sales pipeline KPIs and building counts by stage (open, won, lost, overdue).",
+    category: "Network",
+    family: "Network",
+    modules: ["buildings"],
+    dateFilter: false,
+  },
+  {
+    id: "building-pipeline-roster",
+    title: "Building Pipeline Directory",
+    description:
+      "Apartment name, pipeline stage, rooms or units, and the contact person with their role, phone, and email.",
+    category: "Network",
+    family: "Network",
+    modules: ["buildings"],
+    dateFilter: false,
+  },
+  {
+    id: "building-pipeline-overdue",
+    title: "Pipeline Overdue Actions",
+    description:
+      "Open pipeline buildings whose next-action date is past due, with the contact phone and email.",
+    category: "Network",
+    family: "Network",
+    modules: ["buildings"],
+    dateFilter: false,
+  },
+  {
+    id: "building-pipeline-by-owner",
+    title: "Pipeline by Owner",
+    description: "Open pipeline building counts grouped by assigned owner and stage.",
+    category: "Network",
+    family: "Network",
+    modules: ["buildings"],
+    dateFilter: false,
+  },
 ];
 
-/** Partner-safe reports: aggregate metrics only — no transaction-level or internal ops data. */
+/**
+ * Shared investor / broad partner-safe reports (aggregate metrics only).
+ * Internet and DSTV partners use tighter type-specific catalogs below.
+ */
 const PARTNER_REPORT_IDS = new Set([
   "revenue-summary",
   "channel-breakdown",
@@ -615,25 +942,222 @@ const PARTNER_REPORT_IDS = new Set([
   "revenue-by-package",
   "revenue-by-region",
   "active-customers",
+  "expected-collections",
+  "upcoming-invoices",
 ]);
 
-function listReportDefinitions() {
-  return REPORT_DEFINITIONS.map((r) => ({
+/** Internet partner: counts, active/disconnected, collections so far and ahead. */
+const INTERNET_PARTNER_REPORT_IDS = new Set([
+  "active-customers",
+  "subscriber-census",
+  "package-distribution",
+  "customers-by-pop-package",
+  "building-occupancy",
+  "revenue-summary",
+  "collection-efficiency",
+  "expected-collections",
+  "upcoming-invoices",
+  "new-subscribers",
+  "churn-analysis",
+  "monthly-payment-churn",
+  "payment-frequency-mix",
+  "revenue-by-package",
+]);
+
+/**
+ * DSTV partner: strictly DSTV operational reports only.
+ * No internal finance / internet / network catalog entries.
+ * Ordered for listPartnerReportDefinitions prioritisation.
+ */
+const DSTV_PARTNER_REPORT_ORDER = [
+  "dstv-iuc-roster",
+  "dstv-customers-by-pop-building",
+  "pop-cam-cards",
+  "active-customers",
+  "package-distribution",
+];
+const DSTV_PARTNER_REPORT_IDS = new Set(DSTV_PARTNER_REPORT_ORDER);
+
+/**
+ * Columns partners must never see or request — direct contact / personal identity.
+ * Kept here so catalog, column picker, SQL selection, and export scrub share one list.
+ */
+const PARTNER_CONTACT_COLUMN_KEYS = new Set([
+  "full_name",
+  "customer_name",
+  "name",
+  "first_name",
+  "middle_name",
+  "last_name",
+  "phone",
+  "email",
+  "business_name",
+  "apartment_number",
+  "block",
+  "shop_location",
+  "unit",
+  "customer_type",
+  "contact_phone",
+  "contact_email",
+  "contact_person",
+  "contact_role",
+]);
+
+function isPartnerContactColumnKey(key) {
+  return PARTNER_CONTACT_COLUMN_KEYS.has(String(key || "").trim());
+}
+
+function stripPartnerContactColumns(columns) {
+  if (!Array.isArray(columns)) return columns;
+  return columns.filter((col) => !isPartnerContactColumnKey(col?.key ?? col));
+}
+
+/** Drop contact keys from a comma-separated columns query (partners). */
+function scrubPartnerColumnsParam(columnsParam) {
+  if (columnsParam == null) return columnsParam;
+  const raw = String(columnsParam).trim();
+  if (!raw) return raw;
+  if (raw.toLowerCase() === "all") return raw;
+  return raw
+    .split(",")
+    .map((key) => key.trim())
+    .filter((key) => key && !isPartnerContactColumnKey(key))
+    .join(",");
+}
+
+function enrichReportDefinition(
+  r,
+  { allowPricing = true, omitContact = false, dstvPartnerAmount = null } = {}
+) {
+  const item = {
     ...r,
     available: r.available !== false,
     family: r.family || r.category,
+    modules: resolveReportModules(r),
+  };
+  if (r.id === "dstv-iuc-roster") {
+    item.columns = publicDstvIucRosterColumns({
+      allowPricing,
+      omitContact,
+      dstvPartnerAmount,
+    });
+  } else if (omitContact && Array.isArray(item.columns)) {
+    item.columns = stripPartnerContactColumns(item.columns);
+  }
+  return item;
+}
+
+function listReportDefinitions({
+  allowPricing = true,
+  module: moduleKey,
+  omitContact = false,
+  dstvPartnerAmount = null,
+} = {}) {
+  let defs = REPORT_DEFINITIONS.filter((r) => !r.hidden).map((r) =>
+    enrichReportDefinition(r, { allowPricing, omitContact, dstvPartnerAmount })
+  );
+  if (moduleKey) {
+    defs = defs.filter((r) => (r.modules || []).includes(moduleKey));
+  }
+  return defs;
+}
+
+function reportBelongsToModule(def, moduleKey) {
+  if (!def || !moduleKey) return false;
+  return resolveReportModules(def).includes(moduleKey);
+}
+
+function listPartnerReportDefinitions(partnerType, options = {}) {
+  const dstvPartnerAmount =
+    partnerType === "dstv" ? envDstvPartnerBaseAmount() : null;
+  const defs = listReportDefinitions({
+    ...options,
+    omitContact: true,
+    dstvPartnerAmount,
+  }).filter((r) => isPartnerReport(r.id, partnerType));
+  if (partnerType === "dstv") {
+    const rank = new Map(DSTV_PARTNER_REPORT_ORDER.map((id, i) => [id, i]));
+    defs.sort((a, b) => (rank.get(a.id) ?? 99) - (rank.get(b.id) ?? 99));
+    const amountNote = dstvPartnerAmount
+      ? ` Amounts use each building's DSTV partner rate (default ${formatReportKes(dstvPartnerAmount)} per account).`
+      : "";
+    return defs.map((r) => {
+      if (r.id === "dstv-iuc-roster") {
+        return {
+          ...r,
+          title: "DSTV IUC / Serial Roster",
+          description:
+            "IUC/serial numbers, account #, building, and service status for DSTV subscribers." +
+            amountNote,
+          columns: stripPartnerContactColumns(r.columns),
+        };
+      }
+      if (r.id === "active-customers") {
+        return {
+          ...r,
+          title: "DSTV Active & Disconnected",
+          description:
+            "DSTV account census by service status (active, disconnected/suspended, paused)." +
+            amountNote,
+        };
+      }
+      if (r.id === "package-distribution") {
+        return {
+          ...r,
+          title: "DSTV Package Mix",
+          description:
+            "Active DSTV subscribers by package." + amountNote,
+        };
+      }
+      if (r.id === "dstv-customers-by-pop-building") {
+        return {
+          ...r,
+          title: "DSTV Customers by POP & Building",
+          description:
+            "Two views: totals per POP, then per building (with POP). Active / disconnected / paused and IUC assigned vs missing.",
+        };
+      }
+      return {
+        ...r,
+        columns: stripPartnerContactColumns(r.columns),
+      };
+    });
+  }
+  if (partnerType === "internet") {
+    return defs.map((r) => {
+      if (r.id === "active-customers") {
+        return {
+          ...r,
+          title: "Active & Disconnected Customers",
+          description:
+            "Customer census by service status — active vs disconnected/suspended.",
+          columns: stripPartnerContactColumns(r.columns),
+        };
+      }
+      if (r.id === "expected-collections") {
+        return {
+          ...r,
+          description:
+            "What is expected to be collected in the dates you choose (account # and amounts).",
+          columns: stripPartnerContactColumns(r.columns),
+        };
+      }
+      return {
+        ...r,
+        columns: stripPartnerContactColumns(r.columns),
+      };
+    });
+  }
+  return defs.map((r) => ({
+    ...r,
+    columns: stripPartnerContactColumns(r.columns),
   }));
 }
 
-const DSTV_PARTNER_EXTRA_REPORT_IDS = new Set(["dstv-iuc-roster"]);
-
-function listPartnerReportDefinitions(partnerType) {
-  return listReportDefinitions().filter((r) => isPartnerReport(r.id, partnerType));
-}
-
 function isPartnerReport(id, partnerType) {
-  if (PARTNER_REPORT_IDS.has(id)) return true;
-  return partnerType === "dstv" && DSTV_PARTNER_EXTRA_REPORT_IDS.has(id);
+  if (partnerType === "dstv") return DSTV_PARTNER_REPORT_IDS.has(id);
+  if (partnerType === "internet") return INTERNET_PARTNER_REPORT_IDS.has(id);
+  return PARTNER_REPORT_IDS.has(id);
 }
 
 function getReportDefinition(id) {
@@ -642,6 +1166,88 @@ function getReportDefinition(id) {
 
 function resolveDateRange(from, to) {
   return resolveKpiDateRange(from, to);
+}
+
+const MAX_FORECAST_WINDOW_DAYS = 366;
+
+function forecastToday() {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const day = String(now.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function addForecastDays(iso, days) {
+  const [y, m, d] = String(iso).slice(0, 10).split("-").map(Number);
+  const dt = new Date(Date.UTC(y, (m || 1) - 1, d || 1));
+  dt.setUTCDate(dt.getUTCDate() + days);
+  return dt.toISOString().slice(0, 10);
+}
+
+function forecastSpanDays(from, to) {
+  const start = Date.parse(`${from}T00:00:00Z`);
+  const end = Date.parse(`${to}T00:00:00Z`);
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return 0;
+  return Math.round((end - start) / 86400000);
+}
+
+/**
+ * Inclusive projection window. Missing dates default to today through
+ * today + defaultDays, which is the same end date the forecast store uses.
+ */
+function resolveForecastWindow(from, to, defaultDays = 30) {
+  const today = forecastToday();
+  const horizon = Math.min(
+    MAX_FORECAST_WINDOW_DAYS,
+    Math.max(0, Number(defaultDays) || 0)
+  );
+  let start = String(from || "").trim().slice(0, 10);
+  let end = String(to || "").trim().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(start)) start = today;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(end)) end = addForecastDays(start, horizon);
+  if (start > end) {
+    const swap = start;
+    start = end;
+    end = swap;
+  }
+  const days = forecastSpanDays(start, end);
+  if (days > MAX_FORECAST_WINDOW_DAYS) {
+    throw new Error(
+      `Projection window can be at most ${MAX_FORECAST_WINDOW_DAYS} days.`
+    );
+  }
+  return { from: start, to: end, days };
+}
+
+/** Missing or any value other than "exclude" keeps B2B customers in the report. */
+function includeB2bFromParam(value) {
+  return String(value || "").trim().toLowerCase() !== "exclude";
+}
+
+function b2bSummaryLine(includeB2b) {
+  return { label: "B2B customers", value: includeB2b ? "Included" : "Excluded" };
+}
+
+/** Drop agency-billed houses when the viewer chose Exclude. */
+function excludeB2bCustomerSql(alias = "c", includeB2b = true) {
+  if (includeB2b !== false) return "";
+  const p = alias ? `${alias}.` : "";
+  return ` AND UPPER(COALESCE(${p}customer_type, '')) <> 'B2B'`;
+}
+
+function withB2bSummaryLine(summary, includeB2b) {
+  if (!summary || typeof summary !== "object") return summary;
+  const line = b2bSummaryLine(includeB2b);
+  const lines = Array.isArray(summary.lines) ? summary.lines.filter(Boolean) : [];
+  const without = lines.filter((item) => item.label !== "B2B customers");
+  return { ...summary, lines: [...without, line] };
+}
+
+function currentMonthKey() {
+  const now = new Date();
+  const month = String(now.getMonth() + 1).padStart(2, "0");
+  return `${now.getFullYear()}-${month}`;
 }
 
 function resolveMonthRange(month) {
@@ -726,30 +1332,287 @@ function formatRow(row, headers) {
   return out;
 }
 
+function cleanReportName(value) {
+  return String(value || "").replace(/\s+/g, " ").trim();
+}
+
+function reportCalendarDay(value) {
+  return toCalendarDate(value) || reportDateOnly(value);
+}
+
+/** Paid when nothing remains, Partial when some cash has landed, otherwise Unpaid. */
+function invoicePaymentStatus(total, balanceDue) {
+  const due = moneyAmount(balanceDue);
+  const gross = moneyAmount(total);
+  if (due <= 0) return "Paid";
+  if (gross > due) return "Partial";
+  return "Unpaid";
+}
+
+function withPaymentColumns(row, amountKey = "amount") {
+  const rawAmount =
+    row?.[amountKey] != null && row[amountKey] !== "" ? row[amountKey] : row?.total;
+  const amount = moneyAmount(rawAmount);
+  const balance = moneyAmount(Math.max(0, Number(row?.balance_due) || 0));
+  const amountPaid = moneyAmount(Math.max(0, amount - balance));
+  const next = {
+    ...row,
+    balance_due: balance,
+    amount_paid: amountPaid,
+    payment_status: invoicePaymentStatus(amount, balance),
+  };
+  next[amountKey] = amount;
+  if (row?.customer_name != null) next.customer_name = cleanReportName(row.customer_name);
+  if (row?.invoice_date != null || row?.record_date != null) {
+    next.invoice_date = reportCalendarDay(row.invoice_date || row.record_date);
+  }
+  if (row?.due_date != null && row.due_date !== "") {
+    next.due_date = reportCalendarDay(row.due_date);
+  }
+  return next;
+}
+
+function formatReportKes(value) {
+  const n = moneyAmount(value);
+  const negative = n < 0;
+  const [whole, frac] = Math.abs(n).toFixed(2).split(".");
+  const withCommas = whole.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  const shown = frac === "00" ? withCommas : `${withCommas}.${frac}`;
+  return `${negative ? "-" : ""}${shown} KES`;
+}
+
+/** The chosen dates sit entirely before today, entirely after today, or across both. */
+function classifyCollectionWindow(from, to, today) {
+  const start = String(from || "").slice(0, 10);
+  const end = String(to || "").slice(0, 10);
+  const day = String(today || "").slice(0, 10);
+  if (!start || !end || !day) return "mixed";
+  if (end < day) return "past";
+  if (start > day) return "future";
+  return "mixed";
+}
+
+function isAllDatesSpan(from, to) {
+  const start = String(from || "").slice(0, 10);
+  const end = String(to || "").slice(0, 10);
+  return start <= "2000-01-01" && end >= "2099-12-31";
+}
+
+function invoicesNoun(count, scope = "sent") {
+  if (scope === "open") return count === 1 ? "open invoice" : "open invoices";
+  return count === 1 ? "invoice" : "invoices";
+}
+
+function paidLead(paidCount, totalCount, tense) {
+  const noun = invoicesNoun(totalCount);
+  if (paidCount === totalCount) {
+    return tense === "are"
+      ? `All ${totalCount} ${noun} are already paid`
+      : `All ${totalCount} ${noun} were paid`;
+  }
+  if (paidCount === 0) {
+    return tense === "are"
+      ? `None of the ${totalCount} ${noun} are paid yet`
+      : `None of the ${totalCount} ${noun} were paid`;
+  }
+  const verb =
+    paidCount === 1
+      ? tense === "are"
+        ? "is"
+        : "was"
+      : tense === "are"
+        ? "are"
+        : "were";
+  if (tense === "are") {
+    return `${paidCount} of ${totalCount} ${noun} ${verb} already paid`;
+  }
+  return `${paidCount} of ${totalCount} ${noun} ${verb} paid`;
+}
+
+function invoiceRowDate(row) {
+  return String(row?.invoice_date || row?.record_date || "").slice(0, 10);
+}
+
+function invoiceAmountKey(rows) {
+  return (rows || []).some((row) => row?.total != null && row.total !== "" && row.amount == null)
+    ? "total"
+    : "amount";
+}
+
+/**
+ * Turn invoice rows into the sentence a viewer needs.
+ * Past window: unpaid balance is what failed to collect.
+ * Future window: paid rows are already in, and the open balance is still hoped for.
+ * A window that crosses today splits those two figures by invoice date.
+ */
+function buildInvoiceCollectionSummary({ from, to, today, rows, scope = "sent" } = {}) {
+  const list = Array.isArray(rows) ? rows : [];
+  const day = String(today || "").slice(0, 10);
+  const allDates = isAllDatesSpan(from, to);
+  const kind = allDates ? "mixed" : classifyCollectionWindow(from, to, day);
+  let paidCount = 0;
+  let partialCount = 0;
+  let unpaidCount = 0;
+  for (const row of list) {
+    const status =
+      row?.payment_status ||
+      invoicePaymentStatus(row?.total ?? row?.amount, row?.balance_due);
+    if (status === "Paid") paidCount += 1;
+    else if (status === "Partial") partialCount += 1;
+    else unpaidCount += 1;
+  }
+  const amountKey = invoiceAmountKey(list);
+  const invoiced = sumReportMoney(list, amountKey);
+  const collected = sumReportMoney(list, "amount_paid");
+  const open = sumReportMoney(list, "balance_due");
+  const failed =
+    kind === "past"
+      ? open
+      : kind === "future"
+        ? 0
+        : sumReportMoney(
+            list.filter((row) => {
+              const sent = invoiceRowDate(row);
+              return sent && sent < day;
+            }),
+            "balance_due"
+          );
+  const hope =
+    kind === "future"
+      ? open
+      : kind === "past"
+        ? 0
+        : sumReportMoney(
+            list.filter((row) => {
+              const sent = invoiceRowDate(row);
+              return !sent || sent >= day;
+            }),
+            "balance_due"
+          );
+  const n = list.length;
+  const noun = invoicesNoun(n, scope);
+
+  let headline;
+  if (n === 0) {
+    if (scope === "open" && allDates) headline = "No invoices are open.";
+    else if (scope === "open") headline = "No open invoices were sent in this period.";
+    else if (kind === "future") headline = "No invoices have been sent for these dates yet.";
+    else headline = "No invoices were sent in this period.";
+  } else if (scope === "open" && kind === "past") {
+    headline = `You failed to collect ${formatReportKes(open)} across ${n} ${noun}.`;
+  } else if (scope === "open" && kind === "future") {
+    headline = `You hope to collect ${formatReportKes(open)} across ${n} ${noun} dated ahead.`;
+  } else if (scope === "open") {
+    const bits = [`${n} ${noun} still have a balance.`];
+    if (failed > 0) {
+      bits.push(`You failed to collect ${formatReportKes(failed)} on ones dated before today.`);
+    }
+    if (hope > 0) {
+      bits.push(`You hope to collect ${formatReportKes(hope)} on ones dated today or later.`);
+    }
+    headline = bits.join(" ");
+  } else if (kind === "past") {
+    headline =
+      open <= 0
+        ? `${paidLead(paidCount, n, "were")}.`
+        : `${paidLead(paidCount, n, "were")}. You failed to collect ${formatReportKes(open)}.`;
+  } else if (kind === "future") {
+    const collectedBit = collected > 0 ? ` (${formatReportKes(collected)})` : "";
+    headline =
+      open <= 0
+        ? `${paidLead(paidCount, n, "are")}${collectedBit}. Nothing more is left to collect.`
+        : `${paidLead(paidCount, n, "are")}${collectedBit}. You hope to collect ${formatReportKes(open)}.`;
+  } else {
+    const bits = [`${paidLead(paidCount, n, "are")}.`];
+    if (failed > 0) {
+      bits.push(`You failed to collect ${formatReportKes(failed)} on invoices dated before today.`);
+    }
+    if (hope > 0) {
+      bits.push(`You hope to collect ${formatReportKes(hope)} on invoices dated today or later.`);
+    }
+    if (failed <= 0 && hope <= 0) bits.push("Nothing is left to collect.");
+    headline = bits.join(" ");
+  }
+
+  // Headline carries paid / failed / hope. Keep only the two money figures
+  // that are not already spelled out there.
+  const lines = [];
+  if (n > 0 && scope !== "open") {
+    lines.push({ label: "Invoiced (KES)", value: invoiced });
+    lines.push({ label: "Collected (KES)", value: collected });
+  }
+
+  return {
+    total: n,
+    totalLabel: scope === "open" ? "Open invoices" : "Invoices",
+    headline,
+    window: kind,
+    lines,
+  };
+}
+
+function buildOpenBalanceHeadline({ from, to, today, invoiceCount, open, failed, hope } = {}) {
+  const n = Number(invoiceCount) || 0;
+  const noun = n === 1 ? "invoice" : "invoices";
+  const allDates = isAllDatesSpan(from, to);
+  const kind = allDates ? "all" : classifyCollectionWindow(from, to, today);
+  const openAmount = moneyAmount(open);
+  const failedAmount = moneyAmount(kind === "past" ? open : failed);
+  const hopeAmount = moneyAmount(kind === "future" ? open : hope);
+  let headline = "No invoices are open.";
+  if (n === 0 && !allDates) headline = "No open invoices were sent in this period.";
+  else if (n > 0 && kind === "past") {
+    headline = `You failed to collect ${formatReportKes(openAmount)} across ${n} open ${noun}.`;
+  } else if (n > 0 && kind === "future") {
+    headline = `You hope to collect ${formatReportKes(openAmount)} across ${n} open ${noun} dated ahead.`;
+  } else if (n > 0) {
+    const bits = [`${formatReportKes(openAmount)} is still open across ${n} ${noun}.`];
+    if (failedAmount > 0) {
+      bits.push(`You failed to collect ${formatReportKes(failedAmount)} on invoices dated before today.`);
+    }
+    if (hopeAmount > 0) {
+      bits.push(`You hope to collect ${formatReportKes(hopeAmount)} on invoices dated today or later.`);
+    }
+    headline = bits.join(" ");
+  }
+  return { window: kind, headline, lines: [] };
+}
+
 async function revenueSummary(from, to) {
   const headers = [
     { key: "day", label: "Date" },
-    { key: "total_count", label: "Transactions" },
-    { key: "success_count", label: "Successful" },
-    { key: "failed_count", label: "Failed" },
-    { key: "revenue", label: "Revenue (KES)" },
+    { key: "total_count", label: "Receipts" },
+    { key: "success_count", label: "Collected receipts" },
+    { key: "failed_count", label: "Gateway failures" },
+    { key: "revenue", label: "Collected (KES)" },
   ];
-  const { clause, params } = dateWhere("created_at", from, to);
   const rows = await query(
-    `SELECT DATE(created_at) AS day,
+    `SELECT pay.paid_on AS day,
       COUNT(*) AS total_count,
-      SUM(CASE WHEN status = 'SUCCESS' THEN 1 ELSE 0 END) AS success_count,
-      SUM(CASE WHEN status = 'FAILED' THEN 1 ELSE 0 END) AS failed_count,
-      COALESCE(SUM(CASE WHEN status = 'SUCCESS' THEN amount ELSE 0 END), 0) AS revenue
-     FROM payment_transactions ${clause}${dstvPaymentSql("payment_transactions")}
-     GROUP BY DATE(created_at)
+      COUNT(*) AS success_count,
+      0 AS failed_count,
+      COALESCE(SUM(pay.amount), 0) AS revenue
+     FROM ${periodCollectionsSql()} pay
+     JOIN customers c ON c.id = pay.customer_id
+     WHERE 1=1${dstvCustomerSql("c")}
+     GROUP BY pay.paid_on
      ORDER BY day ASC`,
-    params
+    collectionDateParams(from, to)
   );
+  const totalAmount = rows.reduce((s, r) => s + Number(r.revenue || 0), 0);
   return {
     title: "Revenue Summary",
     headers,
     rows: rows.map((r) => formatRow(r, headers)),
+    summary: {
+      total: rows.length,
+      totalLabel: "Days",
+      totalAmount: Math.round(totalAmount * 100) / 100,
+      lines: [
+        { label: "Collected (KES)", value: Math.round(totalAmount * 100) / 100 },
+        { label: "Source", value: "Zoho Books, plus M-Pesa receipts not already in Books" },
+      ],
+    },
   };
 }
 
@@ -806,27 +1669,31 @@ async function failedPayments(from, to) {
 async function channelBreakdown(from, to) {
   const headers = [
     { key: "channel", label: "Channel" },
-    { key: "total_count", label: "Transactions" },
-    { key: "success_count", label: "Successful" },
-    { key: "failed_count", label: "Failed" },
-    { key: "revenue", label: "Revenue (KES)" },
+    { key: "total_count", label: "Receipts" },
+    { key: "success_count", label: "Collected receipts" },
+    { key: "failed_count", label: "Gateway failures" },
+    { key: "revenue", label: "Collected (KES)" },
   ];
-  const { clause, params } = dateWhere("created_at", from, to);
   const rows = await query(
-    `SELECT COALESCE(channel, 'Unknown') AS channel,
+    `SELECT COALESCE(NULLIF(TRIM(pay.channel), ''), 'Unknown') AS channel,
       COUNT(*) AS total_count,
-      SUM(CASE WHEN status = 'SUCCESS' THEN 1 ELSE 0 END) AS success_count,
-      SUM(CASE WHEN status = 'FAILED' THEN 1 ELSE 0 END) AS failed_count,
-      COALESCE(SUM(CASE WHEN status = 'SUCCESS' THEN amount ELSE 0 END), 0) AS revenue
-     FROM payment_transactions ${clause}${dstvPaymentSql("payment_transactions")}
-     GROUP BY channel
+      COUNT(*) AS success_count,
+      0 AS failed_count,
+      COALESCE(SUM(pay.amount), 0) AS revenue
+     FROM ${periodCollectionsSql()} pay
+     JOIN customers c ON c.id = pay.customer_id
+     WHERE 1=1${dstvCustomerSql("c")}
+     GROUP BY COALESCE(NULLIF(TRIM(pay.channel), ''), 'Unknown')
      ORDER BY revenue DESC`,
-    params
+    collectionDateParams(from, to)
   );
   return {
     title: "Channel Breakdown",
     headers,
     rows: rows.map((r) => formatRow(r, headers)),
+    summary: {
+      totalAmount: rows.reduce((s, r) => s + Number(r.revenue || 0), 0),
+    },
   };
 }
 
@@ -838,18 +1705,19 @@ async function topCustomers(from, to) {
     { key: "total_spent", label: "Total Spent (KES)" },
     { key: "last_payment", label: "Last Payment" },
   ];
-  const { clause, params } = dateWhere("created_at", from, to);
   const rows = await query(
-    `SELECT account_reference AS customer_number, phone,
+    `SELECT c.customer_number,
+      c.phone,
       COUNT(*) AS payments,
-      COALESCE(SUM(amount), 0) AS total_spent,
-      MAX(created_at) AS last_payment
-     FROM payment_transactions ${clause} AND status = 'SUCCESS'
-       AND account_reference IS NOT NULL AND account_reference != ''
-     GROUP BY account_reference, phone
+      COALESCE(SUM(pay.amount), 0) AS total_spent,
+      MAX(pay.paid_on) AS last_payment
+     FROM ${periodCollectionsSql()} pay
+     JOIN customers c ON c.id = pay.customer_id
+     WHERE 1=1${dstvCustomerSql("c")}
+     GROUP BY c.id, c.customer_number, c.phone
      ORDER BY total_spent DESC
      LIMIT 500`,
-    params
+    collectionDateParams(from, to)
   );
   return {
     title: "Top Customers by Spend",
@@ -884,7 +1752,8 @@ async function subscriberCensus() {
   };
 }
 
-async function packageDistribution() {
+async function packageDistribution({ dstvPartnerAmount = null } = {}) {
+  const usePartnerRates = resolveDstvPartnerBaseAmount(dstvPartnerAmount) != null;
   const headers = [
     { key: "building", label: "Building" },
     { key: "package", label: "Package" },
@@ -892,23 +1761,151 @@ async function packageDistribution() {
     { key: "frequency", label: "Frequency" },
     { key: "active_count", label: "Active Subscribers" },
     { key: "cancelled_count", label: "Cancelled" },
+    ...(usePartnerRates
+      ? [
+          { key: "unit_amount", label: dstvPartnerAmountLabel() },
+          { key: "total_amount", label: "Total DSTV amount (KES)" },
+        ]
+      : []),
   ];
   const rows = await query(
     `SELECT b.name AS building, p.name AS package, p.mbps,
       p.payment_frequency AS frequency,
+      b.dstv_partner_amount,
       SUM(CASE WHEN c.status = 'active' THEN 1 ELSE 0 END) AS active_count,
       SUM(CASE WHEN c.status = 'cancelled' THEN 1 ELSE 0 END) AS cancelled_count
      FROM customers c
      JOIN products p ON p.id = c.product_id
      JOIN buildings b ON b.id = c.building_id
      WHERE 1=1${dstvProductSql("p")}
-     GROUP BY b.name, p.name, p.mbps, p.payment_frequency
+     GROUP BY b.id, b.name, b.dstv_partner_amount, p.name, p.mbps, p.payment_frequency
      ORDER BY b.name, p.mbps DESC`
   );
+  let totalAmount = 0;
+  const mapped = rows.map((r) => {
+    const active = Number(r.active_count) || 0;
+    const rate = usePartnerRates ? buildingDstvPartnerAmount(r) : null;
+    const rowTotal = rate != null ? Math.round(active * rate * 100) / 100 : null;
+    if (rowTotal != null) totalAmount += rowTotal;
+    return formatRow(
+      {
+        ...r,
+        unit_amount: rate != null ? rate : "",
+        total_amount: rowTotal != null ? rowTotal : "",
+      },
+      headers
+    );
+  });
   return {
     title: "Package Distribution",
     headers,
-    rows: rows.map((r) => formatRow(r, headers)),
+    rows: mapped,
+    summary: usePartnerRates
+      ? {
+          total: mapped.length,
+          totalLabel: "Package rows",
+          totalAmount: Math.round(totalAmount * 100) / 100,
+          totalAmountLabel: "Total DSTV amount (KES)",
+        }
+      : undefined,
+  };
+}
+
+/**
+ * One row per catalog package. `tisp_name` is the PackageDescription sent to TISP.
+ * DSTV Only packages are billed in Zoho and are never created on TISP.
+ */
+function formatPackageTispCatalogRow(row) {
+  const { tispLabelFromProduct } = require("../controllers/tisp.controller");
+  const premise = String(row.premise || row.premise_type || "apartment")
+    .trim()
+    .toLowerCase();
+  const packageName = row.package_name || row.name || "";
+  const tispName = tispLabelFromProduct({
+    planName: row.plan_name || row.planName,
+    categoryName: row.category_name || row.categoryName || row.category,
+    categoryCode: row.category_code || row.categoryCode,
+    productName: packageName,
+    name: packageName,
+    paymentFrequency:
+      row.frequency || row.payment_frequency || row.paymentFrequency || "monthly",
+    price: row.price,
+    mbps: row.mbps,
+    extraBandwidth: row.extra_mbps ?? row.extra_bandwidth ?? row.extraBandwidth ?? 0,
+    hasDstv: row.has_dstv ?? row.hasDstv,
+    has_dstv: row.has_dstv ?? row.hasDstv,
+  });
+  const active = Number(row.is_active ?? row.isActive) === 1;
+  return {
+    building: row.building || row.building_name || row.buildingName || "",
+    pop: row.pop || row.pop_name || row.popName || "",
+    premise: premise === "shop" ? "Shop" : "Apartment",
+    package_name: formatProductNameForDisplay(packageName),
+    category: row.category || row.category_name || row.categoryName || "",
+    plan: row.plan_name || row.planName || "",
+    frequency: row.frequency || row.payment_frequency || row.paymentFrequency || "",
+    mbps: row.mbps ?? "",
+    extra_mbps: row.extra_mbps ?? row.extra_bandwidth ?? row.extraBandwidth ?? 0,
+    price: row.price ?? "",
+    tisp_name: tispName || "Not sent to TISP",
+    active: active ? "Yes" : "No",
+  };
+}
+
+async function packageTispCatalog() {
+  const headers = [
+    { key: "building", label: "Building" },
+    { key: "pop", label: "POP" },
+    { key: "premise", label: "Premise" },
+    { key: "package_name", label: "Package" },
+    { key: "category", label: "Category" },
+    { key: "plan", label: "Plan" },
+    { key: "frequency", label: "Billing" },
+    { key: "mbps", label: "Mbps" },
+    { key: "extra_mbps", label: "Extra Mbps" },
+    { key: "price", label: "Price (KES)" },
+    { key: "tisp_name", label: "TISP package name" },
+    { key: "active", label: "Active" },
+  ];
+  const rows = await query(
+    `SELECT b.name AS building,
+            pop.name AS pop,
+            p.premise_type AS premise,
+            p.name AS package_name,
+            c.name AS category,
+            c.code AS category_code,
+            pl.name AS plan_name,
+            p.payment_frequency AS frequency,
+            p.mbps,
+            p.extra_bandwidth AS extra_mbps,
+            p.price,
+            p.has_dstv,
+            p.is_active
+     FROM products p
+     JOIN buildings b ON b.id = p.building_id
+     JOIN pops pop ON pop.id = b.pop_id
+     LEFT JOIN package_plan_variants v ON v.id = p.plan_variant_id
+     LEFT JOIN package_plans pl ON pl.id = v.plan_id
+     LEFT JOIN package_categories c ON c.id = pl.category_id
+     WHERE 1=1${dstvProductSql("p")}
+     ORDER BY b.name ASC,
+              c.sort_order ASC,
+              pl.sort_order ASC,
+              FIELD(p.payment_frequency, 'monthly', 'quarterly', 'yearly'),
+              p.premise_type ASC,
+              p.mbps ASC,
+              p.extra_bandwidth ASC,
+              p.price ASC,
+              p.id ASC`
+  );
+  return {
+    title: "Package Catalog",
+    headers,
+    rows: rows.map((row) => formatRow(formatPackageTispCatalogRow(row), headers)),
+    summary: {
+      total: rows.length,
+      totalLabel: "Packages",
+    },
   };
 }
 
@@ -919,6 +1916,7 @@ async function packageDistribution() {
 async function customersByPopPackage() {
   const headers = [
     { key: "pop", label: "POP" },
+    { key: "building", label: "Building" },
     { key: "package", label: "Package" },
     { key: "mbps", label: "Mbps" },
     { key: "frequency", label: "Frequency" },
@@ -927,7 +1925,8 @@ async function customersByPopPackage() {
     { key: "total_amount", label: "Total Amount (KES)" },
   ];
   const rows = await query(
-    `SELECT b.name AS pop,
+    `SELECT pop.name AS pop,
+            b.name AS building,
             p.name AS \`package\`,
             p.mbps,
             c.payment_frequency AS frequency,
@@ -937,9 +1936,10 @@ async function customersByPopPackage() {
      FROM customers c
      JOIN products p ON p.id = c.product_id
      JOIN buildings b ON b.id = c.building_id
+     JOIN pops pop ON pop.id = b.pop_id
      WHERE c.status = 'active'${dstvProductSql("p")}
-     GROUP BY b.id, b.name, p.id, p.name, p.mbps, c.payment_frequency
-     ORDER BY b.name ASC, total_amount DESC, p.mbps DESC`
+     GROUP BY pop.id, pop.name, b.id, b.name, p.id, p.name, p.mbps, c.payment_frequency
+     ORDER BY pop.name ASC, b.name ASC, total_amount DESC, p.mbps DESC`
   );
 
   let totalCustomers = 0;
@@ -954,6 +1954,7 @@ async function customersByPopPackage() {
     formatRow(
       {
         pop: "TOTAL",
+        building: "",
         package: "",
         mbps: "",
         frequency: "",
@@ -1015,16 +2016,19 @@ async function agencyPerformance(from, to) {
     `SELECT a.name AS agency, a.email, a.phone,
       SUM(CASE WHEN c.status = 'active' THEN 1 ELSE 0 END) AS active_customers,
       COUNT(DISTINCT c.id) AS total_customers,
-      COALESCE(SUM(CASE WHEN pt.status = 'SUCCESS' THEN pt.amount ELSE 0 END), 0) AS revenue
+      COALESCE(rev.revenue, 0) AS revenue
      FROM agencies a
      LEFT JOIN customers c ON c.agency_id = a.id
-     LEFT JOIN payment_transactions pt ON pt.account_reference = c.customer_number
-       AND pt.status = 'SUCCESS'
-       AND pt.created_at >= ? AND pt.created_at <= ?
+     LEFT JOIN (
+       SELECT c2.agency_id, COALESCE(SUM(pay.amount), 0) AS revenue
+       FROM ${periodCollectionsSql()} pay
+       JOIN customers c2 ON c2.id = pay.customer_id
+       GROUP BY c2.agency_id
+     ) rev ON rev.agency_id = a.id
      WHERE 1=1${dstvCustomerSql("c")}
-     GROUP BY a.id, a.name, a.email, a.phone
+     GROUP BY a.id, a.name, a.email, a.phone, rev.revenue
      ORDER BY revenue DESC`,
-    [from, `${to} 23:59:59`]
+    collectionDateParams(from, to)
   );
   return {
     title: "Agency Performance",
@@ -1181,29 +2185,57 @@ async function integrationEvents(from, to) {
 async function collectionEfficiency(from, to) {
   const headers = [
     { key: "day", label: "Date" },
-    { key: "total_count", label: "Attempts" },
-    { key: "success_count", label: "Successful" },
-    { key: "failed_count", label: "Failed" },
-    { key: "success_rate", label: "Success Rate (%)" },
-    { key: "revenue", label: "Revenue (KES)" },
+    { key: "total_count", label: "Receipts" },
+    { key: "success_count", label: "Collected receipts" },
+    { key: "failed_count", label: "Gateway failures" },
+    { key: "success_rate", label: "Gateway success (%)" },
+    { key: "revenue", label: "Collected (KES)" },
   ];
-  const { clause, params } = dateWhere("created_at", from, to);
-  const rows = await query(
-    `SELECT DATE(created_at) AS day,
-      COUNT(*) AS total_count,
-      SUM(CASE WHEN status = 'SUCCESS' THEN 1 ELSE 0 END) AS success_count,
-      SUM(CASE WHEN status = 'FAILED' THEN 1 ELSE 0 END) AS failed_count,
-      ROUND(SUM(CASE WHEN status = 'SUCCESS' THEN 1 ELSE 0 END) * 100.0 / COUNT(*), 1) AS success_rate,
-      COALESCE(SUM(CASE WHEN status = 'SUCCESS' THEN amount ELSE 0 END), 0) AS revenue
-     FROM payment_transactions ${clause}${dstvPaymentSql("payment_transactions")}
-     GROUP BY DATE(created_at)
-     ORDER BY day ASC`,
-    params
-  );
+  const [rows, [gateway]] = await Promise.all([
+    query(
+      `SELECT pay.paid_on AS day,
+        COUNT(*) AS total_count,
+        COUNT(*) AS success_count,
+        0 AS failed_count,
+        NULL AS success_rate,
+        COALESCE(SUM(pay.amount), 0) AS revenue
+       FROM ${periodCollectionsSql()} pay
+       JOIN customers c ON c.id = pay.customer_id
+       WHERE 1=1${dstvCustomerSql("c")}
+       GROUP BY pay.paid_on
+       ORDER BY day ASC`,
+      collectionDateParams(from, to)
+    ),
+    query(
+      `SELECT COUNT(*) AS attempts,
+              SUM(CASE WHEN status = 'SUCCESS' THEN 1 ELSE 0 END) AS success_count
+       FROM payment_transactions
+       WHERE created_at >= ? AND created_at <= ?`,
+      [from, `${to} 23:59:59`]
+    ).catch(() => [{ attempts: 0, success_count: 0 }]),
+  ]);
+  const attempts = Number(gateway?.attempts || 0);
+  const gatewayRate =
+    attempts > 0
+      ? Math.round((Number(gateway.success_count || 0) / attempts) * 1000) / 10
+      : null;
+  const totalAmount = rows.reduce((s, r) => s + Number(r.revenue || 0), 0);
   return {
     title: "Collection Efficiency",
     headers,
     rows: rows.map((r) => formatRow(r, headers)),
+    summary: {
+      total: rows.length,
+      totalLabel: "Days",
+      totalAmount: Math.round(totalAmount * 100) / 100,
+      lines: [
+        { label: "Collected (KES)", value: Math.round(totalAmount * 100) / 100 },
+        {
+          label: "Gateway success",
+          value: gatewayRate == null ? "No M-Pesa attempts in this period" : `${gatewayRate}%`,
+        },
+      ],
+    },
   };
 }
 
@@ -1216,20 +2248,17 @@ async function arpuAnalysis(from, to) {
   ];
   const rows = await query(
     `SELECT b.name AS building,
-      COUNT(DISTINCT CASE WHEN pt.status = 'SUCCESS' THEN pt.account_reference END) AS payers,
-      COALESCE(SUM(CASE WHEN pt.status = 'SUCCESS' THEN pt.amount ELSE 0 END), 0) AS revenue,
-      ROUND(COALESCE(SUM(CASE WHEN pt.status = 'SUCCESS' THEN pt.amount ELSE 0 END), 0) /
-        NULLIF(COUNT(DISTINCT CASE WHEN pt.status = 'SUCCESS' THEN pt.account_reference END), 0), 0) AS arpu
-     FROM buildings b
-     JOIN customers c ON c.building_id = b.id AND c.status = 'active'
-     LEFT JOIN payment_transactions pt ON pt.account_reference = c.customer_number
-       AND pt.status = 'SUCCESS'
-       AND pt.created_at >= ? AND pt.created_at <= ?
+      COUNT(DISTINCT pay.customer_id) AS payers,
+      COALESCE(SUM(pay.amount), 0) AS revenue,
+      ROUND(COALESCE(SUM(pay.amount), 0) / NULLIF(COUNT(DISTINCT pay.customer_id), 0), 0) AS arpu
+     FROM ${periodCollectionsSql()} pay
+     JOIN customers c ON c.id = pay.customer_id
+     LEFT JOIN buildings b ON b.id = c.building_id
      WHERE 1=1${dstvCustomerSql("c")}
      GROUP BY b.id, b.name
      HAVING payers > 0
      ORDER BY arpu DESC`,
-    [from, `${to} 23:59:59`]
+    collectionDateParams(from, to)
   );
   return {
     title: "ARPU by Building",
@@ -1426,20 +2455,46 @@ async function churnAnalysis(from, to) {
     { key: "tenure_days", label: "Tenure (Days)" },
   ];
   const rows = await query(
-    `SELECT c.updated_at AS cancelled_at, c.customer_number,
+    `SELECT COALESCE(
+        (SELECT MAX(e.created_at) FROM customer_events e
+          WHERE e.customer_id = c.id AND e.event_type = 'cancel'),
+        (SELECT MAX(h.moved_out_at) FROM apartment_history h
+          WHERE h.customer_id = c.id AND h.reason = 'cancel'),
+        c.updated_at
+      ) AS cancelled_at,
+      c.customer_number,
       CONCAT(c.first_name, ' ', COALESCE(c.middle_name, ''), ' ', c.last_name) AS full_name,
       b.name AS building, p.name AS package, c.customer_type,
       COALESCE(c.cancellation_reason, '') AS cancellation_reason,
       c.onu_collected_at,
       c.dstv_decoder_collected_at,
-      DATEDIFF(c.updated_at, c.created_at) AS tenure_days
+      DATEDIFF(COALESCE(
+        (SELECT MAX(e.created_at) FROM customer_events e
+          WHERE e.customer_id = c.id AND e.event_type = 'cancel'),
+        (SELECT MAX(h.moved_out_at) FROM apartment_history h
+          WHERE h.customer_id = c.id AND h.reason = 'cancel'),
+        c.updated_at
+      ), c.created_at) AS tenure_days
      FROM customers c
      JOIN buildings b ON b.id = c.building_id
      JOIN products p ON p.id = c.product_id
      WHERE c.status = 'cancelled'
-       AND c.updated_at >= ? AND c.updated_at <= ?
+       AND COALESCE(
+         (SELECT MAX(e.created_at) FROM customer_events e
+           WHERE e.customer_id = c.id AND e.event_type = 'cancel'),
+         (SELECT MAX(h.moved_out_at) FROM apartment_history h
+           WHERE h.customer_id = c.id AND h.reason = 'cancel'),
+         c.updated_at
+       ) >= ?
+       AND COALESCE(
+         (SELECT MAX(e.created_at) FROM customer_events e
+           WHERE e.customer_id = c.id AND e.event_type = 'cancel'),
+         (SELECT MAX(h.moved_out_at) FROM apartment_history h
+           WHERE h.customer_id = c.id AND h.reason = 'cancel'),
+         c.updated_at
+       ) <= ?
        ${dstvProductSql("p")}
-     ORDER BY c.updated_at DESC
+     ORDER BY cancelled_at DESC
      LIMIT 5000`,
     [from, `${to} 23:59:59`]
   );
@@ -1734,25 +2789,132 @@ async function paymentFrequencyMix() {
 }
 
 /**
- * Per-customer DSTV decoder IUC/serial roster.
- * Active DSTV accounts only; Account Status is Active / Suspended / Paused.
+ * Customer columns for the DSTV IUC roster.
+ * IUC/serial, customer number, and building cannot be removed.
+ * Account Status starts selected; every other column is opt-in.
+ * `pricing` columns are omitted for viewers without customers.pricing.
  */
-async function dstvIucRoster() {
-  const headers = [
-    { key: "iuc_serial", label: "IUC/Serial Number" },
-    { key: "customer_number", label: "Customer No" },
-    { key: "building", label: "Building" },
-    { key: "account_status", label: "Account Status" },
-  ];
+const DSTV_IUC_ROSTER_COLUMNS = [
+  { key: "iuc_serial", label: "IUC/Serial Number", required: true, sql: "c.dstv_decoder_serial AS iuc_serial" },
+  { key: "customer_number", label: "Customer No", required: true, sql: "c.customer_number" },
+  { key: "building", label: "Building", required: true, sql: "b.name AS building" },
+  { key: "account_status", label: "Account Status", defaultOn: true },
+  {
+    key: "full_name",
+    label: "Name",
+    sql: `TRIM(CONCAT_WS(' ',
+        NULLIF(TRIM(c.first_name), ''),
+        NULLIF(TRIM(c.middle_name), ''),
+        NULLIF(TRIM(c.last_name), '')
+      )) AS full_name`,
+  },
+  { key: "phone", label: "Phone", sql: "c.phone" },
+  { key: "email", label: "Email", sql: "c.email" },
+  { key: "customer_type", label: "Type", sql: "c.customer_type" },
+  { key: "premise_type", label: "Premise", sql: "c.premise_type" },
+  { key: "business_name", label: "Business name", sql: "c.business_name" },
+  { key: "apartment_number", label: "Unit", sql: "c.apartment_number" },
+  { key: "block", label: "Block", sql: "c.block" },
+  { key: "shop_location", label: "Shop location", sql: "c.shop_location" },
+  { key: "package", label: "Package", sql: "p.name AS package" },
+  { key: "package_price", label: "Price (KES)", pricing: true, sql: "c.package_price" },
+  { key: "payment_frequency", label: "Billing", sql: "c.payment_frequency" },
+  { key: "tv_count", label: "TVs", sql: "c.tv_count" },
+  { key: "extra_decoder_count", label: "Extra decoders", sql: "c.extra_decoder_count" },
+  { key: "agency", label: "Agency", sql: "a.name AS agency" },
+  { key: "last_payment_date", label: "Last payment", sql: "c.last_payment_date" },
+  { key: "created_at", label: "Signed up", sql: "c.created_at" },
+];
+
+function dstvIucRosterColumns({
+  allowPricing = true,
+  omitContact = false,
+  dstvPartnerAmount = null,
+} = {}) {
+  const rate = resolveDstvPartnerBaseAmount(dstvPartnerAmount);
+  let cols = DSTV_IUC_ROSTER_COLUMNS.map((col) => {
+    if (col.key !== "package_price") return col;
+    if (!rate) return col;
+    // DSTV partners see the flat partner rate, not retail package price.
+    return {
+      ...col,
+      label: dstvPartnerAmountLabel(),
+      pricing: false,
+      defaultOn: true,
+    };
+  });
+  if (!allowPricing && !rate) cols = cols.filter((col) => !col.pricing);
+  if (omitContact) cols = cols.filter((col) => !isPartnerContactColumnKey(col.key));
+  return cols;
+}
+
+function publicDstvIucRosterColumns(options) {
+  return dstvIucRosterColumns(options).map(({ key, label, required, defaultOn }) => ({
+    key,
+    label,
+    required: Boolean(required),
+    defaultOn: Boolean(required || defaultOn),
+  }));
+}
+
+/**
+ * @param {string|undefined|null} columnsParam comma-separated keys, "all", or empty for defaults
+ */
+function resolveDstvIucRosterColumns(columnsParam, options) {
+  const catalog = dstvIucRosterColumns(options);
+  const scrubbed = options?.omitContact
+    ? scrubPartnerColumnsParam(columnsParam)
+    : columnsParam;
+  const raw = scrubbed == null ? "" : String(scrubbed).trim().slice(0, 2000);
+  if (!raw) {
+    return catalog.filter((col) => col.required || col.defaultOn);
+  }
+  if (raw.toLowerCase() === "all") return catalog.slice();
+  const requested = new Set(
+    raw
+      .split(",")
+      .map((key) => key.trim())
+      .filter(Boolean)
+  );
+  return catalog.filter((col) => col.required || requested.has(col.key));
+}
+
+/**
+ * Per-customer DSTV decoder IUC/serial roster.
+ * Active DSTV accounts only. Account status counts stay in the summary
+ * even when that column is hidden.
+ */
+async function dstvIucRoster({
+  columns,
+  allowPricing = true,
+  omitContact = false,
+  dstvPartnerAmount = null,
+} = {}) {
+  const usePartnerRates = resolveDstvPartnerBaseAmount(dstvPartnerAmount) != null;
+  const selected = resolveDstvIucRosterColumns(columns, {
+    allowPricing,
+    omitContact,
+    dstvPartnerAmount,
+  });
+  const headers = selected.map(({ key, label }) => ({ key, label }));
+  const selectSql = [
+    "c.subscription_status",
+    "pop.dstv_setup AS building_dstv_setup",
+    "b.dstv_partner_amount",
+    "c.extra_decoder_count AS roster_extra_decoder_count",
+    "c.dstv_extra_decoder_serials AS roster_extra_serials",
+    ...selected.map((col) => col.sql).filter(Boolean),
+  ].join(",\n      ");
+  const agencyJoin = selected.some((col) => col.key === "agency")
+    ? "\n     LEFT JOIN agencies a ON a.id = c.agency_id"
+    : "";
 
   const rows = await query(
-    `SELECT c.customer_number,
-      b.name AS building,
-      c.dstv_decoder_serial AS iuc_serial,
-      c.subscription_status
+    `SELECT ${selectSql}
      FROM customers c
      JOIN products p ON p.id = c.product_id
      JOIN buildings b ON b.id = c.building_id
+     LEFT JOIN pops pop ON pop.id = b.pop_id${agencyJoin}
      WHERE p.has_dstv = 1
        AND c.status = 'active'
      ORDER BY
@@ -1764,6 +2926,7 @@ async function dstvIucRoster() {
   let activeCount = 0;
   let suspendedCount = 0;
   let pausedCount = 0;
+  let totalAmount = 0;
 
   const formatted = rows.map((r) => {
     const accountStatus = normalizeSubscriptionStatus(r.subscription_status);
@@ -1772,64 +2935,116 @@ async function dstvIucRoster() {
     else if (accountStatus === "Suspended") suspendedCount += 1;
     else if (accountStatus === "Paused") pausedCount += 1;
 
+    const serials = formatDstvRosterSerialSlots(
+      listDstvRosterSerials({
+        primary: r.iuc_serial,
+        extras: r.roster_extra_serials,
+        extraCount: r.roster_extra_decoder_count,
+        setup: r.building_dstv_setup,
+      })
+    );
+
+    const partnerAmount = usePartnerRates ? buildingDstvPartnerAmount(r) : null;
+    if (partnerAmount != null) totalAmount += partnerAmount;
+
     return formatRow(
       {
-        iuc_serial: r.iuc_serial || "",
+        iuc_serial: serials.join(" · "),
         customer_number: r.customer_number,
         building: r.building,
         account_status: accountStatus,
+        full_name: r.full_name || "",
+        phone: r.phone || "",
+        email: r.email || "",
+        customer_type: r.customer_type || "",
+        premise_type: r.premise_type || "",
+        business_name: r.business_name || "",
+        apartment_number: r.apartment_number || "",
+        block: r.block || "",
+        shop_location: r.shop_location || "",
+        package: formatProductNameForDisplay(r.package),
+        package_price:
+          partnerAmount != null ? partnerAmount : r.package_price ?? "",
+        payment_frequency: r.payment_frequency || "",
+        tv_count: r.tv_count ?? "",
+        extra_decoder_count: r.extra_decoder_count ?? "",
+        agency: r.agency || "",
+        last_payment_date: reportDateOnly(r.last_payment_date),
+        created_at: reportDateOnly(r.created_at),
       },
       headers
     );
   });
 
+  const summary = {
+    total: formatted.length,
+    totalLabel: "Total DSTV customers",
+    lines: [
+      { label: "Active", value: activeCount },
+      { label: "Suspended", value: suspendedCount },
+      { label: "Paused", value: pausedCount },
+    ],
+  };
+  if (usePartnerRates) {
+    summary.totalAmount = Math.round(totalAmount * 100) / 100;
+    summary.totalAmountLabel = dstvPartnerAmountLabel();
+  }
+
   return {
     title: "DSTV IUC / Serial Roster",
     headers,
     rows: formatted,
-    summary: {
-      total: formatted.length,
-      totalLabel: "Total DSTV customers",
-      lines: [
-        { label: "Active", value: activeCount },
-        { label: "Suspended", value: suspendedCount },
-        { label: "Paused", value: pausedCount },
-      ],
-    },
+    summary,
   };
 }
 
-async function upcomingInvoicesReport() {
-  const { getUpcomingInvoiceForecast } = require("./billingForecastStore");
-  const forecast = await getUpcomingInvoiceForecast({ days: 7 });
+async function upcomingInvoicesReport(from, to, options = {}) {
+  const { getUpcomingInvoiceForecast, forecastSourceLabel } = require("./billingForecastStore");
+  const window = resolveForecastWindow(from, to, 7);
+  const includeB2b = options.includeB2b !== false;
+  const forecast = await getUpcomingInvoiceForecast({
+    days: window.days,
+    startDate: window.from,
+    endDate: window.to,
+    includeB2b,
+  });
   const headers = [
     { key: "scheduled_date", label: "Scheduled Date" },
     { key: "customer_number", label: "Customer No." },
     { key: "customer_name", label: "Name" },
+    { key: "customer_type", label: "Type" },
     { key: "building", label: "Building" },
     { key: "expected_amount", label: "Expected (KES)" },
     { key: "frequency", label: "Frequency" },
     { key: "source", label: "Source" },
   ];
-  const rows = forecast.items.map((item) => ({
-    scheduled_date: item.scheduledDate,
-    customer_number: item.customerNumber,
-    customer_name: item.customerName,
-    building: item.buildingName || "",
-    expected_amount: item.expectedAmount,
-    frequency: item.paymentFrequency,
-    source: item.source === "trial" ? "Trial first invoice" : "Recurring",
-  }));
+  const rows = (forecast.items || [])
+    .filter((item) => includeB2b || String(item.customerType || "").toUpperCase() !== "B2B")
+    .map((item) => ({
+      scheduled_date: item.scheduledDate,
+      customer_number: item.customerNumber,
+      customer_name: item.customerName,
+      customer_type: item.customerType || "",
+      building: item.buildingName || "",
+      expected_amount: moneyAmount(item.expectedAmount),
+      frequency: item.paymentFrequency,
+      source: forecastSourceLabel(item.source),
+    }));
   return {
-    title: "Upcoming Invoices (Next 7 Days)",
+    title: `Upcoming Invoices (${window.from} → ${window.to})`,
     headers,
     rows: rows.map((r) => formatRow(r, headers)),
     summary: {
-      total: forecast.invoiceCount,
+      total: rows.length,
       totalLabel: "Total invoices",
-      totalOutstanding: forecast.anticipatedAmount,
+      totalAmount: sumReportMoney(rows, "expected_amount"),
+      lines: [
+        { label: "Window", value: `${window.from} → ${window.to}` },
+        { label: "Expected (KES)", value: sumReportMoney(rows, "expected_amount") },
+        b2bSummaryLine(includeB2b),
+      ],
     },
-    period: { from: forecast.windowStart, to: forecast.windowEnd },
+    period: { from: window.from, to: window.to },
   };
 }
 
@@ -1861,17 +3076,6 @@ async function billingReconciliationReport() {
     headers,
     rows: rows.map((r) => formatRow(r, headers)),
   };
-}
-
-/** Raised Zoho invoices only: real Zoho invoice_id, not draft/void. */
-function raisedZohoInvoiceSql(alias = "zi") {
-  const p = alias ? `${alias}.` : "";
-  return `
-  ${p}invoice_id IS NOT NULL
-  AND TRIM(${p}invoice_id) <> ''
-  AND LOWER(TRIM(COALESCE(${p}status, ''))) <> 'draft'
-  AND LOWER(TRIM(COALESCE(${p}status, ''))) NOT LIKE '%void%'
-`;
 }
 
 /**
@@ -1965,8 +3169,10 @@ async function getInvoicesVsPaymentsSummary(month) {
   };
 }
 
-async function loadInvoicesVsPaymentsData(month) {
+async function loadInvoicesVsPaymentsData(month, options = {}) {
   const period = resolveMonthRange(month);
+  const includeB2b = options.includeB2b !== false;
+  const b2bClause = excludeB2bCustomerSql("c", includeB2b);
   const summary = await getInvoicesVsPaymentsSummary(period.month);
 
   const [invoiceRows, paymentRows] = await Promise.all([
@@ -1994,6 +3200,7 @@ async function loadInvoicesVsPaymentsData(month) {
        JOIN customers c ON c.id = zi.customer_id
        LEFT JOIN agencies a ON a.id = c.agency_id
        LEFT JOIN buildings b ON b.id = c.building_id
+       WHERE 1=1${b2bClause}
        ORDER BY zi.invoice_date ASC, zi.invoice_number ASC
        LIMIT 20000`,
       [period.from, period.to]
@@ -2021,6 +3228,7 @@ async function loadInvoicesVsPaymentsData(month) {
        JOIN customers c ON c.id = zp.customer_id
        LEFT JOIN agencies a ON a.id = c.agency_id
        LEFT JOIN buildings b ON b.id = c.building_id
+       WHERE 1=1${b2bClause}
        ORDER BY zp.payment_date ASC, zp.reference_number ASC
        LIMIT 20000`,
       [period.from, period.to]
@@ -2032,12 +3240,16 @@ async function loadInvoicesVsPaymentsData(month) {
     summary,
     invoiceRows,
     paymentRows,
+    includeB2b,
   };
 }
 
-async function invoicesVsPayments(month) {
-  const { period, summary, invoiceRows, paymentRows } =
-    await loadInvoicesVsPaymentsData(month);
+async function invoicesVsPayments(month, options = {}) {
+  const { period, invoiceRows, paymentRows, includeB2b } = await loadInvoicesVsPaymentsData(
+    month,
+    options
+  );
+  const today = todayInTimeZone();
 
   const invoiceHeaders = [
     { key: "record_date", label: "Date" },
@@ -2045,9 +3257,10 @@ async function invoicesVsPayments(month) {
     { key: "customer_number", label: "Customer / Agency" },
     { key: "full_name", label: "Name" },
     { key: "building", label: "Building" },
-    { key: "amount", label: "Amount (KES)" },
-    { key: "status", label: "Status" },
-    { key: "balance_due", label: "Balance Due (KES)" },
+    { key: "amount", label: "Invoiced (KES)" },
+    { key: "amount_paid", label: "Paid (KES)" },
+    { key: "balance_due", label: "Still owed (KES)" },
+    { key: "payment_status", label: "Paid?" },
   ];
 
   const paymentHeaders = [
@@ -2060,8 +3273,27 @@ async function invoicesVsPayments(month) {
     { key: "related_invoice", label: "Related Invoice" },
   ];
 
+  const enrichedInvoices = invoiceRows.map((r) => {
+    const next = withPaymentColumns(r, "amount");
+    return {
+      ...next,
+      record_date: reportCalendarDay(r.record_date),
+      invoice_date: reportCalendarDay(r.record_date),
+    };
+  });
+  const invoiceTotal = sumReportMoney(enrichedInvoices, "amount");
+  const outstandingTotal = sumReportMoney(enrichedInvoices, "balance_due");
+  const paymentTotal = sumReportMoney(paymentRows, "amount");
+  const net = moneyAmount(paymentTotal - invoiceTotal);
   const netLabel =
-    summary.net >= 0 ? "Payments exceed invoices (KES)" : "Invoices exceed payments (KES)";
+    net >= 0 ? "Payments exceed invoices (KES)" : "Invoices exceed payments (KES)";
+  const collection = buildInvoiceCollectionSummary({
+    from: period.from,
+    to: period.to,
+    today,
+    rows: enrichedInvoices,
+    scope: "sent",
+  });
 
   return {
     title: "Invoices vs Payments (Zoho Books)",
@@ -2073,16 +3305,16 @@ async function invoicesVsPayments(month) {
       {
         title: "1. Invoices raised",
         headers: invoiceHeaders,
-        rows: invoiceRows.map((r) => formatRow(r, invoiceHeaders)),
+        rows: enrichedInvoices.map((r) => formatRow(r, invoiceHeaders)),
         totals: {
           countLabel: "Invoice count",
-          count: summary.invoiceCount,
+          count: enrichedInvoices.length,
           label: "Invoice total (KES)",
-          value: summary.invoiceTotal,
+          value: invoiceTotal,
           lines: [
             {
-              label: "Outstanding on these invoices (KES)",
-              value: summary.outstandingTotal,
+              label: "Still owed on these invoices (KES)",
+              value: outstandingTotal,
             },
           ],
         },
@@ -2093,24 +3325,26 @@ async function invoicesVsPayments(month) {
         rows: paymentRows.map((r) => formatRow(r, paymentHeaders)),
         totals: {
           countLabel: "Payment count",
-          count: summary.paymentCount,
+          count: paymentRows.length,
           label: "Payment total (KES)",
-          value: summary.paymentTotal,
+          value: paymentTotal,
         },
       },
     ],
-    summary: {
-      total: summary.invoiceCount + summary.paymentCount,
-      totalLabel: "Total records",
-      lines: [
-        { label: "Source", value: "Zoho Books (synced)" },
-        { label: "Invoice count", value: summary.invoiceCount },
-        { label: "Invoice total (KES)", value: summary.invoiceTotal },
-        { label: "Payment count", value: summary.paymentCount },
-        { label: "Payment total (KES)", value: summary.paymentTotal },
-        { label: netLabel, value: Math.abs(summary.net) },
-      ],
-    },
+    summary: withB2bSummaryLine(
+      {
+        total: enrichedInvoices.length + paymentRows.length,
+        totalLabel: "Total records",
+        headline: collection.headline,
+        window: collection.window,
+        lines: [
+          ...collection.lines,
+          { label: "Cash received this month (KES)", value: paymentTotal },
+          { label: netLabel, value: Math.abs(net) },
+        ],
+      },
+      includeB2b
+    ),
   };
 }
 
@@ -2503,7 +3737,6 @@ async function customerMonthlyBillingMatrix(year, { monthFrom, monthTo } = {}) {
   const matrixRows = [];
   /** @type {Map<number, Map<string, string>|null>} */
   const projectedByCustomer = new Map();
-  let yearProjectedInvoiceTotal = 0;
   for (const c of customers) {
     const months = byCustomer.get(Number(c.id)) || {};
     const hasActivity = Object.values(months).some(
@@ -2559,12 +3792,6 @@ async function customerMonthlyBillingMatrix(year, { monthFrom, monthTo } = {}) {
           String(c.customer_type || "").toUpperCase() === "B2B" ? c.discount_percent : null,
       });
       const scheduledDate = projected?.get(mm) || "";
-      const raised = Boolean(invoiceDate) && Number(invoiceAmount) > 0;
-      // Expected bill for the month: on cadence, or actually invoiced (cadence
-      // next date often already rolled to next month after a raise).
-      if (expectedUnit > 0 && (scheduledDate || raised)) {
-        yearProjectedInvoiceTotal += expectedUnit;
-      }
 
       // No raised invoice: show scheduled expected date/amount for any selected month
       // (including past months — what was projected before the month closed).
@@ -2591,18 +3818,23 @@ async function customerMonthlyBillingMatrix(year, { monthFrom, monthTo } = {}) {
     matrixRows.push(row);
   }
 
-  let yearInvoiceTotal = 0;
-  let yearPaymentTotal = 0;
+  let shownRaised = 0;
+  let shownProjected = 0;
+  let shownPayments = 0;
   for (const row of matrixRows) {
     for (const m of selectedMonths) {
       const mm = String(m).padStart(2, "0");
-      if (!row[`m${mm}_invoice_projected`]) {
-        yearInvoiceTotal += Number(row[`m${mm}_invoice_amount`]) || 0;
-      }
-      yearPaymentTotal += Number(row[`m${mm}_payment_amount`]) || 0;
+      const invoiceAmount = moneyAmount(row[`m${mm}_invoice_amount`]);
+      const paymentAmount = moneyAmount(row[`m${mm}_payment_amount`]);
+      if (row[`m${mm}_invoice_projected`]) shownProjected += invoiceAmount;
+      else shownRaised += invoiceAmount;
+      shownPayments += paymentAmount;
     }
   }
-  yearProjectedInvoiceTotal = Math.round(yearProjectedInvoiceTotal * 100) / 100;
+  shownRaised = moneyAmount(shownRaised);
+  shownProjected = moneyAmount(shownProjected);
+  shownPayments = moneyAmount(shownPayments);
+  const shownInvoices = moneyAmount(shownRaised + shownProjected);
 
   // Sort by invoice date (earliest dated cell in the selected span); "No recurring" / blank last.
   matrixRows.sort((a, b) => {
@@ -2652,12 +3884,10 @@ async function customerMonthlyBillingMatrix(year, { monthFrom, monthTo } = {}) {
       lines: [
         { label: "Year", value: period.year },
         { label: "Months", value: spanLabel },
-        {
-          label: "Projected invoice total (KES)",
-          value: Math.round(yearProjectedInvoiceTotal * 100) / 100,
-        },
-        { label: "Invoiced total (KES)", value: Math.round(yearInvoiceTotal * 100) / 100 },
-        { label: "Payments collected (KES)", value: Math.round(yearPaymentTotal * 100) / 100 },
+        { label: "Invoice amounts (KES)", value: shownInvoices },
+        { label: "Already invoiced (KES)", value: shownRaised },
+        { label: "Still projected (KES)", value: shownProjected },
+        { label: "Payments (KES)", value: shownPayments },
       ],
     },
   };
@@ -2917,21 +4147,29 @@ async function businessHealthSummary(from, to) {
     { key: "value", label: "Value" },
     { key: "unit", label: "Unit" },
   ];
+  const shown = (value) => (value == null || value === "" ? "—" : value);
   const rows = [
-    { metric: "Active customers", value: kpis.activeCustomers, unit: "count" },
-    { metric: "Suspended customers", value: kpis.suspendedCustomers, unit: "count" },
-    { metric: "MRR", value: kpis.mrr, unit: "KES" },
-    { metric: "ARR", value: kpis.arr, unit: "KES" },
-    { metric: "ARPU", value: kpis.arpu, unit: "KES" },
+    { metric: "Active accounts", value: kpis.activeCustomers, unit: "count" },
+    { metric: "In service", value: kpis.inServiceCustomers, unit: "count" },
+    { metric: "Suspended / not in service", value: kpis.suspendedCustomers, unit: "count" },
+    { metric: "MRR (booked accounts)", value: kpis.mrr, unit: "KES" },
+    { metric: "MRR (in service)", value: kpis.mrrInService, unit: "KES" },
+    { metric: "ARR (in service)", value: kpis.arrInService, unit: "KES" },
+    { metric: "ARPU (in service)", value: kpis.arpuInService, unit: "KES" },
+    { metric: "Invoiced in period", value: kpis.invoiced, unit: "KES" },
     { metric: "Revenue collected", value: kpis.revenueCollected, unit: "KES" },
-    { metric: "Outstanding balance", value: kpis.outstandingBalance, unit: "KES" },
+    { metric: "Paid on period invoices", value: kpis.settledOnPeriodInvoices, unit: "KES" },
+    { metric: "Collection rate", value: shown(kpis.collectionRate), unit: "%" },
+    { metric: "Still unpaid on period invoices", value: kpis.periodInvoiceBalance, unit: "KES" },
+    { metric: "Open receivables", value: kpis.outstandingBalance, unit: "KES" },
+    { metric: "Overdue", value: kpis.overdueBalance, unit: "KES" },
     { metric: "Expected collections (30d)", value: expected.expectedCollections, unit: "KES" },
-    { metric: "Collection rate", value: kpis.collectionRate, unit: "%" },
-    { metric: "Payment success rate", value: kpis.paymentSuccessRate, unit: "%" },
+    { metric: "Invoices settled", value: shown(kpis.invoiceSettlementRate), unit: "%" },
+    { metric: "Gateway payment success", value: shown(kpis.paymentSuccessRate), unit: "%" },
     { metric: "Churn rate", value: kpis.churnRate, unit: "%" },
     { metric: "New customers", value: kpis.newCustomersThisMonth, unit: "count" },
-    { metric: "CLV", value: kpis.clv, unit: "KES" },
-    { metric: "Avg days to pay", value: kpis.avgDaysToPay ?? "—", unit: "days" },
+    { metric: "Avg days to pay", value: shown(kpis.avgDaysToPay), unit: "days" },
+    { metric: "CLV", value: shown(kpis.clv), unit: "KES" },
   ];
   return {
     title: "Business Health Summary",
@@ -2941,8 +4179,9 @@ async function businessHealthSummary(from, to) {
       total: rows.length,
       totalLabel: "Metrics",
       lines: [
-        { label: "Period", value: `${from} → ${to}` },
-        { label: "Source", value: "kpiEngine" },
+        { label: "Period", value: `${kpis.period.from} → ${kpis.period.to}` },
+        { label: "Collection rate", value: "Paid on this period's invoices ÷ invoices raised" },
+        { label: "Open receivables", value: "Unpaid Zoho invoices, each document once, void and draft excluded" },
       ],
     },
   };
@@ -2953,71 +4192,135 @@ async function executiveMonthlyReport(month) {
   return businessHealthSummary(period.from, period.to);
 }
 
-async function outstandingInvoicesReport() {
+async function outstandingInvoicesReport(from, to, options = {}) {
+  const range = resolveDateRange(from, to);
+  const today = todayInTimeZone();
+  const includeB2b = options.includeB2b !== false;
+  const b2bClause = excludeB2bCustomerSql("c", includeB2b);
   const headers = [
     { key: "invoice_number", label: "Invoice #" },
     { key: "customer_number", label: "Customer #" },
+    { key: "customer_name", label: "Customer" },
     { key: "invoice_date", label: "Invoice date" },
     { key: "due_date", label: "Due date" },
-    { key: "total", label: "Total" },
-    { key: "balance_due", label: "Balance due" },
-    { key: "status", label: "Status" },
+    { key: "total", label: "Invoiced (KES)" },
+    { key: "amount_paid", label: "Paid (KES)" },
+    { key: "balance_due", label: "Still owed (KES)" },
+    { key: "payment_status", label: "Paid?" },
   ];
   const rows = await query(
-    `SELECT zi.invoice_number, c.customer_number, zi.invoice_date, zi.due_date,
-            COALESCE(zi.total, 0) AS total, COALESCE(zi.balance_due, 0) AS balance_due, zi.status
+    `SELECT zi.invoice_number, c.customer_number,
+            CASE
+              WHEN c.customer_type = 'B2B' THEN COALESCE(a.name, 'Agency')
+              ELSE TRIM(CONCAT(c.first_name, ' ', COALESCE(c.middle_name, ''), ' ', c.last_name))
+            END AS customer_name,
+            zi.invoice_date, zi.due_date,
+            COALESCE(zi.total, 0) AS total, COALESCE(zi.balance_due, 0) AS balance_due
      FROM zoho_customer_invoices zi
+     INNER JOIN (${dedupedOpenInvoiceIdsSql()}) d ON d.keep_id = zi.id
      JOIN customers c ON c.id = zi.customer_id
-     WHERE COALESCE(zi.balance_due, 0) > 0
-       AND zi.invoice_id IS NOT NULL AND TRIM(zi.invoice_id) <> ''
-       AND LOWER(TRIM(COALESCE(zi.status, ''))) <> 'draft'
-       AND LOWER(TRIM(COALESCE(zi.status, ''))) NOT LIKE '%void%'
+     LEFT JOIN agencies a ON a.id = c.agency_id
+     WHERE zi.invoice_date >= ? AND zi.invoice_date <= ?
+       ${dstvCustomerSql("c")}${b2bClause}
      ORDER BY zi.due_date ASC, zi.balance_due DESC
-     LIMIT 20000`
+     LIMIT 20000`,
+    [range.from, range.to]
   );
-  const totalOutstanding = rows.reduce((s, r) => s + Number(r.balance_due || 0), 0);
+  const enriched = rows.map((r) => withPaymentColumns(r, "total"));
+  const summary = withB2bSummaryLine(
+    buildInvoiceCollectionSummary({
+      from: range.from,
+      to: range.to,
+      today,
+      rows: enriched,
+      scope: "open",
+    }),
+    includeB2b
+  );
   return {
     title: "Outstanding Invoices",
     headers,
-    rows: rows.map((r) => formatRow(r, headers)),
-    summary: {
-      total: rows.length,
-      totalLabel: "Invoices",
-      totalOutstanding: Math.round(totalOutstanding * 100) / 100,
-    },
+    rows: enriched.map((r) => formatRow(r, headers)),
+    period: range,
+    summary,
   };
 }
 
-async function arAgingReport() {
+async function arAgingReport(from, to, options = {}) {
+  const range = resolveDateRange(from, to);
+  const today = todayInTimeZone();
+  const includeB2b = options.includeB2b !== false;
+  const b2bClause = excludeB2bCustomerSql("c", includeB2b);
   const headers = [
     { key: "bucket", label: "Aging bucket" },
     { key: "invoice_count", label: "Invoices" },
-    { key: "balance", label: "Balance due (KES)" },
+    { key: "balance", label: "Still owed (KES)" },
+    { key: "payment_status", label: "Paid?" },
   ];
-  const rows = await query(
-    `SELECT
-       CASE
-         WHEN DATEDIFF(CURDATE(), COALESCE(zi.due_date, zi.invoice_date)) <= 30 THEN '0-30'
-         WHEN DATEDIFF(CURDATE(), COALESCE(zi.due_date, zi.invoice_date)) <= 60 THEN '31-60'
-         WHEN DATEDIFF(CURDATE(), COALESCE(zi.due_date, zi.invoice_date)) <= 90 THEN '61-90'
-         ELSE '90+'
-       END AS bucket,
-       COUNT(*) AS invoice_count,
-       COALESCE(SUM(zi.balance_due), 0) AS balance
-     FROM zoho_customer_invoices zi
-     WHERE COALESCE(zi.balance_due, 0) > 0
-       AND zi.invoice_id IS NOT NULL AND TRIM(zi.invoice_id) <> ''
-     GROUP BY bucket
-     ORDER BY FIELD(bucket, '0-30', '31-60', '61-90', '90+')`
-  ).catch(() => []);
+  const [rows, totals] = await Promise.all([
+    query(
+      `SELECT
+         CASE
+           WHEN DATEDIFF(?, COALESCE(zi.due_date, zi.invoice_date)) <= 0 THEN 'Current'
+           WHEN DATEDIFF(?, COALESCE(zi.due_date, zi.invoice_date)) <= 30 THEN '1-30'
+           WHEN DATEDIFF(?, COALESCE(zi.due_date, zi.invoice_date)) <= 60 THEN '31-60'
+           WHEN DATEDIFF(?, COALESCE(zi.due_date, zi.invoice_date)) <= 90 THEN '61-90'
+           ELSE '90+'
+         END AS bucket,
+         COUNT(*) AS invoice_count,
+         COALESCE(SUM(zi.balance_due), 0) AS balance,
+         'Unpaid / Partial' AS payment_status
+       FROM zoho_customer_invoices zi
+       INNER JOIN (${dedupedOpenInvoiceIdsSql()}) d ON d.keep_id = zi.id
+       JOIN customers c ON c.id = zi.customer_id
+       WHERE zi.invoice_date >= ? AND zi.invoice_date <= ?
+         ${dstvCustomerSql("c")}${b2bClause}
+       GROUP BY bucket
+       ORDER BY FIELD(bucket, 'Current', '1-30', '31-60', '61-90', '90+')`,
+      [today, today, today, today, range.from, range.to]
+    ).catch(() => []),
+    query(
+      `SELECT
+         COUNT(*) AS invoice_count,
+         COALESCE(SUM(zi.balance_due), 0) AS open_balance,
+         COALESCE(SUM(CASE WHEN zi.invoice_date < ? THEN zi.balance_due ELSE 0 END), 0) AS failed,
+         COALESCE(SUM(CASE WHEN zi.invoice_date >= ? THEN zi.balance_due ELSE 0 END), 0) AS hope
+       FROM zoho_customer_invoices zi
+       INNER JOIN (${dedupedOpenInvoiceIdsSql()}) d ON d.keep_id = zi.id
+       JOIN customers c ON c.id = zi.customer_id
+       WHERE zi.invoice_date >= ? AND zi.invoice_date <= ?
+         ${dstvCustomerSql("c")}${b2bClause}`,
+      [today, today, range.from, range.to]
+    ).catch(() => [{ invoice_count: 0, open_balance: 0, failed: 0, hope: 0 }]),
+  ]);
+  const rollup = totals[0] || {};
+  const open = moneyAmount(rollup.open_balance);
+  const failed = moneyAmount(rollup.failed);
+  const hope = moneyAmount(rollup.hope);
+  const headline = buildOpenBalanceHeadline({
+    from: range.from,
+    to: range.to,
+    today,
+    invoiceCount: Number(rollup.invoice_count || 0),
+    open,
+    failed,
+    hope,
+  });
   return {
     title: "Accounts Receivable Aging",
     headers,
     rows: rows.map((r) => formatRow(r, headers)),
-    summary: {
-      total: rows.reduce((s, r) => s + Number(r.invoice_count || 0), 0),
-      totalOutstanding: rows.reduce((s, r) => s + Number(r.balance || 0), 0),
-    },
+    period: range,
+    summary: withB2bSummaryLine(
+      {
+        total: Number(rollup.invoice_count || 0),
+        totalLabel: "Open invoices",
+        headline: headline.headline,
+        window: headline.window,
+        lines: [],
+      },
+      includeB2b
+    ),
   };
 }
 
@@ -3027,16 +4330,16 @@ async function collectionsSummaryReport(from, to) {
     { key: "success_count", label: "Successful payments" },
     { key: "amount", label: "Collected (KES)" },
   ];
-  const { clause, params } = dateWhere("pt.created_at", from, to);
   const rows = await query(
-    `SELECT DATE(pt.created_at) AS day,
-            SUM(CASE WHEN pt.status = 'SUCCESS' THEN 1 ELSE 0 END) AS success_count,
-            COALESCE(SUM(CASE WHEN pt.status = 'SUCCESS' THEN pt.amount ELSE 0 END), 0) AS amount
-     FROM payment_transactions pt
-     ${clause}
-     GROUP BY DATE(pt.created_at)
+    `SELECT pay.paid_on AS day,
+            COUNT(*) AS success_count,
+            COALESCE(SUM(pay.amount), 0) AS amount
+     FROM ${periodCollectionsSql()} pay
+     JOIN customers c ON c.id = pay.customer_id
+     WHERE 1=1${dstvCustomerSql("c")}
+     GROUP BY pay.paid_on
      ORDER BY day ASC`,
-    params
+    collectionDateParams(from, to)
   );
   const totalAmount = rows.reduce((s, r) => s + Number(r.amount || 0), 0);
   return {
@@ -3053,19 +4356,18 @@ async function revenueByPackageReport(from, to) {
     { key: "payers", label: "Paying customers" },
     { key: "revenue", label: "Revenue (KES)" },
   ];
-  const { clause, params } = dateWhere("pt.created_at", from, to);
   const rows = await query(
     `SELECT COALESCE(p.name, 'Unknown') AS package_name,
-            COUNT(DISTINCT pt.account_reference) AS payers,
-            COALESCE(SUM(CASE WHEN pt.status = 'SUCCESS' THEN pt.amount ELSE 0 END), 0) AS revenue
-     FROM payment_transactions pt
-     JOIN customers c ON UPPER(c.customer_number) = UPPER(pt.account_reference)
+            COUNT(DISTINCT pay.customer_id) AS payers,
+            COALESCE(SUM(pay.amount), 0) AS revenue
+     FROM ${periodCollectionsSql()} pay
+     JOIN customers c ON c.id = pay.customer_id
      LEFT JOIN products p ON p.id = c.product_id
-     ${clause} AND pt.status = 'SUCCESS'${dstvProductSql("p")}
+     WHERE 1=1${dstvProductSql("p")}
      GROUP BY COALESCE(p.name, 'Unknown')
      ORDER BY revenue DESC
      LIMIT 500`,
-    params
+    collectionDateParams(from, to)
   );
   return {
     title: "Revenue by Package",
@@ -3084,19 +4386,18 @@ async function revenueByRegionReport(from, to) {
     { key: "payers", label: "Paying customers" },
     { key: "revenue", label: "Revenue (KES)" },
   ];
-  const { clause, params } = dateWhere("pt.created_at", from, to);
   const rows = await query(
     `SELECT COALESCE(b.name, 'Unassigned') AS building,
-            COUNT(DISTINCT pt.account_reference) AS payers,
-            COALESCE(SUM(CASE WHEN pt.status = 'SUCCESS' THEN pt.amount ELSE 0 END), 0) AS revenue
-     FROM payment_transactions pt
-     JOIN customers c ON UPPER(c.customer_number) = UPPER(pt.account_reference)
+            COUNT(DISTINCT pay.customer_id) AS payers,
+            COALESCE(SUM(pay.amount), 0) AS revenue
+     FROM ${periodCollectionsSql()} pay
+     JOIN customers c ON c.id = pay.customer_id
      LEFT JOIN buildings b ON b.id = c.building_id
-     ${clause} AND pt.status = 'SUCCESS'${dstvCustomerSql("c")}
+     WHERE 1=1${dstvCustomerSql("c")}
      GROUP BY COALESCE(b.name, 'Unassigned')
      ORDER BY revenue DESC
      LIMIT 500`,
-    params
+    collectionDateParams(from, to)
   );
   return {
     title: "Revenue by Region",
@@ -3109,28 +4410,62 @@ async function revenueByRegionReport(from, to) {
   };
 }
 
-async function forecastVsActualRevenue(from, to) {
-  const kpis = await getKpiSnapshot({}, { from, to });
+async function forecastVsActualRevenue(from, to, options = {}) {
+  const range = resolveDateRange(from, to);
+  const today = todayInTimeZone();
+  const includeB2b = options.includeB2b !== false;
+  const b2bClause = excludeB2bCustomerSql("c", includeB2b);
   const headers = [
-    { key: "metric", label: "Metric" },
-    { key: "value", label: "Value (KES)" },
+    { key: "invoice_date", label: "Invoice date" },
+    { key: "invoice_number", label: "Invoice #" },
+    { key: "customer_number", label: "Customer #" },
+    { key: "customer_name", label: "Customer" },
+    { key: "due_date", label: "Due date" },
+    { key: "amount", label: "Invoiced (KES)" },
+    { key: "amount_paid", label: "Paid (KES)" },
+    { key: "balance_due", label: "Still owed (KES)" },
+    { key: "payment_status", label: "Paid?" },
   ];
-  const rows = [
-    { metric: "MRR (expected monthly obligation)", value: kpis.mrr },
-    { metric: "Collected in period", value: kpis.revenueCollected },
-    { metric: "Variance (collected − MRR)", value: kpis.revenueCollected - kpis.mrr },
-    { metric: "Collection rate %", value: kpis.collectionRate },
-  ];
+  const rows = await query(
+    `SELECT zi.invoice_date,
+            zi.invoice_number,
+            CASE
+              WHEN c.customer_type = 'B2B' THEN COALESCE(a.name, c.customer_number)
+              ELSE c.customer_number
+            END AS customer_number,
+            CASE
+              WHEN c.customer_type = 'B2B' THEN COALESCE(a.name, 'Agency')
+              ELSE TRIM(CONCAT(c.first_name, ' ', COALESCE(c.middle_name, ''), ' ', c.last_name))
+            END AS customer_name,
+            zi.due_date,
+            COALESCE(zi.total, 0) AS amount,
+            COALESCE(zi.balance_due, 0) AS balance_due
+     FROM zoho_customer_invoices zi
+     INNER JOIN (${DEDUPED_INVOICE_IDS_SQL}) d ON d.keep_id = zi.id
+     JOIN customers c ON c.id = zi.customer_id
+     LEFT JOIN agencies a ON a.id = c.agency_id
+     WHERE 1=1${dstvCustomerSql("c")}${b2bClause}
+     ORDER BY zi.invoice_date ASC, zi.invoice_number ASC
+     LIMIT 20000`,
+    [range.from, range.to]
+  );
+  const enriched = rows.map((r) => withPaymentColumns(r, "amount"));
+  const summary = withB2bSummaryLine(
+    buildInvoiceCollectionSummary({
+      from: range.from,
+      to: range.to,
+      today,
+      rows: enriched,
+      scope: "sent",
+    }),
+    includeB2b
+  );
   return {
-    title: "Forecast vs Actual Revenue",
+    title: "Invoices Sent",
     headers,
-    rows: rows.map((r) => formatRow(r, headers)),
-    summary: {
-      lines: [
-        { label: "Period", value: `${from} → ${to}` },
-        { label: "Collection rate", value: `${kpis.collectionRate}%` },
-      ],
-    },
+    rows: enriched.map((r) => formatRow(r, headers)),
+    period: range,
+    summary,
   };
 }
 
@@ -3173,15 +4508,23 @@ async function suspendedBillingReport() {
   };
 }
 
-async function expectedCollectionsReport() {
-  const expected = await getExpectedCollections({ days: 30 });
+async function expectedCollectionsReport(from, to, options = {}) {
+  const { forecastSourceLabel } = require("./billingForecastStore");
+  const window = resolveForecastWindow(from, to, 30);
+  const includeB2b = options.includeB2b !== false;
+  const expected = await getExpectedCollections({
+    days: window.days,
+    startDate: window.from,
+    endDate: window.to,
+    includeB2b,
+  });
   const forecast = expected.forecast || {};
   const items = forecast.items || forecast.invoices || forecast.rows || [];
   const monthsLabel =
     forecast.monthsLabel ||
     (forecast.windowStart && forecast.windowEnd
       ? `${forecast.windowStart} → ${forecast.windowEnd}`
-      : "next 30 days");
+      : `${window.from} → ${window.to}`);
   const headers = [
     { key: "month", label: "Month" },
     { key: "customer_number", label: "Customer #" },
@@ -3193,146 +4536,645 @@ async function expectedCollectionsReport() {
     { key: "amount", label: "Expected amount (KES)" },
     { key: "source", label: "Source" },
   ];
-  const sourceLabel = (source) => {
-    const s = String(source || "").toLowerCase();
-    if (s === "trial") return "Trial first invoice";
-    if (s === "b2b_recurring" || s === "b2b") return "B2B agency recurring";
-    if (s === "b2b_cadence") return "B2B last-invoice cadence";
-    return "Recurring";
-  };
-  const rows = Array.isArray(items)
-    ? items.slice(0, 5000).map((i) => {
-        const scheduled =
-          i.scheduledDate ||
-          i.nextInvoiceDate ||
-          i.next_invoice_date ||
-          i.dueDate ||
-          "";
-        return {
-          month: i.month || monthYearLabel(scheduled),
-          customer_number: i.customerNumber || i.customer_number || "",
-          customer_name: i.customerName || i.customer_name || "",
-          customer_type: i.customerType || i.customer_type || "",
-          agency: i.agencyName || i.agency_name || "",
-          building: i.buildingName || i.building_name || "",
-          next_invoice_date: scheduled,
-          amount: i.expectedAmount || i.amount || i.packagePrice || i.package_price || 0,
-          source: sourceLabel(i.source),
-        };
-      })
-    : [];
-  const b2bCount = rows.filter((r) => String(r.customer_type).toUpperCase() === "B2B").length;
-  const c2bCount = rows.length - b2bCount;
+  const rows = (Array.isArray(items) ? items : [])
+    .filter((item) => includeB2b || !rowIsB2b(item))
+    .map((i) => {
+      const scheduled =
+        i.scheduledDate ||
+        i.nextInvoiceDate ||
+        i.next_invoice_date ||
+        i.dueDate ||
+        "";
+      const amount =
+        i.expectedAmount != null && i.expectedAmount !== ""
+          ? i.expectedAmount
+          : i.amount != null && i.amount !== ""
+            ? i.amount
+            : i.packagePrice ?? i.package_price ?? 0;
+      return {
+        month: i.month || monthYearLabel(scheduled),
+        customer_number: i.customerNumber || i.customer_number || "",
+        customer_name: i.customerName || i.customer_name || "",
+        customer_type: i.customerType || i.customer_type || "",
+        agency: i.agencyName || i.agency_name || "",
+        building: i.buildingName || i.building_name || "",
+        next_invoice_date: scheduled,
+        amount: moneyAmount(amount),
+        source: forecastSourceLabel(i.source),
+      };
+    });
+  const totalAmount = sumReportMoney(rows, "amount");
   return {
-    title: `Expected Collections (30 days) — ${monthsLabel}`,
+    title: `Expected Collections — ${monthsLabel}`,
     headers,
     rows: rows.map((r) => formatRow(r, headers)),
-    period: forecast.windowStart
-      ? { from: forecast.windowStart, to: forecast.windowEnd }
-      : undefined,
+    period: { from: window.from, to: window.to },
     summary: {
-      total: expected.invoiceCount || rows.length,
-      totalAmount: expected.expectedCollections,
-      lines: [
-        { label: "Horizon", value: "30 days" },
-        { label: "Months", value: monthsLabel },
-        { label: "C2B", value: c2bCount },
-        { label: "B2B", value: b2bCount },
-      ],
+      total: rows.length,
+      totalLabel: "Scheduled invoices",
+      totalAmount,
+      lines: includeB2b ? [] : [b2bSummaryLine(false)],
     },
   };
 }
 
-async function mrrArrForecastReport() {
-  const kpis = await getKpiSnapshot({}, {});
+async function mrrArrForecastReport(options = {}) {
+  const includeB2b = options.includeB2b !== false;
+  const kpis = await getKpiSnapshot(includeB2b ? {} : { excludeB2b: true }, {});
   const headers = [
     { key: "metric", label: "Metric" },
     { key: "value", label: "Value (KES)" },
   ];
   const rows = [
-    { metric: "MRR (secured)", value: kpis.mrr },
-    { metric: "ARR (MRR × 12)", value: kpis.arr },
-    { metric: "ARPU", value: kpis.arpu },
-    { metric: "Active customers", value: kpis.activeCustomers },
+    { metric: "MRR booked (all active accounts)", value: kpis.mrr },
+    { metric: "MRR in service", value: kpis.mrrInService },
+    { metric: "ARR in service (× 12)", value: kpis.arrInService },
+    { metric: "ARPU in service", value: kpis.arpuInService },
+    { metric: "Accounts in service", value: kpis.inServiceCustomers },
+    { metric: "Active accounts", value: kpis.activeCustomers },
   ];
   return {
     title: "MRR / ARR Forecast",
     headers,
     rows: rows.map((r) => formatRow(r, headers)),
-    summary: { lines: [{ label: "Source", value: "kpiEngine" }] },
+    summary: {
+      lines: [{ label: "Source", value: "kpiEngine" }, b2bSummaryLine(includeB2b)],
+    },
   };
 }
 
-async function revenueForecastReport() {
+async function revenueForecastReport(from, to, options = {}) {
+  const window = resolveForecastWindow(from, to, 30);
+  const includeB2b = options.includeB2b !== false;
+  const kpiFilters = includeB2b ? {} : { excludeB2b: true };
   const [kpis, expected] = await Promise.all([
-    getKpiSnapshot({}, {}),
-    getExpectedCollections({ days: 30 }),
+    getKpiSnapshot(kpiFilters, {}),
+    getExpectedCollections({
+      days: window.days,
+      startDate: window.from,
+      endDate: window.to,
+      includeB2b,
+    }),
   ]);
   const headers = [
     { key: "metric", label: "Metric" },
     { key: "value", label: "Value" },
   ];
+  const windowLabel = `${window.from} → ${window.to}`;
   const rows = [
-    { metric: "Current MRR", value: kpis.mrr },
-    { metric: "Expected collections (30d)", value: expected.expectedCollections },
-    { metric: "Scheduled invoices (30d)", value: expected.invoiceCount },
-    { metric: "Outstanding balance", value: kpis.outstandingBalance },
+    { metric: "MRR in service (current)", value: kpis.mrrInService },
+    {
+      metric: `Expected collections (${windowLabel})`,
+      value: moneyAmount(expected.forecast?.anticipatedAmount ?? expected.expectedCollections),
+    },
+    { metric: `Scheduled invoices (${windowLabel})`, value: expected.invoiceCount },
+    { metric: "Open receivables (current)", value: kpis.outstandingBalance },
+    { metric: "Overdue (current)", value: kpis.overdueBalance },
   ];
   return {
-    title: "Revenue Forecast",
+    title: `Revenue Forecast (${windowLabel})`,
     headers,
     rows: rows.map((r) => formatRow(r, headers)),
+    period: { from: window.from, to: window.to },
+    summary: {
+      lines: [
+        { label: "Collections window", value: windowLabel },
+        { label: "MRR", value: "Current booked run-rate" },
+        b2bSummaryLine(includeB2b),
+      ],
+    },
   };
 }
 
-async function atRiskRevenueReport() {
+async function atRiskRevenueReport(options = {}) {
+  const includeB2b = options.includeB2b !== false;
+  const b2bClause = includeB2b
+    ? ""
+    : " AND UPPER(COALESCE(c.customer_type, '')) <> 'B2B'";
   const headers = [
     { key: "invoice_number", label: "Invoice #" },
     { key: "customer_number", label: "Customer #" },
+    { key: "customer_type", label: "Type" },
     { key: "due_date", label: "Due date" },
     { key: "days_overdue", label: "Days overdue" },
     { key: "balance_due", label: "At-risk amount" },
   ];
   const rows = await query(
-    `SELECT zi.invoice_number, c.customer_number, zi.due_date,
+    `SELECT zi.invoice_number, c.customer_number, c.customer_type, zi.due_date,
             GREATEST(DATEDIFF(CURDATE(), COALESCE(zi.due_date, zi.invoice_date)), 0) AS days_overdue,
             COALESCE(zi.balance_due, 0) AS balance_due
      FROM zoho_customer_invoices zi
+     INNER JOIN (${dedupedOpenInvoiceIdsSql()}) d ON d.keep_id = zi.id
      JOIN customers c ON c.id = zi.customer_id
-     WHERE COALESCE(zi.balance_due, 0) > 0
-       AND COALESCE(zi.due_date, zi.invoice_date) < CURDATE()
+     WHERE COALESCE(zi.due_date, zi.invoice_date) < CURDATE()
+       ${b2bClause}
      ORDER BY days_overdue DESC, balance_due DESC
      LIMIT 20000`
   ).catch(() => []);
+  const kept = rows.filter((row) => includeB2b || !rowIsB2b(row));
+  const outstanding = sumReportMoney(kept, "balance_due");
   return {
     title: "At-Risk Revenue",
     headers,
-    rows: rows.map((r) => formatRow(r, headers)),
+    rows: kept.map((r) => formatRow(r, headers)),
     summary: {
-      total: rows.length,
-      totalOutstanding: rows.reduce((s, r) => s + Number(r.balance_due || 0), 0),
+      total: kept.length,
+      totalLabel: "Overdue invoices",
+      totalOutstanding: outstanding,
+      lines: [
+        { label: "At-risk amount (KES)", value: outstanding },
+        b2bSummaryLine(includeB2b),
+      ],
     },
   };
 }
 
-async function activeCustomersReport() {
+/**
+ * How the service (TISP) due date compares with the earliest unpaid invoice
+ * due date. "Service still on" means the service date is still after today,
+ * so the connection has not been cut for that overdue invoice.
+ */
+function describeDueDateCheck(invoiceDue, serviceDue, today) {
+  const invoice = toCalendarDate(invoiceDue);
+  const service = toCalendarDate(serviceDue);
+  const day = toCalendarDate(today);
+  if (!invoice) return "No invoice due date";
+  if (!service) return "No service due date";
+  if (service === invoice) return "Matches invoice";
+  if (day && service > day) return "Service still on";
+  if (service < invoice) return "Service due is earlier";
+  return "Service due is later";
+}
+
+function calendarDaysAfter(earlier, later) {
+  const start = toCalendarDate(earlier);
+  const end = toCalendarDate(later);
+  if (!start || !end) return 0;
+  const a = Date.parse(`${start}T00:00:00Z`);
+  const b = Date.parse(`${end}T00:00:00Z`);
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return 0;
+  return Math.round((b - a) / 86400000);
+}
+
+function moneyAmount(value) {
+  return Math.round((Number(value) || 0) * 100) / 100;
+}
+
+/** Sum of the cents actually shown on each row, so the total matches addition. */
+function sumReportMoney(rows, key) {
+  let total = 0;
+  for (const row of rows || []) {
+    if (row?.[key] == null || row[key] === "") continue;
+    total += moneyAmount(row[key]);
+  }
+  return moneyAmount(total);
+}
+
+function rowIsB2b(row) {
+  if (!row || typeof row !== "object") return false;
+  const type = String(row.customer_type || row.customerType || "")
+    .trim()
+    .toUpperCase();
+  if (type === "B2B") return true;
+  const source = String(row.source || "").trim().toLowerCase();
+  return source === "b2b" || source.startsWith("b2b_") || source.includes("b2b");
+}
+
+function stripExcludedB2b(report) {
+  if (!report || typeof report !== "object") return report;
+  const next = { ...report };
+  let removed = 0;
+  const keep = (row) => {
+    if (!rowIsB2b(row)) return true;
+    removed += 1;
+    return false;
+  };
+  if (Array.isArray(report.rows)) next.rows = report.rows.filter(keep);
+  if (Array.isArray(report.sections)) {
+    next.sections = report.sections.map((section) => ({
+      ...section,
+      rows: (section.rows || []).filter(keep),
+    }));
+  }
+  if (!removed || !next.summary) return next;
+
+  const rows = Array.isArray(next.rows) ? next.rows : [];
+  const summary = { ...next.summary };
+  if (summary.total != null) summary.total = rows.length;
+  const amountKey = ["amount", "expected_amount", "revenue"].find((key) =>
+    rows.some((row) => row[key] != null && row[key] !== "")
+  );
+  if (summary.totalAmount != null) {
+    summary.totalAmount = amountKey ? sumReportMoney(rows, amountKey) : 0;
+  }
+  if (summary.totalOutstanding != null) {
+    const outstandingKey = ["balance_due", "outstanding", "expected_amount"].find((key) =>
+      rows.some((row) => row[key] != null && row[key] !== "")
+    );
+    summary.totalOutstanding = outstandingKey ? sumReportMoney(rows, outstandingKey) : 0;
+  }
+  if (Array.isArray(summary.lines)) {
+    const b2b = rows.filter(rowIsB2b).length;
+    summary.lines = summary.lines.map((line) => {
+      if (!line) return line;
+      if (line.label === "B2B") return { ...line, value: b2b };
+      if (line.label === "C2B") return { ...line, value: rows.length - b2b };
+      if (line.label === "B2B customers") return { ...line, value: "Excluded" };
+      if (line.label === "Expected (KES)" && summary.totalAmount != null) {
+        return { ...line, value: summary.totalAmount };
+      }
+      if (line.label === "At-risk amount (KES)" && summary.totalOutstanding != null) {
+        return { ...line, value: summary.totalOutstanding };
+      }
+      return line;
+    });
+  }
+  next.summary = summary;
+  return next;
+}
+
+async function overdueCustomersReport(from, to) {
+  const today = todayInTimeZone();
   const headers = [
     { key: "customer_number", label: "Customer #" },
     { key: "full_name", label: "Name" },
+    { key: "phone", label: "Phone" },
+    { key: "email", label: "Email" },
+    { key: "customer_type", label: "Type" },
+    { key: "building", label: "Building" },
+    { key: "apartment_number", label: "Unit" },
+    { key: "package_name", label: "Package" },
+    { key: "subscription_status", label: "Service status" },
+    { key: "due_date", label: "Invoice due date" },
+    { key: "days_overdue", label: "Days overdue" },
+    { key: "tisp_due_date", label: "Service due date" },
+    { key: "due_date_check", label: "Due date check" },
+    { key: "invoice_count", label: "Open invoices" },
+    { key: "invoice_numbers", label: "Invoice numbers" },
+    { key: "balance_due", label: "Balance due (KES)" },
+    { key: "last_payment_date", label: "Last payment" },
+  ];
+
+  const invoiceRows = await query(
+    `SELECT c.id,
+            c.customer_number,
+            TRIM(CONCAT_WS(' ',
+              NULLIF(TRIM(c.first_name), ''),
+              NULLIF(TRIM(c.middle_name), ''),
+              NULLIF(TRIM(c.last_name), '')
+            )) AS full_name,
+            c.phone,
+            c.email,
+            c.customer_type,
+            b.name AS building,
+            c.apartment_number,
+            p.name AS package_name,
+            c.subscription_status,
+            c.last_payment_date,
+            zi.invoice_id,
+            zi.invoice_number,
+            zi.due_date,
+            COALESCE(zi.balance_due, 0) AS balance_due,
+            ts.due_date AS tisp_due_date
+     FROM zoho_customer_invoices zi
+     INNER JOIN (${dedupedOpenInvoiceIdsSql()}) d ON d.keep_id = zi.id
+     JOIN customers c ON c.id = zi.customer_id
+     LEFT JOIN buildings b ON b.id = c.building_id
+     LEFT JOIN products p ON p.id = c.product_id
+     LEFT JOIN tisp_customer_snapshots ts ON ts.customer_id = c.id
+     WHERE c.status = 'active'
+       AND zi.due_date IS NOT NULL
+       AND zi.due_date >= ?
+       AND zi.due_date <= ?
+       AND zi.due_date < ?
+       ${dstvCustomerSql("c")}
+     ORDER BY zi.due_date ASC, c.customer_number ASC
+     LIMIT 20000`,
+    [from, to, today]
+  );
+
+  const byCustomer = new Map();
+  for (const row of invoiceRows) {
+    const id = Number(row.id);
+    let entry = byCustomer.get(id);
+    if (!entry) {
+      entry = {
+        customer_number: row.customer_number,
+        full_name: row.full_name,
+        phone: row.phone,
+        email: row.email,
+        customer_type: row.customer_type,
+        building: row.building,
+        apartment_number: row.apartment_number,
+        package_name: formatProductNameForDisplay(row.package_name),
+        // Match customer UI: past TISP due date means Suspended even if local
+        // subscription_status is still Active.
+        subscription_status: subscriptionStatusForDisplay(
+          row.subscription_status,
+          row.tisp_due_date,
+          { today }
+        ),
+        tisp_due_date: toCalendarDate(row.tisp_due_date) || "",
+        last_payment_date: reportDateOnly(row.last_payment_date),
+        invoices: [],
+      };
+      byCustomer.set(id, entry);
+    }
+    const invoiceId = String(row.invoice_id || row.invoice_number || "");
+    if (entry.invoices.some((invoice) => invoice.id === invoiceId)) continue;
+    entry.invoices.push({
+      id: invoiceId,
+      number: row.invoice_number || "",
+      due: toCalendarDate(row.due_date) || reportDateOnly(row.due_date),
+      balance: moneyAmount(row.balance_due),
+    });
+  }
+
+  const customers = [...byCustomer.values()].map((entry) => {
+    const invoices = entry.invoices
+      .filter((invoice) => invoice.due && invoice.due < today && invoice.balance > 0)
+      .sort((a, b) => a.due.localeCompare(b.due) || a.number.localeCompare(b.number));
+    const earliest = invoices[0]?.due || "";
+    const numbers = invoices.map((invoice) => invoice.number).filter(Boolean);
+    const shown = numbers.slice(0, 8);
+    const invoiceNumbers =
+      numbers.length > shown.length
+        ? `${shown.join(", ")} +${numbers.length - shown.length} more`
+        : shown.join(", ");
+    return {
+      customer_number: entry.customer_number,
+      full_name: entry.full_name,
+      phone: entry.phone,
+      email: entry.email,
+      customer_type: entry.customer_type,
+      building: entry.building,
+      apartment_number: entry.apartment_number,
+      package_name: entry.package_name,
+      subscription_status: entry.subscription_status,
+      due_date: earliest,
+      days_overdue: earliest ? calendarDaysAfter(earliest, today) : 0,
+      tisp_due_date: entry.tisp_due_date,
+      due_date_check: describeDueDateCheck(earliest, entry.tisp_due_date, today),
+      invoice_count: invoices.length,
+      invoice_numbers: invoiceNumbers,
+      balance_due: moneyAmount(invoices.reduce((sum, invoice) => sum + invoice.balance, 0)),
+      last_payment_date: entry.last_payment_date,
+    };
+  }).filter((row) => row.due_date && Number(row.balance_due) > 0);
+
+  customers.sort((a, b) => {
+    if (a.due_date !== b.due_date) return a.due_date < b.due_date ? -1 : 1;
+    if (b.balance_due !== a.balance_due) return b.balance_due - a.balance_due;
+    return String(a.customer_number).localeCompare(String(b.customer_number));
+  });
+
+  const mismatch = customers.filter((row) => row.due_date_check !== "Matches invoice").length;
+  const stillOn = customers.filter((row) => row.due_date_check === "Service still on").length;
+  const openInvoices = customers.reduce((sum, row) => sum + Number(row.invoice_count || 0), 0);
+  const totalOutstanding = moneyAmount(
+    customers.reduce((sum, row) => sum + Number(row.balance_due || 0), 0)
+  );
+
+  return {
+    title: "Overdue Customers",
+    headers,
+    rows: customers.map((row) => formatRow(row, headers)),
+    summary: {
+      total: customers.length,
+      totalLabel: "Customers",
+      totalOutstanding,
+      lines: [
+        { label: "Due dates", value: `${from} to ${to}, already past due as of ${today}` },
+        { label: "Open invoices", value: openInvoices },
+        { label: "Due date mismatches", value: mismatch },
+        { label: "Service still on", value: stillOn },
+        ...(invoiceRows.length >= 20000
+          ? [{ label: "Note", value: "Result limited to 20,000 invoices" }]
+          : []),
+      ],
+    },
+  };
+}
+
+/**
+ * Unpaid open invoices whose due date is still ahead (1–7 days by default).
+ * These accounts are not overdue yet, but will risk suspension once the due date passes.
+ */
+async function dueSoonCustomersReport(from, to, options = {}) {
+  const today = todayInTimeZone();
+  const includeB2b = options.includeB2b !== false;
+  const b2bClause = excludeB2bCustomerSql("c", includeB2b);
+  // Never include invoices that are already past due — only the coming window.
+  let spanFrom = String(from || "").slice(0, 10);
+  let spanTo = String(to || "").slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(spanFrom) || !/^\d{4}-\d{2}-\d{2}$/.test(spanTo)) {
+    spanFrom = addForecastDays(today, 1);
+    spanTo = addForecastDays(today, 7);
+  }
+  if (spanFrom > spanTo) {
+    const swap = spanFrom;
+    spanFrom = spanTo;
+    spanTo = swap;
+  }
+  if (spanFrom <= today) spanFrom = addForecastDays(today, 1);
+  if (spanTo <= today) spanTo = addForecastDays(today, 7);
+  if (spanFrom > spanTo) spanTo = spanFrom;
+
+  const headers = [
+    { key: "customer_number", label: "Customer #" },
+    { key: "full_name", label: "Name" },
+    { key: "phone", label: "Phone" },
+    { key: "email", label: "Email" },
+    { key: "customer_type", label: "Type" },
+    { key: "building", label: "Building" },
+    { key: "apartment_number", label: "Unit" },
+    { key: "package_name", label: "Package" },
+    { key: "subscription_status", label: "Service status" },
+    { key: "due_date", label: "Invoice due date" },
+    { key: "days_until_due", label: "Days until due" },
+    { key: "tisp_due_date", label: "Service due date" },
+    { key: "due_date_check", label: "Due date check" },
+    { key: "invoice_count", label: "Open invoices" },
+    { key: "invoice_numbers", label: "Invoice numbers" },
+    { key: "balance_due", label: "Balance due (KES)" },
+    { key: "last_payment_date", label: "Last payment" },
+  ];
+
+  const invoiceRows = await query(
+    `SELECT c.id,
+            c.customer_number,
+            TRIM(CONCAT_WS(' ',
+              NULLIF(TRIM(c.first_name), ''),
+              NULLIF(TRIM(c.middle_name), ''),
+              NULLIF(TRIM(c.last_name), '')
+            )) AS full_name,
+            c.phone,
+            c.email,
+            c.customer_type,
+            b.name AS building,
+            c.apartment_number,
+            p.name AS package_name,
+            c.subscription_status,
+            c.last_payment_date,
+            zi.invoice_id,
+            zi.invoice_number,
+            zi.due_date,
+            COALESCE(zi.balance_due, 0) AS balance_due,
+            ts.due_date AS tisp_due_date
+     FROM zoho_customer_invoices zi
+     INNER JOIN (${dedupedOpenInvoiceIdsSql()}) d ON d.keep_id = zi.id
+     JOIN customers c ON c.id = zi.customer_id
+     LEFT JOIN buildings b ON b.id = c.building_id
+     LEFT JOIN products p ON p.id = c.product_id
+     LEFT JOIN tisp_customer_snapshots ts ON ts.customer_id = c.id
+     WHERE c.status = 'active'
+       AND zi.due_date IS NOT NULL
+       AND zi.due_date >= ?
+       AND zi.due_date <= ?
+       AND zi.due_date > ?
+       ${dstvCustomerSql("c")}${b2bClause}
+     ORDER BY zi.due_date ASC, c.customer_number ASC
+     LIMIT 20000`,
+    [spanFrom, spanTo, today]
+  );
+
+  const byCustomer = new Map();
+  for (const row of invoiceRows) {
+    const id = Number(row.id);
+    let entry = byCustomer.get(id);
+    if (!entry) {
+      entry = {
+        customer_number: row.customer_number,
+        full_name: row.full_name,
+        phone: row.phone,
+        email: row.email,
+        customer_type: row.customer_type,
+        building: row.building,
+        apartment_number: row.apartment_number,
+        package_name: formatProductNameForDisplay(row.package_name),
+        subscription_status: subscriptionStatusForDisplay(
+          row.subscription_status,
+          row.tisp_due_date,
+          { today }
+        ),
+        tisp_due_date: toCalendarDate(row.tisp_due_date) || "",
+        last_payment_date: reportDateOnly(row.last_payment_date),
+        invoices: [],
+      };
+      byCustomer.set(id, entry);
+    }
+    const invoiceId = String(row.invoice_id || row.invoice_number || "");
+    if (entry.invoices.some((invoice) => invoice.id === invoiceId)) continue;
+    entry.invoices.push({
+      id: invoiceId,
+      number: row.invoice_number || "",
+      due: toCalendarDate(row.due_date) || reportDateOnly(row.due_date),
+      balance: moneyAmount(row.balance_due),
+    });
+  }
+
+  const customers = [...byCustomer.values()].map((entry) => {
+    const invoices = entry.invoices
+      .filter((invoice) => invoice.due && invoice.due > today && invoice.balance > 0)
+      .sort((a, b) => a.due.localeCompare(b.due) || a.number.localeCompare(b.number));
+    const earliest = invoices[0]?.due || "";
+    const numbers = invoices.map((invoice) => invoice.number).filter(Boolean);
+    const shown = numbers.slice(0, 8);
+    const invoiceNumbers =
+      numbers.length > shown.length
+        ? `${shown.join(", ")} +${numbers.length - shown.length} more`
+        : shown.join(", ");
+    return {
+      customer_number: entry.customer_number,
+      full_name: entry.full_name,
+      phone: entry.phone,
+      email: entry.email,
+      customer_type: entry.customer_type,
+      building: entry.building,
+      apartment_number: entry.apartment_number,
+      package_name: entry.package_name,
+      subscription_status: entry.subscription_status,
+      due_date: earliest,
+      days_until_due: earliest ? calendarDaysAfter(today, earliest) : 0,
+      tisp_due_date: entry.tisp_due_date,
+      due_date_check: describeDueDateCheck(earliest, entry.tisp_due_date, today),
+      invoice_count: invoices.length,
+      invoice_numbers: invoiceNumbers,
+      balance_due: moneyAmount(invoices.reduce((sum, invoice) => sum + invoice.balance, 0)),
+      last_payment_date: entry.last_payment_date,
+    };
+  }).filter((row) => row.due_date && row.days_until_due >= 1 && Number(row.balance_due) > 0);
+
+  customers.sort((a, b) => {
+    if (a.days_until_due !== b.days_until_due) return a.days_until_due - b.days_until_due;
+    if (a.due_date !== b.due_date) return a.due_date < b.due_date ? -1 : 1;
+    if (b.balance_due !== a.balance_due) return b.balance_due - a.balance_due;
+    return String(a.customer_number).localeCompare(String(b.customer_number));
+  });
+
+  const openInvoices = customers.reduce((sum, row) => sum + Number(row.invoice_count || 0), 0);
+  const totalOutstanding = moneyAmount(
+    customers.reduce((sum, row) => sum + Number(row.balance_due || 0), 0)
+  );
+  const dueIn1to3 = customers.filter((row) => row.days_until_due <= 3).length;
+
+  return {
+    title: "Coming Due (1–7 days)",
+    headers,
+    rows: customers.map((row) => formatRow(row, headers)),
+    period: { from: spanFrom, to: spanTo },
+    summary: withB2bSummaryLine(
+      {
+        total: customers.length,
+        totalLabel: "Customers",
+        totalOutstanding,
+        headline:
+          customers.length === 0
+            ? "No unpaid invoices are due in this window."
+            : `${customers.length} customer${customers.length === 1 ? "" : "s"} have unpaid invoices due between ${spanFrom} and ${spanTo}. ${formatReportKes(totalOutstanding)} is still owed.`,
+        lines: [
+          { label: "Due window", value: `${spanFrom} → ${spanTo}` },
+          { label: "Open invoices", value: openInvoices },
+          { label: "Due within 3 days", value: dueIn1to3 },
+          { label: "Still owed (KES)", value: totalOutstanding },
+          ...(invoiceRows.length >= 20000
+            ? [{ label: "Note", value: "Result limited to 20,000 invoices" }]
+            : []),
+        ],
+      },
+      includeB2b
+    ),
+  };
+}
+
+async function activeCustomersReport({ dstvPartnerAmount = null } = {}) {
+  const dstvScoped = Boolean(dstvProductSql("p"));
+  const usePartnerRates = resolveDstvPartnerBaseAmount(dstvPartnerAmount) != null;
+  const headers = [
+    { key: "customer_number", label: "Customer #" },
+    ...(dstvScoped ? [] : [{ key: "full_name", label: "Name" }]),
     { key: "building", label: "Building" },
     { key: "package_name", label: "Package" },
-    { key: "package_price", label: "Price" },
+    {
+      key: "package_price",
+      label: usePartnerRates ? dstvPartnerAmountLabel() : "Price",
+    },
     { key: "payment_frequency", label: "Billing" },
     { key: "subscription_status", label: "Subscription" },
+    ...(dstvScoped
+      ? [{ key: "iuc_serial", label: "IUC / Serial" }]
+      : []),
   ];
   const rows = await query(
     `SELECT c.customer_number,
             TRIM(CONCAT(c.first_name, ' ', COALESCE(c.middle_name, ''), ' ', c.last_name)) AS full_name,
             b.name AS building,
+            b.dstv_partner_amount,
             p.name AS package_name,
             c.package_price,
             c.payment_frequency,
-            c.subscription_status
+            c.subscription_status,
+            c.dstv_decoder_serial AS iuc_serial
      FROM customers c
      LEFT JOIN buildings b ON b.id = c.building_id
      LEFT JOIN products p ON p.id = c.product_id
@@ -3340,11 +5182,213 @@ async function activeCustomersReport() {
      ORDER BY c.customer_number ASC
      LIMIT 15000`
   );
+  let active = 0;
+  let disconnected = 0;
+  let paused = 0;
+  let totalAmount = 0;
+  for (const r of rows) {
+    const status = normalizeSubscriptionStatus(r.subscription_status);
+    if (status === "Active") active += 1;
+    else if (status === "Paused" || status === "Paused Indefinitely") paused += 1;
+    else disconnected += 1;
+  }
+  const mapped = rows.map((r) => {
+    const amount = usePartnerRates
+      ? buildingDstvPartnerAmount(r)
+      : r.package_price;
+    if (usePartnerRates) totalAmount += Number(amount) || 0;
+    return formatRow(
+      {
+        ...r,
+        package_price: amount,
+      },
+      headers
+    );
+  });
+  const summary = {
+    total: mapped.length,
+    totalLabel: "Accounts",
+    active,
+    disconnected,
+    paused,
+  };
+  if (usePartnerRates) {
+    summary.totalAmount = Math.round(totalAmount * 100) / 100;
+    summary.totalAmountLabel = dstvPartnerAmountLabel();
+  }
   return {
-    title: "Active Customers",
+    title: dstvScoped ? "DSTV Active & Disconnected" : "Active Customers",
     headers,
-    rows: rows.map((r) => formatRow(r, headers)),
-    summary: { total: rows.length, totalLabel: "Customers" },
+    rows: mapped,
+    summary,
+  };
+}
+
+async function popCamCardsReport() {
+  const { listCamCards } = require("./camCardStore");
+  const cards = await listCamCards();
+  const headers = [
+    { key: "pop_name", label: "POP" },
+    { key: "serial_number", label: "CAM serial" },
+    { key: "label", label: "Label" },
+    { key: "notes", label: "Notes" },
+  ];
+  const byPop = new Map();
+  for (const card of cards) {
+    const key = card.popName || `POP #${card.popId}`;
+    byPop.set(key, (byPop.get(key) || 0) + 1);
+  }
+  return {
+    title: "POP CAM Card Inventory",
+    headers,
+    rows: cards.map((card) =>
+      formatRow(
+        {
+          pop_name: card.popName || "",
+          serial_number: card.serialNumber,
+          label: card.label || "",
+          notes: card.notes || "",
+        },
+        headers
+      )
+    ),
+    summary: {
+      total: cards.length,
+      totalLabel: "CAM cards",
+      popsWithCards: byPop.size,
+    },
+  };
+}
+
+/**
+ * DSTV census: section 1 by POP, section 2 by building (includes POP name).
+ * Account-status rows only — no personal customer fields.
+ */
+async function dstvCustomersByPopBuildingReport() {
+  const dstvFilter = ` AND EXISTS (
+    SELECT 1 FROM products __dstv_p
+    WHERE __dstv_p.id = c.product_id AND __dstv_p.has_dstv = 1
+  )`;
+
+  const popHeaders = [
+    { key: "pop", label: "POP" },
+    { key: "accounts", label: "Accounts" },
+    { key: "active", label: "Active" },
+    { key: "disconnected", label: "Disconnected" },
+    { key: "paused", label: "Paused" },
+    { key: "iuc_assigned", label: "IUC assigned" },
+    { key: "iuc_missing", label: "IUC missing" },
+  ];
+  const buildingHeaders = [
+    { key: "pop", label: "POP" },
+    { key: "building", label: "Building" },
+    { key: "accounts", label: "Accounts" },
+    { key: "active", label: "Active" },
+    { key: "disconnected", label: "Disconnected" },
+    { key: "paused", label: "Paused" },
+    { key: "iuc_assigned", label: "IUC assigned" },
+    { key: "iuc_missing", label: "IUC missing" },
+  ];
+
+  const statusCase = `
+    SUM(CASE WHEN c.status = 'active' THEN 1 ELSE 0 END) AS accounts,
+    SUM(
+      CASE
+        WHEN c.status = 'active'
+         AND LOWER(COALESCE(c.subscription_status, '')) LIKE '%active%'
+        THEN 1 ELSE 0
+      END
+    ) AS active,
+    SUM(
+      CASE
+        WHEN c.status = 'active'
+         AND (
+           LOWER(COALESCE(c.subscription_status, '')) LIKE '%suspend%'
+           OR COALESCE(TRIM(c.subscription_status), '') = ''
+           OR LOWER(TRIM(c.subscription_status)) IN ('not on tisp', 'unknown', 'not_on_tisp', 'disconnected')
+         )
+        THEN 1 ELSE 0
+      END
+    ) AS disconnected,
+    SUM(
+      CASE
+        WHEN c.status = 'active'
+         AND LOWER(COALESCE(c.subscription_status, '')) LIKE '%pause%'
+        THEN 1 ELSE 0
+      END
+    ) AS paused,
+    SUM(
+      CASE
+        WHEN c.status = 'active'
+         AND NULLIF(TRIM(c.dstv_decoder_serial), '') IS NOT NULL
+        THEN 1 ELSE 0
+      END
+    ) AS iuc_assigned,
+    SUM(
+      CASE
+        WHEN c.status = 'active'
+         AND NULLIF(TRIM(c.dstv_decoder_serial), '') IS NULL
+        THEN 1 ELSE 0
+      END
+    ) AS iuc_missing
+  `;
+
+  const [popRows, buildingRows] = await Promise.all([
+    query(
+      `SELECT
+         pop.name AS pop,
+         ${statusCase}
+       FROM customers c
+       JOIN buildings b ON b.id = c.building_id
+       JOIN pops pop ON pop.id = b.pop_id
+       WHERE c.status = 'active'${dstvFilter}
+       GROUP BY pop.id, pop.name
+       HAVING accounts > 0
+       ORDER BY accounts DESC, pop.name ASC`
+    ),
+    query(
+      `SELECT
+         pop.name AS pop,
+         b.name AS building,
+         ${statusCase}
+       FROM customers c
+       JOIN buildings b ON b.id = c.building_id
+       JOIN pops pop ON pop.id = b.pop_id
+       WHERE c.status = 'active'${dstvFilter}
+       GROUP BY pop.id, pop.name, b.id, b.name
+       HAVING accounts > 0
+       ORDER BY pop.name ASC, accounts DESC, b.name ASC`
+    ),
+  ]);
+
+  const sumAccounts = popRows.reduce((s, r) => s + Number(r.accounts || 0), 0);
+  const sumActive = popRows.reduce((s, r) => s + Number(r.active || 0), 0);
+  const sumDisconnected = popRows.reduce((s, r) => s + Number(r.disconnected || 0), 0);
+
+  return {
+    title: "DSTV Customers by POP & Building",
+    headers: buildingHeaders,
+    rows: [],
+    sections: [
+      {
+        title: "By POP",
+        headers: popHeaders,
+        rows: popRows.map((r) => formatRow(r, popHeaders)),
+      },
+      {
+        title: "By building",
+        headers: buildingHeaders,
+        rows: buildingRows.map((r) => formatRow(r, buildingHeaders)),
+      },
+    ],
+    summary: {
+      total: sumAccounts,
+      totalLabel: "DSTV accounts",
+      active: sumActive,
+      disconnected: sumDisconnected,
+      pops: popRows.length,
+      buildings: buildingRows.length,
+    },
   };
 }
 
@@ -3382,10 +5426,10 @@ async function customerLifetimeValueReport(from, to) {
     { key: "value", label: "Value" },
   ];
   const rows = [
-    { metric: "ARPU", value: kpis.arpu },
+    { metric: "ARPU (in service)", value: kpis.arpuInService },
     { metric: "Churn rate %", value: kpis.churnRate },
-    { metric: "Estimated CLV", value: kpis.clv },
-    { metric: "Active customers", value: kpis.activeCustomers },
+    { metric: "Estimated CLV", value: kpis.clv == null ? "—" : kpis.clv },
+    { metric: "Customers in service", value: kpis.inServiceCustomers },
   ];
   return {
     title: "Customer Lifetime Value",
@@ -3393,10 +5437,525 @@ async function customerLifetimeValueReport(from, to) {
     rows: rows.map((r) => formatRow(r, headers)),
     summary: {
       lines: [
-        { label: "Formula", value: "CLV = ARPU ÷ monthly churn; if churn=0 → ARPU × 24" },
+        {
+          label: "Formula",
+          value: "CLV = in-service ARPU ÷ monthly churn. Blank when the period has no cancellations.",
+        },
         { label: "Source", value: "kpiEngine" },
       ],
     },
+  };
+}
+
+async function leadsPipelineSummary() {
+  const { getLeadStats } = require("./leadStore");
+  const stats = await getLeadStats();
+  const headers = [
+    { key: "dimension", label: "Dimension" },
+    { key: "bucket", label: "Bucket" },
+    { key: "count", label: "Count" },
+  ];
+  const rows = [
+    { dimension: "Total", bucket: "All leads", count: stats.total },
+    ...Object.entries(stats.byStatus || {}).map(([bucket, count]) => ({
+      dimension: "Status",
+      bucket,
+      count,
+    })),
+    ...Object.entries(stats.bySource || {}).map(([bucket, count]) => ({
+      dimension: "Source",
+      bucket,
+      count,
+    })),
+    { dimension: "Contact", bucket: "With email", count: stats.withEmail },
+  ];
+  return {
+    title: "Leads Pipeline Summary",
+    headers,
+    rows: rows.map((r) => formatRow(r, headers)),
+    summary: { total: stats.total },
+  };
+}
+
+async function leadsBySource() {
+  const rows = await query(
+    `SELECT COALESCE(NULLIF(TRIM(source), ''), 'unknown') AS source,
+            COUNT(*) AS total,
+            SUM(status = 'converted') AS converted,
+            SUM(status NOT IN ('converted', 'closed')) AS open_count
+     FROM leads
+     GROUP BY COALESCE(NULLIF(TRIM(source), ''), 'unknown')
+     ORDER BY total DESC`
+  );
+  const headers = [
+    { key: "source", label: "Source" },
+    { key: "total", label: "Total" },
+    { key: "open_count", label: "Open" },
+    { key: "converted", label: "Converted" },
+  ];
+  return {
+    title: "Leads by Source",
+    headers,
+    rows: rows.map((r) => formatRow(r, headers)),
+  };
+}
+
+async function communicationVolume(from, to) {
+  const headers = [
+    { key: "channel", label: "Channel" },
+    { key: "direction", label: "Direction" },
+    { key: "messages", label: "Messages" },
+  ];
+  const emailRows = await query(
+    `SELECT 'email' AS channel,
+            COALESCE(direction, 'unknown') AS direction,
+            COUNT(*) AS messages
+     FROM customer_email_messages
+     WHERE created_at >= ? AND created_at <= ?
+     GROUP BY COALESCE(direction, 'unknown')`,
+    [from, `${to} 23:59:59`]
+  ).catch(() => []);
+  const leadMsgRows = await query(
+    `SELECT 'lead_whatsapp' AS channel,
+            COALESCE(direction, 'unknown') AS direction,
+            COUNT(*) AS messages
+     FROM lead_messages
+     WHERE created_at >= ? AND created_at <= ?
+     GROUP BY COALESCE(direction, 'unknown')`,
+    [from, `${to} 23:59:59`]
+  ).catch(() => []);
+  const rows = [...(emailRows || []), ...(leadMsgRows || [])];
+  return {
+    title: "Communication Volume",
+    headers,
+    rows: rows.map((r) => formatRow(r, headers)),
+    period: { from, to },
+  };
+}
+
+async function emailTemplateCatalog() {
+  const headers = [
+    { key: "name", label: "Name" },
+    { key: "subject", label: "Subject" },
+    { key: "updated_at", label: "Updated" },
+  ];
+  const rows = await query(
+    `SELECT name, subject, updated_at
+     FROM email_templates
+     ORDER BY name ASC, id ASC`
+  ).catch(() => []);
+  return {
+    title: "Email Template Catalog",
+    headers,
+    rows: (rows || []).map((r) => formatRow(r, headers)),
+  };
+}
+
+async function campaignRoster() {
+  const headers = [
+    { key: "code", label: "Code" },
+    { key: "name", label: "Name" },
+    { key: "status", label: "Status" },
+    { key: "starts_at", label: "Starts" },
+    { key: "ends_at", label: "Ends" },
+    { key: "discount_percent", label: "Discount %" },
+  ];
+  const rows = await query(
+    `SELECT code, name, status, starts_at, ends_at, discount_percent
+     FROM campaigns
+     ORDER BY priority DESC, starts_at DESC, id DESC`
+  ).catch(() => []);
+  return {
+    title: "Campaign Roster",
+    headers,
+    rows: (rows || []).map((r) => formatRow(r, headers)),
+  };
+}
+
+async function actionItemsAging() {
+  const headers = [
+    { key: "id", label: "ID" },
+    { key: "title", label: "Title" },
+    { key: "type_name", label: "Type" },
+    { key: "status", label: "Status" },
+    { key: "customer_number", label: "Customer #" },
+    { key: "assignee_names", label: "Assignees" },
+    { key: "age_days", label: "Age (days)" },
+    { key: "due_at", label: "Due" },
+  ];
+  const rows = await query(
+    `SELECT ai.id,
+            ai.title,
+            at.name AS type_name,
+            ai.status,
+            c.customer_number,
+            (SELECT GROUP_CONCAT(u.name ORDER BY u.name SEPARATOR ', ')
+               FROM action_item_assignees aia
+               JOIN admin_users u ON u.id = aia.user_id
+              WHERE aia.action_item_id = ai.id) AS assignee_names,
+            DATEDIFF(CURDATE(), DATE(ai.created_at)) AS age_days,
+            ai.due_at
+     FROM action_items ai
+     JOIN action_types at ON at.id = ai.action_type_id
+     LEFT JOIN customers c ON c.id = ai.customer_id
+     WHERE ai.status IN ('open', 'in_progress')
+     ORDER BY age_days DESC, ai.id DESC
+     LIMIT 2000`
+  ).catch(() => []);
+  return {
+    title: "Reminders Aging",
+    headers,
+    rows: (rows || []).map((r) => formatRow(r, headers)),
+  };
+}
+
+async function actionItemsByType() {
+  const headers = [
+    { key: "type_name", label: "Type" },
+    { key: "status", label: "Status" },
+    { key: "count", label: "Count" },
+  ];
+  const rows = await query(
+    `SELECT at.name AS type_name, ai.status, COUNT(*) AS count
+     FROM action_items ai
+     JOIN action_types at ON at.id = ai.action_type_id
+     GROUP BY at.name, ai.status
+     ORDER BY at.name ASC, ai.status ASC`
+  ).catch(() => []);
+  return {
+    title: "Reminders by Type",
+    headers,
+    rows: (rows || []).map((r) => formatRow(r, headers)),
+  };
+}
+
+async function installationReport(from, to) {
+  const headers = [
+    { key: "scheduled_at", label: "Scheduled" },
+    { key: "status", label: "Status" },
+    { key: "kind", label: "Kind" },
+    { key: "customer_number", label: "Customer #" },
+    { key: "building_name", label: "Building" },
+    { key: "apartment_number", label: "Apartment" },
+    { key: "technician_name", label: "Technician" },
+  ];
+  const rows = await query(
+    `SELECT i.scheduled_at, i.status, i.kind, i.customer_number,
+            b.name AS building_name, i.apartment_number, u.name AS technician_name
+     FROM installations i
+     LEFT JOIN buildings b ON b.id = i.building_id
+     LEFT JOIN admin_users u ON u.id = i.technician_id
+     WHERE (i.scheduled_at IS NULL OR (i.scheduled_at >= ? AND i.scheduled_at <= ?))
+     ORDER BY i.scheduled_at IS NULL DESC, i.scheduled_at ASC, i.id ASC
+     LIMIT 5000`,
+    [`${from} 00:00:00`, `${to} 23:59:59`]
+  ).catch(() => []);
+  return {
+    title: "Installation Report",
+    headers,
+    rows: (rows || []).map((r) => formatRow(r, headers)),
+    period: { from, to },
+  };
+}
+
+async function technicianPerformance(from, to) {
+  const headers = [
+    { key: "technician_name", label: "Technician" },
+    { key: "total", label: "Jobs" },
+    { key: "completed", label: "Completed" },
+    { key: "pending", label: "Pending" },
+  ];
+  const rows = await query(
+    `SELECT COALESCE(u.name, 'Unassigned') AS technician_name,
+            COUNT(*) AS total,
+            SUM(i.status = 'completed') AS completed,
+            SUM(i.status IN ('scheduled', 'in_progress', 'pending') OR i.status IS NULL) AS pending
+     FROM installations i
+     LEFT JOIN admin_users u ON u.id = i.technician_id
+     WHERE (i.scheduled_at IS NULL OR (i.scheduled_at >= ? AND i.scheduled_at <= ?))
+     GROUP BY COALESCE(u.name, 'Unassigned')
+     ORDER BY total DESC`,
+    [`${from} 00:00:00`, `${to} 23:59:59`]
+  ).catch(() => []);
+  return {
+    title: "Technician Performance",
+    headers,
+    rows: (rows || []).map((r) => formatRow(r, headers)),
+    period: { from, to },
+  };
+}
+
+async function userActivityReport(from, to) {
+  const headers = [
+    { key: "created_at", label: "When" },
+    { key: "event_type", label: "Event" },
+    { key: "title", label: "Title" },
+    { key: "actor_name", label: "Actor" },
+    { key: "customer_ref", label: "Customer" },
+    { key: "source", label: "Source" },
+  ];
+  const rows = await query(
+    `SELECT created_at, event_type, title, actor_name, customer_ref, source
+     FROM activity_logs
+     WHERE created_at >= ? AND created_at <= ?
+     ORDER BY created_at DESC
+     LIMIT 5000`,
+    [from, `${to} 23:59:59`]
+  ).catch(() => []);
+  return {
+    title: "User Activity",
+    headers,
+    rows: (rows || []).map((r) => formatRow(r, headers)),
+    period: { from, to },
+  };
+}
+
+async function adminUsersRoster() {
+  const headers = [
+    { key: "name", label: "Name" },
+    { key: "email", label: "Email" },
+    { key: "role", label: "Role" },
+    { key: "job_title", label: "Job title" },
+    { key: "is_active", label: "Active" },
+  ];
+  const rows = await query(
+    `SELECT name, email, role, job_title, is_active
+     FROM admin_users
+     ORDER BY is_active DESC, name ASC`
+  );
+  return {
+    title: "Admin Users Roster",
+    headers,
+    rows: rows.map((r) =>
+      formatRow(
+        {
+          ...r,
+          is_active: Number(r.is_active) === 1 ? "Yes" : "No",
+        },
+        headers
+      )
+    ),
+  };
+}
+
+async function vacantApartmentsReport() {
+  const headers = [
+    { key: "building", label: "Building" },
+    { key: "apartment_number", label: "Apartment" },
+  ];
+  const rows = await query(
+    `SELECT b.name AS building, units.apartment_number
+     FROM (
+       SELECT building_id, apartment_number FROM apartment_history
+       WHERE apartment_number IS NOT NULL AND TRIM(apartment_number) <> ''
+       UNION
+       SELECT building_id, apartment_number FROM customers
+       WHERE apartment_number IS NOT NULL AND TRIM(apartment_number) <> ''
+     ) units
+     JOIN buildings b ON b.id = units.building_id
+     LEFT JOIN customers active
+       ON active.building_id = units.building_id
+      AND active.apartment_number = units.apartment_number
+      AND active.status = 'active'
+     WHERE active.id IS NULL
+     ORDER BY b.name ASC, units.apartment_number ASC
+     LIMIT 5000`
+  ).catch(() => []);
+  return {
+    title: "Vacant Apartments",
+    headers,
+    rows: (rows || []).map((r) => formatRow(r, headers)),
+  };
+}
+
+async function buildingPipelineSummary() {
+  const { getBuildingLeadStats } = require("./buildingPipelineStore");
+  const stats = await getBuildingLeadStats().catch(() => null);
+  const stageHeaders = [
+    { key: "stage", label: "Stage" },
+    { key: "buildings", label: "Buildings" },
+    { key: "estimated_units", label: "Est. units" },
+  ];
+  const stageRows = await query(
+    `SELECT stage, COUNT(*) AS buildings, COALESCE(SUM(estimated_units), 0) AS estimated_units
+     FROM building_leads
+     GROUP BY stage
+     ORDER BY FIELD(stage, 'new','contacted','qualified','proposal_sent','needs_assessment','negotiation','won','installing','active_client','lost'),
+              buildings DESC`
+  ).catch(() => []);
+  const kpiHeaders = [
+    { key: "metric", label: "Metric" },
+    { key: "value", label: "Value" },
+  ];
+  const kpiRows = [
+    { metric: "Open pipeline", value: stats?.open ?? "" },
+    { metric: "Active clients (won)", value: stats?.live ?? "" },
+    { metric: "Lost", value: stats?.lost ?? "" },
+    { metric: "Overdue next actions", value: stats?.overdue ?? "" },
+    { metric: "Est. units (open)", value: stats?.estimatedUnitsOpen ?? "" },
+  ];
+  return {
+    title: "Building Pipeline Summary",
+    sections: [
+      {
+        title: "KPIs",
+        headers: kpiHeaders,
+        rows: kpiRows.map((r) => formatRow(r, kpiHeaders)),
+      },
+      {
+        title: "By stage",
+        headers: stageHeaders,
+        rows: (stageRows || []).map((r) => formatRow(r, stageHeaders)),
+      },
+    ],
+    summary: {
+      lines: [
+        { label: "Open", value: stats?.open ?? 0 },
+        { label: "Overdue", value: stats?.overdue ?? 0 },
+      ],
+    },
+  };
+}
+
+const BUILDING_PIPELINE_DIRECTORY_HEADERS = [
+  { key: "name", label: "Apartment" },
+  { key: "stage", label: "Stage" },
+  { key: "estimated_units", label: "Rooms / units" },
+  { key: "contact_name", label: "Contact" },
+  { key: "contact_role", label: "Role" },
+  { key: "contact_phone", label: "Phone" },
+  { key: "contact_email", label: "Email" },
+];
+
+function formatBuildingPipelineDirectoryRow(row) {
+  const units = row?.estimated_units;
+  return {
+    name: row?.name || "",
+    stage: STAGE_LABELS[row?.stage] || row?.stage || "",
+    estimated_units: units == null || units === "" ? "" : units,
+    contact_name: row?.contact_name || "",
+    contact_role: row?.contact_role || "",
+    contact_phone: row?.contact_phone || "",
+    contact_email: row?.contact_email || "",
+  };
+}
+
+async function buildingPipelineRoster() {
+  const headers = BUILDING_PIPELINE_DIRECTORY_HEADERS;
+  const rows = await query(
+    `SELECT l.name, l.stage, l.estimated_units, l.contact_name, l.contact_role,
+            l.contact_phone, l.contact_email
+     FROM building_leads l
+     ORDER BY FIELD(l.stage, 'new','contacted','qualified','proposal_sent','needs_assessment','negotiation','won','installing','active_client','lost'),
+              l.name ASC
+     LIMIT 2000`
+  ).catch(() => []);
+  return {
+    title: "Building Pipeline Directory",
+    headers,
+    rows: (rows || []).map((r) => formatRow(formatBuildingPipelineDirectoryRow(r), headers)),
+  };
+}
+
+async function buildingPipelineOverdue() {
+  const headers = [
+    { key: "name", label: "Building / lead" },
+    { key: "stage", label: "Stage" },
+    { key: "priority", label: "Priority" },
+    { key: "assigned_to_name", label: "Owner" },
+    { key: "next_action", label: "Next action" },
+    { key: "next_action_on", label: "Due on" },
+    { key: "days_overdue", label: "Days overdue" },
+    { key: "contact_name", label: "Contact" },
+    { key: "contact_phone", label: "Phone" },
+    { key: "contact_email", label: "Email" },
+  ];
+  const rows = await query(
+    `SELECT l.name, l.stage, l.priority, assignee.name AS assigned_to_name,
+            l.next_action, l.next_action_on,
+            DATEDIFF(CURDATE(), l.next_action_on) AS days_overdue,
+            l.contact_name, l.contact_phone, l.contact_email
+     FROM building_leads l
+     LEFT JOIN admin_users assignee ON assignee.id = l.assigned_to
+     WHERE l.stage NOT IN ('active_client', 'lost')
+       AND l.next_action_on IS NOT NULL
+       AND l.next_action_on < CURDATE()
+     ORDER BY days_overdue DESC, l.priority = 'high' DESC, l.name ASC
+     LIMIT 2000`
+  ).catch(() => []);
+  return {
+    title: "Pipeline Overdue Actions",
+    headers,
+    rows: (rows || []).map((r) => formatRow(r, headers)),
+  };
+}
+
+async function buildingPipelineByOwner() {
+  const headers = [
+    { key: "owner", label: "Owner" },
+    { key: "stage", label: "Stage" },
+    { key: "buildings", label: "Buildings" },
+    { key: "estimated_units", label: "Est. units" },
+    { key: "overdue", label: "Overdue" },
+  ];
+  const rows = await query(
+    `SELECT COALESCE(assignee.name, 'Unassigned') AS owner,
+            l.stage,
+            COUNT(*) AS buildings,
+            COALESCE(SUM(l.estimated_units), 0) AS estimated_units,
+            SUM(
+              CASE
+                WHEN l.stage NOT IN ('active_client', 'lost')
+                 AND l.next_action_on IS NOT NULL
+                 AND l.next_action_on < CURDATE()
+                THEN 1 ELSE 0
+              END
+            ) AS overdue
+     FROM building_leads l
+     LEFT JOIN admin_users assignee ON assignee.id = l.assigned_to
+     WHERE l.stage <> 'lost'
+     GROUP BY COALESCE(assignee.name, 'Unassigned'), l.stage
+     ORDER BY owner ASC,
+              FIELD(l.stage, 'new','contacted','qualified','proposal_sent','needs_assessment','negotiation','won','installing','active_client'),
+              buildings DESC`
+  ).catch(() => []);
+  return {
+    title: "Pipeline by Owner",
+    headers,
+    rows: (rows || []).map((r) => formatRow(r, headers)),
+  };
+}
+
+async function iptvConnectionSettingsReport() {
+  const { getStartlyxSettings, toPublicStartlyxSettings } = require("./appSettingsStore");
+  const raw = await getStartlyxSettings().catch(() => null);
+  const settings = raw ? toPublicStartlyxSettings(raw) : null;
+  const headers = [
+    { key: "setting", label: "Setting" },
+    { key: "value", label: "Value" },
+  ];
+  const rows = [
+    {
+      setting: "Console URL",
+      value: settings?.baseUrl || "(not set)",
+    },
+    {
+      setting: "Admin email",
+      value: settings?.adminEmail || "(not set)",
+    },
+    {
+      setting: "Password configured",
+      value: settings?.passwordConfigured ? "Yes" : "No",
+    },
+    {
+      setting: "Ready to connect",
+      value: settings?.configured ? "Yes" : "No",
+    },
+  ];
+  return {
+    title: "IPTV Connection Settings",
+    headers,
+    rows: rows.map((r) => formatRow(r, headers)),
   };
 }
 
@@ -3410,6 +5969,7 @@ const RUNNERS = {
   "revenue-by-customer": topCustomers,
   "subscriber-census": subscriberCensus,
   "package-distribution": packageDistribution,
+  "package-tisp-catalog": packageTispCatalog,
   "customers-by-pop-package": customersByPopPackage,
   "building-occupancy": buildingOccupancy,
   "agency-performance": agencyPerformance,
@@ -3425,6 +5985,8 @@ const RUNNERS = {
   "monthly-payment-churn": monthlyPaymentChurn,
   "payment-frequency-mix": paymentFrequencyMix,
   "dstv-iuc-roster": dstvIucRoster,
+  "pop-cam-cards": popCamCardsReport,
+  "dstv-customers-by-pop-building": dstvCustomersByPopBuildingReport,
   "billing-reconciliation": billingReconciliationReport,
   "upcoming-invoices": upcomingInvoicesReport,
   "invoice-generation-forecast": upcomingInvoicesReport,
@@ -3447,19 +6009,308 @@ const RUNNERS = {
   "mrr-arr-forecast": mrrArrForecastReport,
   "revenue-forecast": revenueForecastReport,
   "at-risk-revenue": atRiskRevenueReport,
+  "overdue-customers": overdueCustomersReport,
+  "due-soon-customers": dueSoonCustomersReport,
   "active-customers": activeCustomersReport,
   "high-risk-customers": highRiskCustomersReport,
   "consecutive-failed-payments": highRiskCustomersReport,
   "customer-lifetime-value": customerLifetimeValueReport,
+  "leads-pipeline-summary": leadsPipelineSummary,
+  "leads-by-source": leadsBySource,
+  "communication-volume": communicationVolume,
+  "email-template-catalog": emailTemplateCatalog,
+  "campaign-roster": campaignRoster,
+  "action-items-aging": actionItemsAging,
+  "action-items-by-type": actionItemsByType,
+  "installation-report": installationReport,
+  "technician-performance": technicianPerformance,
+  "user-activity": userActivityReport,
+  "admin-users-roster": adminUsersRoster,
+  "vacant-apartments": vacantApartmentsReport,
+  "building-pipeline-summary": buildingPipelineSummary,
+  "building-pipeline-roster": buildingPipelineRoster,
+  "building-pipeline-overdue": buildingPipelineOverdue,
+  "building-pipeline-by-owner": buildingPipelineByOwner,
+  "iptv-connection-settings": iptvConnectionSettingsReport,
 };
 
-async function runReport(reportId, { from, to, month, year, monthFrom, monthTo, customerScope = "all" } = {}) {
-  return runWithPartnerCustomerScope(customerScope, () =>
-    runReportInner(reportId, { from, to, month, year, monthFrom, monthTo })
-  );
+/**
+ * Three columns each report cannot drop, chosen for what that report is used for.
+ * The DSTV roster keeps its own set (IUC/serial, customer number, building) and is not listed here.
+ * Reports with fewer than three columns lock every column they have.
+ */
+const REPORT_REQUIRED_COLUMNS = {
+  "revenue-summary": ["day", "success_count", "revenue"],
+  "transaction-list": ["mpesa_receipt", "amount", "status"],
+  "failed-payments": ["account_reference", "amount", "result_desc"],
+  "failed-billing": ["account_reference", "amount", "result_desc"],
+  "channel-breakdown": ["channel", "success_count", "revenue"],
+  "top-customers": ["customer_number", "payments", "total_spent"],
+  "revenue-by-customer": ["customer_number", "payments", "total_spent"],
+  "subscriber-census": ["building", "active_count", "total_count"],
+  "package-distribution": ["package", "frequency", "active_count"],
+  "package-tisp-catalog": ["building", "tisp_name", "price"],
+  "customers-by-pop-package": ["pop", "building", "package"],
+  "dstv-customers-by-pop-building": ["pop", "building", "accounts"],
+  "building-occupancy": ["building", "active_customers", "unique_apartments"],
+  "agency-performance": ["agency", "active_customers", "revenue"],
+  "tisp-sync-health": ["customer_number", "tisp_sync_status", "tisp_sync_error"],
+  "customer-lifecycle": ["customer_number", "event_type", "new_product"],
+  "api-errors": ["service", "operation", "error_message"],
+  "new-subscribers": ["created_at", "customer_number", "package"],
+  "integration-events": ["source", "amount", "outcome"],
+  "collection-efficiency": ["day", "success_rate", "revenue"],
+  "arpu-analysis": ["building", "revenue", "arpu"],
+  "customer-cancellation": ["cancelled_at", "original_customer_number", "move_out_reason"],
+  "churn-analysis": ["cancelled_at", "customer_number", "cancellation_reason"],
+  "monthly-payment-churn": ["churn_reason", "customer_number", "outstanding_balance"],
+  "payment-frequency-mix": ["frequency", "active_count", "share_pct"],
+  "upcoming-invoices": ["scheduled_date", "customer_number", "expected_amount"],
+  "invoice-generation-forecast": ["scheduled_date", "customer_number", "expected_amount"],
+  "subscription-renewal-forecast": ["scheduled_date", "customer_number", "expected_amount"],
+  "renewals-due": ["scheduled_date", "customer_number", "expected_amount"],
+  "billing-reconciliation": ["customer_number", "outstanding", "recommendations"],
+  "invoices-vs-payments": ["document_number", "amount", "payment_status"],
+  "customer-monthly-billing-matrix": ["customer"],
+  "collection-gap-by-customer": ["customer_number", "gap_vs_expected", "collection_status"],
+  "business-health-summary": ["metric", "value", "unit"],
+  "executive-weekly": ["metric", "value", "unit"],
+  "executive-monthly": ["metric", "value", "unit"],
+  "outstanding-invoices": ["invoice_number", "balance_due", "payment_status"],
+  "ar-aging": ["bucket", "invoice_count", "balance"],
+  "collections-summary": ["day", "success_count", "amount"],
+  "revenue-by-package": ["package_name", "payers", "revenue"],
+  "revenue-by-region": ["building", "payers", "revenue"],
+  "forecast-vs-actual-revenue": ["invoice_number", "amount", "payment_status"],
+  "suspended-billing": ["customer_number", "subscription_status", "package_price"],
+  "expected-collections": ["next_invoice_date", "customer_number", "amount"],
+  "mrr-arr-forecast": ["metric", "value"],
+  "revenue-forecast": ["metric", "value"],
+  "at-risk-revenue": ["invoice_number", "days_overdue", "balance_due"],
+  "overdue-customers": ["customer_number", "due_date", "balance_due"],
+  "due-soon-customers": ["customer_number", "due_date", "days_until_due"],
+  "active-customers": ["customer_number", "package_name", "subscription_status"],
+  "high-risk-customers": ["customer_number", "failed_count", "last_failed_at"],
+  "consecutive-failed-payments": ["customer_number", "failed_count", "last_failed_at"],
+  "customer-lifetime-value": ["metric", "value"],
+  "building-pipeline-roster": ["name", "stage", "contact_name"],
+};
+
+function collectReportColumnOptions(report, reportId) {
+  const requiredKeys = new Set(REPORT_REQUIRED_COLUMNS[reportId] || []);
+  const map = new Map();
+
+  function add(header) {
+    if (!header?.key) return;
+    const key = String(header.key);
+    const existing = map.get(key);
+    if (existing) {
+      if (requiredKeys.has(key)) existing.required = true;
+      return;
+    }
+    map.set(key, {
+      key,
+      label: header.label || key,
+      required: requiredKeys.has(key),
+      defaultOn: true,
+    });
+  }
+
+  if (report.matrix?.groups?.length) {
+    add({
+      key: report.matrix.rowHeaderKey || "customer",
+      label: report.matrix.rowHeaderLabel || "Customer",
+    });
+    for (const group of report.matrix.groups) {
+      for (const column of group.columns || []) add(column);
+    }
+  }
+
+  const headerLists = [];
+  if (Array.isArray(report.sections) && report.sections.length) {
+    for (const section of report.sections) {
+      if (section?.headers?.length) headerLists.push(section.headers);
+    }
+  }
+  if (Array.isArray(report.headers) && report.headers.length) headerLists.push(report.headers);
+
+  for (const headers of headerLists) {
+    for (const header of headers) add(header);
+  }
+
+  return [...map.values()];
 }
 
-async function runReportInner(reportId, { from, to, month, year, monthFrom, monthTo } = {}) {
+function projectHeaders(headers, selected) {
+  const list = Array.isArray(headers) ? headers.filter((header) => header?.key) : [];
+  const kept = list.filter((header) => selected.has(header.key));
+  if (kept.length) return kept;
+  return list.slice(0, 1);
+}
+
+function projectRows(rows, headers) {
+  if (!Array.isArray(rows)) return rows;
+  return rows.map((row) => formatRow(row, headers));
+}
+
+function projectReportColumns(report, selected) {
+  const next = { ...report };
+  if (Array.isArray(report.headers)) {
+    next.headers = projectHeaders(report.headers, selected);
+    if (Array.isArray(report.rows)) next.rows = projectRows(report.rows, next.headers);
+  }
+  if (Array.isArray(report.sections)) {
+    next.sections = report.sections.map((section) => {
+      const headers = projectHeaders(section.headers || [], selected);
+      return {
+        ...section,
+        headers,
+        rows: projectRows(section.rows || [], headers),
+      };
+    });
+  }
+  if (report.matrix?.groups) {
+    const groups = report.matrix.groups
+      .map((group) => ({
+        ...group,
+        columns: (group.columns || []).filter((column) => column?.key && selected.has(column.key)),
+      }))
+      .filter((group) => group.columns.length);
+    next.matrix = { ...report.matrix, groups };
+  }
+  return next;
+}
+
+/**
+ * Attach the full column list, then keep required columns plus any the viewer selected.
+ * Empty selection leaves the report unchanged so schedules and first opens stay complete.
+ * The DSTV roster has its own catalog (extra customer columns) and is not passed through here.
+ */
+function applyReportColumns(report, columnsParam, reportId) {
+  if (!report || typeof report !== "object") return report;
+  const columnOptions = collectReportColumnOptions(report, reportId);
+  const withOptions = { ...report, columnOptions };
+  const raw = columnsParam == null ? "" : String(columnsParam).trim().slice(0, 8000);
+  if (!raw || raw.toLowerCase() === "all" || !columnOptions.length) return withOptions;
+
+  const requested = new Set(
+    raw
+      .split(",")
+      .map((key) => key.trim())
+      .filter(Boolean)
+  );
+  const selected = new Set(
+    columnOptions
+      .filter((column) => column.required || requested.has(column.key))
+      .map((column) => column.key)
+  );
+  return projectReportColumns(withOptions, selected);
+}
+
+async function runReport(
+  reportId,
+  {
+    from,
+    to,
+    month,
+    year,
+    monthFrom,
+    monthTo,
+    periodMode,
+    customerScope = "all",
+    columns,
+    allowPricing = true,
+    omitContact = false,
+    dstvPartnerAmount = null,
+    b2b,
+  } = {}
+) {
+  const safeColumns = omitContact ? scrubPartnerColumnsParam(columns) : columns;
+  const result = await runWithPartnerCustomerScope(customerScope, () =>
+    runReportInner(reportId, {
+      from,
+      to,
+      month,
+      year,
+      monthFrom,
+      monthTo,
+      periodMode,
+      columns: safeColumns,
+      allowPricing,
+      omitContact,
+      dstvPartnerAmount,
+      b2b,
+    })
+  );
+  const def = getReportDefinition(reportId);
+  const filtered =
+    result && def?.b2bChoice && !includeB2bFromParam(b2b) ? stripExcludedB2b(result) : result;
+  if (!filtered || reportId === "dstv-iuc-roster") {
+    if (!filtered || !omitContact) return filtered;
+    return {
+      ...filtered,
+      headers: stripPartnerContactColumns(filtered.headers),
+      columnOptions: stripPartnerContactColumns(filtered.columnOptions),
+      rows: Array.isArray(filtered.rows)
+        ? filtered.rows.map((row) => {
+            const next = {};
+            for (const [key, value] of Object.entries(row || {})) {
+              if (!isPartnerContactColumnKey(key)) next[key] = value;
+            }
+            return next;
+          })
+        : filtered.rows,
+      sections: Array.isArray(filtered.sections)
+        ? filtered.sections.map((section) => ({
+            ...section,
+            headers: stripPartnerContactColumns(section.headers),
+            rows: (section.rows || []).map((row) => {
+              const next = {};
+              for (const [key, value] of Object.entries(row || {})) {
+                if (!isPartnerContactColumnKey(key)) next[key] = value;
+              }
+              return next;
+            }),
+          }))
+        : filtered.sections,
+    };
+  }
+  const withColumns = applyReportColumns(filtered, safeColumns, reportId);
+  if (!omitContact) return withColumns;
+  return {
+    ...withColumns,
+    headers: stripPartnerContactColumns(withColumns.headers),
+    columnOptions: stripPartnerContactColumns(withColumns.columnOptions),
+    rows: Array.isArray(withColumns.rows)
+      ? withColumns.rows.map((row) => {
+          const next = {};
+          for (const [key, value] of Object.entries(row || {})) {
+            if (!isPartnerContactColumnKey(key)) next[key] = value;
+          }
+          return next;
+        })
+      : withColumns.rows,
+  };
+}
+
+async function runReportInner(
+  reportId,
+  {
+    from,
+    to,
+    month,
+    year,
+    monthFrom,
+    monthTo,
+    periodMode,
+    columns,
+    allowPricing = true,
+    omitContact = false,
+    dstvPartnerAmount = null,
+    b2b,
+  } = {}
+) {
+  const includeB2b = includeB2bFromParam(b2b);
   const def = getReportDefinition(reportId);
   if (!def) return null;
   if (def.available === false) {
@@ -3469,15 +6320,46 @@ async function runReportInner(reportId, { from, to, month, year, monthFrom, mont
   const runner = RUNNERS[reportId];
   if (!runner) return null;
 
+  if (def.periodChoice) {
+    const mode = String(periodMode || "").trim().toLowerCase() === "month" ? "month" : "range";
+    const range =
+      mode === "month"
+        ? resolveMonthRange(month || currentMonthKey())
+        : resolveDateRange(from, to);
+    let spanFrom = range.from;
+    let spanTo = range.to;
+    if (spanFrom > spanTo) {
+      const swap = spanFrom;
+      spanFrom = spanTo;
+      spanTo = swap;
+    }
+    const result = await runner(spanFrom, spanTo);
+    return {
+      ...result,
+      period: { from: spanFrom, to: spanTo },
+      periodMode: mode,
+    };
+  }
+
+  if (def.forecastWindow) {
+    const window = resolveForecastWindow(from, to, def.defaultHorizonDays || 30);
+    const result = await runner(window.from, window.to, { includeB2b });
+    return { ...result, period: { from: window.from, to: window.to } };
+  }
+
   if (def.dateFilter) {
     const range = resolveDateRange(from, to);
-    const result = await runner(range.from, range.to);
+    const result = def.b2bChoice
+      ? await runner(range.from, range.to, { includeB2b })
+      : await runner(range.from, range.to);
     return { ...result, period: range };
   }
 
   if (def.monthFilter) {
     const range = resolveMonthRange(month || new Date().toISOString().slice(0, 7));
-    const result = await runner(range.month);
+    const result = def.b2bChoice
+      ? await runner(range.month, { includeB2b })
+      : await runner(range.month);
     return { ...result, period: { from: range.from, to: range.to }, month: range.month };
   }
 
@@ -3501,8 +6383,74 @@ async function runReportInner(reportId, { from, to, month, year, monthFrom, mont
     return { ...result, period: { from: range.from, to: range.to }, year: range.year };
   }
 
+  if (reportId === "dstv-iuc-roster") {
+    return dstvIucRoster({
+      columns,
+      allowPricing,
+      omitContact,
+      dstvPartnerAmount,
+    });
+  }
+
+  if (reportId === "package-distribution") {
+    return packageDistribution({ dstvPartnerAmount });
+  }
+
+  if (reportId === "active-customers") {
+    return activeCustomersReport({ dstvPartnerAmount });
+  }
+
+  if (def.b2bChoice) {
+    return runner({ includeB2b });
+  }
+
   const result = await runner();
-  return result;
+  return applyDstvPartnerUnitPrices(result, dstvPartnerAmount);
+}
+
+/**
+ * Last-pass scrubber: any remaining retail unit prices become the DSTV partner rate.
+ * Does not rewrite collected payment revenue fields.
+ */
+function applyDstvPartnerUnitPrices(report, dstvPartnerAmount) {
+  const rate = resolveDstvPartnerBaseAmount(dstvPartnerAmount);
+  if (!report || rate == null) return report;
+
+  const rewriteHeaders = (headers) =>
+    (headers || []).map((header) =>
+      DSTV_PARTNER_UNIT_PRICE_KEYS.has(String(header.key || ""))
+        ? { ...header, label: dstvPartnerAmountLabel() }
+        : header
+    );
+
+  const rewriteRows = (rows) =>
+    (rows || []).map((row) => {
+      if (!row || typeof row !== "object") return row;
+      const next = { ...row };
+      for (const key of DSTV_PARTNER_UNIT_PRICE_KEYS) {
+        if (Object.prototype.hasOwnProperty.call(next, key) && next[key] !== "" && next[key] != null) {
+          next[key] = rate;
+        }
+      }
+      return next;
+    });
+
+  const next = {
+    ...report,
+    headers: rewriteHeaders(report.headers),
+    rows: rewriteRows(report.rows),
+  };
+  if (Array.isArray(report.sections)) {
+    next.sections = report.sections.map((section) => ({
+      ...section,
+      headers: rewriteHeaders(section.headers),
+      rows: rewriteRows(section.rows),
+    }));
+  }
+  if (Array.isArray(report.columnOptions)) {
+    next.columnOptions = rewriteHeaders(report.columnOptions);
+  }
+  return next;
 }
 
 module.exports = {
@@ -3510,8 +6458,34 @@ module.exports = {
   listPartnerReportDefinitions,
   isPartnerReport,
   getReportDefinition,
+  reportBelongsToModule,
+  resolveReportModules,
   resolveMoveOutReason,
+  describeDueDateCheck,
+  resolveDstvIucRosterColumns,
+  resolveForecastWindow,
+  includeB2bFromParam,
+  stripExcludedB2b,
+  sumReportMoney,
+  invoicePaymentStatus,
+  withPaymentColumns,
+  buildInvoiceCollectionSummary,
+  classifyCollectionWindow,
+  formatReportKes,
+  publicDstvIucRosterColumns,
+  PARTNER_CONTACT_COLUMN_KEYS,
+  isPartnerContactColumnKey,
+  stripPartnerContactColumns,
+  scrubPartnerColumnsParam,
+  DEFAULT_DSTV_PARTNER_BASE_AMOUNT,
+  resolveDstvPartnerBaseAmount,
+  envDstvPartnerBaseAmount,
+  buildingDstvPartnerAmount,
+  applyReportColumns,
   runReport,
+  formatPackageTispCatalogRow,
   getMonthlyPaymentChurnSummary,
   getInvoicesVsPaymentsSummary,
+  BUILDING_PIPELINE_DIRECTORY_HEADERS,
+  formatBuildingPipelineDirectoryRow,
 };

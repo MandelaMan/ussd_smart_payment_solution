@@ -1,8 +1,30 @@
 /**
+ * Numeric IPv4 ORDER BY fragment for a column expression.
+ * Empty/invalid addresses sort last; ASC/DESC applies to the INET_ATON term.
+ * @param {string} columnSql
+ */
+function ipv4OrderSql(columnSql) {
+  const trimmed = `NULLIF(TRIM(${columnSql}), '')`;
+  // Leading null-check has no direction → always ASC, so blanks stay last.
+  return `(${trimmed} IS NULL), INET_ATON(${trimmed})`;
+}
+
+/**
+ * @param {{ sql?: string, orderSql?: (dir: 'ASC'|'DESC') => string }} entry
+ * @param {'ASC'|'DESC'} dir
+ */
+function orderClauseFor(entry, dir) {
+  if (entry && typeof entry.orderSql === "function") return entry.orderSql(dir);
+  return `${entry.sql} ${dir}`;
+}
+
+/**
  * Resolve safe ORDER BY for paginated list endpoints.
  * Supports comma-separated sortBy / sortDir for multi-column sorting.
+ * An allowed entry may set orderSql(dir) when one click has to order several
+ * terms (price then speed, blanks last, and so on).
  * @param {object} filters - request query / filter bag
- * @param {{ allowed: Array<{ key: string, sql: string }>, defaultSort: { sortBy: string, sortDir?: 'asc'|'desc' }, defaultOrderClause?: string, maxSorts?: number }} config
+ * @param {{ allowed: Array<{ key: string, sql?: string, orderSql?: (dir: 'ASC'|'DESC') => string }>, defaultSort: { sortBy: string, sortDir?: 'asc'|'desc' }, defaultOrderClause?: string, maxSorts?: number }} config
  */
 function resolveListSort(filters, { allowed, defaultSort, defaultOrderClause, maxSorts = 3 }) {
   const allowedMap = new Map(allowed.map((entry) => [entry.key, entry]));
@@ -28,7 +50,7 @@ function resolveListSort(filters, { allowed, defaultSort, defaultOrderClause, ma
     const entry = allowedMap.get(key);
     if (!entry) continue;
     const dir = requestedDirs[index] === "asc" ? "ASC" : "DESC";
-    clauses.push(`${entry.sql} ${dir}`);
+    clauses.push(orderClauseFor(entry, dir));
   }
 
   if (clauses.length === 0) {
@@ -42,7 +64,7 @@ function resolveListSort(filters, { allowed, defaultSort, defaultOrderClause, ma
     return {
       sortBy: fallback.key,
       sortDir: defaultDir === "ASC" ? "asc" : "desc",
-      orderClause: `${fallback.sql} ${defaultDir}`,
+      orderClause: orderClauseFor(fallback, defaultDir),
     };
   }
 
@@ -55,4 +77,4 @@ function resolveListSort(filters, { allowed, defaultSort, defaultOrderClause, ma
   };
 }
 
-module.exports = { resolveListSort };
+module.exports = { resolveListSort, ipv4OrderSql, orderClauseFor };

@@ -178,6 +178,10 @@ async function setUserGroups(userId, groupIds) {
   }
 }
 
+function loginNotice(_req, res) {
+  return res.json(require("../utils/stagingStaffGate").loginNotice());
+}
+
 async function login(req, res, next) {
   const emailInput = req.body?.email ? normalizeEmail(req.body.email) : null;
   try {
@@ -237,6 +241,18 @@ async function login(req, res, next) {
     }
 
     await resetFailedLogins(user.id);
+
+    const stagingBlock = require("../utils/stagingStaffGate").stagingStaffBlock(user);
+    if (stagingBlock) {
+      await logAuthEvent({
+        email: user.email,
+        userId: user.id,
+        outcome: "failure",
+        req,
+        reason: "staging_staff_redirect",
+      });
+      return res.status(stagingBlock.status).json(stagingBlock.body);
+    }
 
     const jti = newSessionId();
     const token = signToken(user, { jti });
@@ -1351,6 +1367,7 @@ async function stopImpersonation(req, res, next) {
 }
 
 module.exports = {
+  loginNotice,
   login,
   logout,
   me,

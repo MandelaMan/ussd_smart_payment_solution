@@ -288,6 +288,9 @@ export function DashboardPage() {
     tispFailed: rawSubs?.tispFailed ?? 0,
     tispPending: rawSubs?.tispPending ?? 0,
     newInPeriod: rawSubs?.newInPeriod ?? 0,
+    newThisWeek: rawSubs?.newThisWeek ?? 0,
+    newThisMonth: rawSubs?.newThisMonth ?? 0,
+    lostThisMonth: rawSubs?.lostThisMonth ?? 0,
     buildings: rawSubs?.buildings ?? 0,
     agencies: rawSubs?.agencies ?? 0,
     topBuildings: rawSubs?.topBuildings ?? [],
@@ -298,10 +301,11 @@ export function DashboardPage() {
     tispUnknown: Number(rawSubs?.tispUnknown ?? 0),
   };
 
+  const gatewayAttempts = Number(stats.mpesa.gatewayAttempts ?? 0);
   const successRate =
-    stats.mpesa.total > 0
-      ? Math.round((stats.mpesa.success / stats.mpesa.total) * 100)
-      : 0;
+    gatewayAttempts > 0
+      ? Math.round((Number(stats.mpesa.gatewaySuccess || 0) / gatewayAttempts) * 100)
+      : null;
 
   const revenueChartData = buildRevenueChartData(chartData, chartMonth, chartYear);
 
@@ -380,15 +384,15 @@ export function DashboardPage() {
                 />
                 <MetricCard
                   accent="cerulean"
-                  label="New subscribers"
-                  value={subs.newInPeriod}
-                  sub="Last 30 days"
+                  label="New this week"
+                  value={subs.newThisWeek}
+                  sub={`${subs.newThisMonth} this month`}
                 />
                 <MetricCard
                   accent="cerulean"
-                  label="Churned"
-                  value={subs.cancelled}
-                  sub="Cancelled accounts"
+                  label="Lost customers"
+                  value={subs.lostThisMonth}
+                  sub={`${subs.cancelled} cancelled all time`}
                   to="/customers?status=Cancelled"
                 />
                 <MetricCard
@@ -400,8 +404,12 @@ export function DashboardPage() {
                 <MetricCard
                   accent="cerulean"
                   label="Success rate"
-                  value={`${successRate}%`}
-                  sub={`${stats.mpesa.success} success`}
+                  value={successRate == null ? "—" : `${successRate}%`}
+                  sub={
+                    successRate == null
+                      ? "No M-Pesa attempts"
+                      : `${stats.mpesa.gatewaySuccess} success`
+                  }
                 />
                 <MetricCard
                   accent="cerulean"
@@ -466,8 +474,8 @@ export function DashboardPage() {
               <Grid
                 templateColumns={{
                   base: "1fr 1fr",
-                  lg: "repeat(3, 1fr)",
-                  xl: "repeat(5, 1fr)",
+                  lg: "repeat(4, 1fr)",
+                  xl: "repeat(4, 1fr)",
                 }}
                 gap={{ base: 3, xl: 3 }}
               >
@@ -503,6 +511,25 @@ export function DashboardPage() {
                       : "Live vs stopped on TISP"
                   }
                   to="/customers?status=Active,Suspended"
+                />
+                <MetricCard
+                  accent="cerulean"
+                  label="New This Week"
+                  value={subs.newThisWeek}
+                  sub="Active accounts created"
+                />
+                <MetricCard
+                  accent="cerulean"
+                  label="New This Month"
+                  value={subs.newThisMonth}
+                  sub="Active accounts created"
+                />
+                <MetricCard
+                  accent="cerulean"
+                  label="Lost Customers"
+                  value={subs.lostThisMonth}
+                  sub={`${subs.cancelled} cancelled all time`}
+                  to="/customers?status=Cancelled"
                 />
               </Grid>
             </Box>
@@ -547,8 +574,12 @@ export function DashboardPage() {
                   <MetricCard
                     accent="cerulean"
                     label="Success Rate"
-                    value={`${successRate}%`}
-                    sub={`${stats.mpesa.success} success · ${stats.mpesa.failed} failed`}
+                    value={successRate == null ? "—" : `${successRate}%`}
+                    sub={
+                      successRate == null
+                        ? "No M-Pesa attempts in the books window"
+                        : `${stats.mpesa.gatewaySuccess} success · ${stats.mpesa.failed} failed`
+                    }
                     sub2={`Avg ${formatMetricCurrency(stats.avgTransaction)}`}
                   />
                 </Box>
@@ -659,9 +690,14 @@ export function DashboardPage() {
                 Monthly payment churn and other exports live in the Reports library so numbers stay
                 consistent with Analytics KPIs.
               </Text>
-              <Button asChild size="sm" colorPalette="brand" alignSelf="flex-start">
-                <RouterLink to="/reports">Open Reports</RouterLink>
-              </Button>
+              <Flex gap={2} flexWrap="wrap">
+                <Button asChild size="sm" colorPalette="brand" alignSelf="flex-start">
+                  <RouterLink to="/reports">Open Reports</RouterLink>
+                </Button>
+                <Button asChild size="sm" variant="outline" alignSelf="flex-start">
+                  <RouterLink to="/buildings">Buildings</RouterLink>
+                </Button>
+              </Flex>
             </Flex>
           </Card>
 
