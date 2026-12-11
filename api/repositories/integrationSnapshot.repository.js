@@ -117,6 +117,9 @@ function mapStoredInvoice(row) {
   return {
     id: String(row.invoice_id || raw.invoice_id),
     invoiceNumber: row.invoice_number || raw.invoice_number || null,
+    invoice_number: row.invoice_number || raw.invoice_number || null,
+    reference_number: raw.reference_number || null,
+    order_number: raw.order_number || raw.salesorder_number || null,
     date: row.invoice_date || raw.date || null,
     dueDate: row.due_date || raw.due_date || null,
     status: row.status || raw.status || "unknown",

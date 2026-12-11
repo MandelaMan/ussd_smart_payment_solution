@@ -73,16 +73,22 @@ async function resolveAgencyForCustomer(customer, store) {
 }
 
 function filterAgencyInvoicesForCustomer(invoices, customerNumber) {
-  const ref = String(customerNumber || "").trim().toUpperCase();
+  const ref = String(customerNumber || "").trim();
   if (!ref) return invoices;
+  const { invoiceMatchesCustomerRef } = require("./mpesaInvoiceMatching");
 
-  const matched = (invoices || []).filter((inv) => {
-    const orderRef = String(
-      inv.orderNumber || inv.reference_number || inv.referenceNumber || ""
-    ).toUpperCase();
-    const invoiceRef = String(inv.invoiceNumber || inv.invoice_number || "").toUpperCase();
-    return orderRef.includes(ref) || invoiceRef.includes(ref);
-  });
+  const matched = (invoices || []).filter((inv) =>
+    invoiceMatchesCustomerRef(
+      {
+        ...inv,
+        invoice_number: inv.invoice_number || inv.invoiceNumber,
+        reference_number: inv.reference_number || inv.referenceNumber,
+        order_number:
+          inv.order_number || inv.orderNumber || inv.salesorder_number,
+      },
+      ref
+    )
+  );
 
   return matched.length ? matched : invoices;
 }

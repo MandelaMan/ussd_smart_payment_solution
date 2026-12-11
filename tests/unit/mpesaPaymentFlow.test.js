@@ -7,6 +7,8 @@ const {
   roundMoney,
   amountsEqual,
   isUnpaidLikeInvoice,
+  isBlockingOpenInvoice,
+  invoiceLocationId,
 } = require("../../api/utils/mpesaInvoiceMatching");
 const { planInvoicePayment } = require("../../api/utils/mpesaPaymentPlan");
 
@@ -65,6 +67,69 @@ describe("M-Pesa → Zoho invoice matching", () => {
     );
   });
 
+  it("does not treat a longer account number as the same customer", () => {
+    assert.equal(
+      invoiceMatchesCustomerRef({ reference_number: "ET-10" }, "ET-1"),
+      false
+    );
+    assert.equal(
+      invoiceMatchesCustomerRef({ reference_number: "ET-10" }, "ET-10"),
+      true
+    );
+    const hit = findTargetOpenInvoice(
+      [
+        {
+          invoice_id: "wrong",
+          status: "sent",
+          balance: 1000,
+          reference_number: "ET-10",
+          date: "2026-06-01",
+        },
+        {
+          invoice_id: "right",
+          status: "sent",
+          balance: 1000,
+          reference_number: "ET-1",
+          date: "2026-07-01",
+        },
+      ],
+      "ET-1",
+      1000
+    );
+    assert.equal(hit?.invoice_id, "right");
+  });
+
+  it("treats partially paid and custom open statuses as invoices to settle", () => {
+    assert.equal(
+      isBlockingOpenInvoice({ status: "partially paid", balance: 400 }),
+      true
+    );
+    const hit = findTargetOpenInvoice(
+      [{ invoice_id: "p", status: "partially paid", balance: 400, date: "2026-07-01" }],
+      "ET-1",
+      400
+    );
+    assert.equal(hit?.invoice_id, "p");
+    assert.equal(
+      isBlockingOpenInvoice({ status: "approved", balance: 900 }),
+      true
+    );
+    assert.equal(isBlockingOpenInvoice({ status: "paid", balance: 900 }), false);
+    assert.equal(isBlockingOpenInvoice({ status: "void", balance: 900 }), false);
+  });
+
+  it("reads the invoice location used to deposit the receipt", () => {
+    assert.equal(
+      invoiceLocationId({ location_id: "loc-internet" }),
+      "loc-internet"
+    );
+    assert.equal(
+      invoiceLocationId({ location: { location_id: "loc-2" } }),
+      "loc-2"
+    );
+    assert.equal(invoiceLocationId({}), null);
+  });
+
   it("matches spaced or lowercase customer refs to hyphenated invoice refs", () => {
     assert.equal(
       invoiceMatchesCustomerRef({ reference_number: "ET-T506" }, "ET T506"),
@@ -116,6 +181,18 @@ describe("M-Pesa → Zoho invoice matching", () => {
     assert.equal(plan.allocations[1].invoice_id, "s");
     assert.equal(plan.allocations[1].amount_applied, 1500);
     assert.equal(plan.remainder, 1000);
+  });
+
+  it("keeps a draft invoice instead of creating another", () => {
+    const plan = allocatePaymentAcrossInvoices(
+      [{ invoice_id: "d", status: "draft", balance: 1500, date: "2026-07-01" }],
+      "ET-1",
+      1500
+    );
+    assert.equal(plan.createNew, false);
+    assert.equal(plan.allocations.length, 1);
+    assert.equal(plan.allocations[0].invoice_id, "d");
+    assert.equal(plan.allocations[0].amount_applied, 1500);
   });
 
   it("allows a new invoice only when nothing is sent or overdue", () => {

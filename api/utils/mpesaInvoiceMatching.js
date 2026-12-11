@@ -8,14 +8,49 @@ function roundMoney(value) {
   return Math.round(n * 100) / 100;
 }
 
-function isUnpaidLikeInvoice(inv) {
-  const s = String(inv?.status || "").toLowerCase();
-  return ["sent", "overdue", "partially_paid", "unpaid", "draft", "viewed"].includes(s);
+function normalizeInvoiceStatus(status) {
+  return String(status || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, "_");
 }
 
-/** Sent, overdue, or otherwise still open with a balance. Do not create another invoice. */
+function isClosedInvoiceStatus(status) {
+  const normalized = normalizeInvoiceStatus(status);
+  if (!normalized) return false;
+  return (
+    normalized === "paid" ||
+    normalized === "written_off" ||
+    normalized.includes("void")
+  );
+}
+
+function isDraftInvoice(inv) {
+  return normalizeInvoiceStatus(inv?.status) === "draft";
+}
+
+function isUnpaidLikeInvoice(inv) {
+  const status = normalizeInvoiceStatus(inv?.status);
+  return ["sent", "overdue", "partially_paid", "unpaid", "draft", "viewed"].includes(
+    status
+  );
+}
+
+/**
+ * Still owed. Paid, void, and written-off invoices are ignored even if a
+ * stale balance is present. Drafts count: another invoice must not be created
+ * while one is already open.
+ */
 function isBlockingOpenInvoice(inv) {
-  return isUnpaidLikeInvoice(inv) && invoiceOutstandingBalance(inv) > 0;
+  if (!inv || isClosedInvoiceStatus(inv.status)) return false;
+  return invoiceOutstandingBalance(inv) > 0;
+}
+
+/** Zoho Books location on the invoice. A payment in another location will not settle it. */
+function invoiceLocationId(inv) {
+  const raw = inv?.location_id ?? inv?.location?.location_id ?? null;
+  const id = raw != null ? String(raw).trim() : "";
+  return id || null;
 }
 
 function invoiceOrderRef(inv) {
@@ -46,16 +81,26 @@ function invoiceBalanceMatchesPayment(inv, paymentAmount) {
   return bal > 0 && amountsEqual(bal, paymentAmount);
 }
 
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** Whole account number only. "ET-1" must not settle an "ET-10" invoice. */
+function fieldContainsWholeRef(value, ref) {
+  if (!value || !ref) return false;
+  if (value === ref) return true;
+  const re = new RegExp(
+    `(?:^|[^A-Z0-9])${escapeRegExp(ref)}(?:[^A-Z0-9]|$)`
+  );
+  return re.test(value);
+}
+
 function invoiceFieldMatchesRef(field, ref, compactRef) {
   const value = String(field || "").trim().toUpperCase();
   if (!value || !ref) return false;
-  if (value === ref || value.includes(ref)) return true;
+  if (fieldContainsWholeRef(value, ref)) return true;
   const compactField = compactCustomerNumber(value);
-  return Boolean(
-    compactRef &&
-      compactField &&
-      (compactField === compactRef || compactField.includes(compactRef))
-  );
+  return Boolean(compactRef && compactField && compactField === compactRef);
 }
 
 function invoiceMatchesCustomerRef(inv, customerNumber) {
@@ -174,8 +219,12 @@ function findTargetOpenInvoice(invoices, customerNumber, paymentAmount, options 
 
 module.exports = {
   roundMoney,
+  normalizeInvoiceStatus,
+  isClosedInvoiceStatus,
+  isDraftInvoice,
   isUnpaidLikeInvoice,
   isBlockingOpenInvoice,
+  invoiceLocationId,
   invoiceOrderRef,
   invoiceOutstandingBalance,
   amountsEqual,

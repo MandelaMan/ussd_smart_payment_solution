@@ -475,11 +475,13 @@ async function mergeRecurringTransactionSeries(payload, customer) {
 
 // Get invoices (array)
 const getInvoices_JS = async (params = {}) => {
+  const throwOnError = params.throwOnError === true;
   try {
     const page = Number(params.page || 1);
     const per_page = Math.min(Number(params.per_page || 50), 200);
     const customer_id = params.customer_id;
     const zohoParams = { ...params, page, per_page };
+    delete zohoParams.throwOnError;
 
     const data = await withTimeout(
       callZoho("invoices", "GET", null, zohoParams),
@@ -491,6 +493,7 @@ const getInvoices_JS = async (params = {}) => {
     if (!customer_id) return invoices;
     return filterZohoInvoicesForContact(invoices, customer_id);
   } catch (error) {
+    if (throwOnError) throw error;
     console.error(
       "getInvoices_JS error:",
       error.response?.data || error.message,
@@ -498,6 +501,66 @@ const getInvoices_JS = async (params = {}) => {
     return [];
   }
 };
+
+/**
+ * Open invoices for this contact, newest first.
+ * Status.Unpaid alone misses drafts and, on some orgs, partial and overdue
+ * rows. A failed lookup is thrown so the caller does not invent a new invoice.
+ */
+const OPEN_INVOICE_FILTERS = [
+  "Status.Unpaid",
+  "Status.PartiallyPaid",
+  "Status.OverDue",
+  "Status.Draft",
+];
+
+async function listOpenInvoicesForCustomer_JS(customer_id) {
+  if (!customer_id) return [];
+  const byId = new Map();
+  let succeeded = 0;
+  let lastError = null;
+
+  for (const filter_by of OPEN_INVOICE_FILTERS) {
+    for (let page = 1; page <= 3; page += 1) {
+      let rows;
+      try {
+        rows = await getInvoices_JS({
+          customer_id,
+          per_page: 200,
+          page,
+          filter_by,
+          sort_column: "date",
+          sort_order: "D",
+          throwOnError: true,
+        });
+        succeeded += 1;
+      } catch (error) {
+        lastError = error;
+        console.warn(
+          "Zoho open-invoice filter skipped:",
+          filter_by,
+          error.response?.data?.message || error.message
+        );
+        break;
+      }
+      for (const inv of rows || []) {
+        if (inv?.invoice_id) byId.set(String(inv.invoice_id), inv);
+      }
+      if (!rows || rows.length < 200) break;
+    }
+  }
+
+  if (!succeeded) {
+    const err = new Error(
+      lastError?.response?.data?.message ||
+        lastError?.message ||
+        "Zoho invoice lookup failed"
+    );
+    err.code = "invoice_lookup_failed";
+    throw err;
+  }
+  return [...byId.values()];
+}
 
 // Get recurring invoices for a customer (array)
 const getRecurringInvoices_JS = async (params = {}) => {
@@ -645,6 +708,17 @@ const deleteRecurringInvoice_JS = async (recurringInvoiceId) => {
       throw retryErr;
     }
   }
+};
+
+/** Draft invoices cannot take a customer payment until they are sent. */
+const markInvoiceAsSent_JS = async (invoiceId) => {
+  if (!invoiceId) return null;
+  const data = await withTimeout(
+    callZoho(`invoices/${invoiceId}/status/sent`, "POST", {}),
+    10_000,
+    "mark-invoice-sent",
+  );
+  return data.invoice || { invoice_id: invoiceId, status: "sent" };
 };
 
 /** Void a Zoho Books invoice (POST /invoices/{id}/status/void). */
@@ -2075,6 +2149,8 @@ const createInvoice_JS = async ({
   is_inclusive_tax,
   reference_number,
   invoice_number,
+  location_id,
+  autonumbergenerationgroup_id,
   discount,
   discount_type = "entity_level",
   is_discount_before_tax,
@@ -2116,6 +2192,14 @@ const createInvoice_JS = async ({
     }
     if (invoice_number) {
       invoiceData.invoice_number = String(invoice_number);
+    }
+    if (location_id) {
+      invoiceData.location_id = String(location_id);
+    }
+    if (autonumbergenerationgroup_id) {
+      invoiceData.autonumbergenerationgroup_id = String(
+        autonumbergenerationgroup_id
+      );
     }
     // Prefer explicit notes; otherwise use the package line billing window
     // so Zoho email templates can show %Notes% as the billing period.
@@ -2346,6 +2430,7 @@ const markInvoiceAsPaid_JS = async ({
   description,
   payment_mode,
   account_id,
+  location_id,
 }) => {
   try {
     const paymentAmount = Number(amount);
@@ -2397,6 +2482,9 @@ const markInvoiceAsPaid_JS = async ({
     if (reference_number) paymentData.reference_number = String(reference_number);
     if (description) paymentData.description = String(description);
     if (account_id) paymentData.account_id = String(account_id);
+    // Locations are on for this org. Without the invoice location Zoho
+    // refuses the receipt or parks it where it cannot settle the invoice.
+    if (location_id) paymentData.location_id = String(location_id);
 
     const result = await withTimeout(
       callZoho("customerpayments", "POST", paymentData),
@@ -2675,11 +2763,13 @@ module.exports = {
 
   // Programmatic/core JS functions
   getInvoices_JS,
+  listOpenInvoicesForCustomer_JS,
   getRecurringInvoices_JS,
   getRecurringInvoice_JS,
   resumeRecurringInvoice_JS,
   stopRecurringInvoice_JS,
   deleteRecurringInvoice_JS,
+  markInvoiceAsSent_JS,
   voidInvoice_JS,
   createRecurringInvoice_JS,
   updateRecurringInvoice_JS,

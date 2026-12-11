@@ -22,6 +22,9 @@ const { isB2BCustomer, resolveAgencyForCustomer, filterAgencyInvoicesForCustomer
 const {
   roundMoney,
   amountsEqual,
+  isDraftInvoice,
+  isBlockingOpenInvoice,
+  invoiceLocationId,
   invoiceOutstandingBalance,
   allocatePaymentAcrossInvoices,
 } = require("../utils/mpesaInvoiceMatching");
@@ -33,9 +36,11 @@ const { isValidPaybillAccountRef, normalizePaybillAccountRef } = require("../uti
 const {
   getCustomerByCompanyName_JS,
   createInvoice_JS,
-  getInvoices_JS,
+  listOpenInvoicesForCustomer_JS,
   markInvoiceAsPaid_JS,
+  markInvoiceAsSent_JS,
   resolveMpesaDepositAccountId_JS,
+  resolveZohoInvoiceTransactionSeries,
   updateCustomerPayment_JS,
   getCustomerPayment_JS,
 } = require("./zoho.controller"); // or "../zoho/zoho.controller" etc.
@@ -721,11 +726,25 @@ async function createInvoiceForExactAmount({
     lineItem.tax_id = ZOHO_VAT_TAX_ID;
   }
 
+  let seriesFields = null;
+  if (customer) {
+    try {
+      seriesFields = await resolveZohoInvoiceTransactionSeries(customer);
+    } catch (error) {
+      console.warn(
+        "Zoho invoice location lookup skipped:",
+        error.message || error
+      );
+    }
+  }
+
   return createInvoice_JS({
     customer_id,
     items: [lineItem],
     is_inclusive_tax: ZOHO_INVOICE_TAX_INCLUSIVE,
     reference_number: referenceNumber || companyName,
+    location_id: seriesFields?.location_id,
+    autonumbergenerationgroup_id: seriesFields?.autonumbergenerationgroup_id,
     customer,
   });
 }
@@ -738,6 +757,7 @@ async function recordInvoicePayment({
   invoices,
   transactionId,
   source,
+  location_id,
 }) {
   return recordMpesaDepositPayment({
     resolveAccountId: resolveMpesaDepositAccountId_JS,
@@ -752,7 +772,104 @@ async function recordInvoicePayment({
     invoices,
     transactionId,
     source,
+    location_id,
   });
+}
+
+/**
+ * Draft lines cannot be paid. Mark those that will receive money as sent.
+ * If Zoho will not send one, drop it and apply the receipt to the next open invoice.
+ */
+async function allocateAfterSendingDrafts(pool, companyName, paymentAmount, options) {
+  let working = Array.isArray(pool) ? pool : [];
+  for (let pass = 0; pass < 3; pass += 1) {
+    const allocation = allocatePaymentAcrossInvoices(
+      working,
+      companyName,
+      paymentAmount,
+      options
+    );
+    const drafts = allocation.allocations.filter((line) =>
+      isDraftInvoice(line.invoice)
+    );
+    if (!drafts.length) return allocation;
+
+    const failed = [];
+    for (const line of drafts) {
+      try {
+        await markInvoiceAsSent_JS(line.invoice_id);
+        line.invoice.status = "sent";
+      } catch (error) {
+        console.warn(
+          "Zoho draft invoice could not be marked sent:",
+          line.invoice_id,
+          error.response?.data?.message || error.message
+        );
+        failed.push(String(line.invoice_id));
+      }
+    }
+    if (!failed.length) return allocation;
+    const failedSet = new Set(failed);
+    working = working.filter((inv) => !failedSet.has(String(inv.invoice_id)));
+  }
+  return allocatePaymentAcrossInvoices(
+    working,
+    companyName,
+    paymentAmount,
+    options
+  );
+}
+
+/** One Zoho receipt per invoice location. Mixed locations cannot share a payment. */
+async function recordAllocatedMpesaPayment({
+  allocation,
+  customer_id,
+  paymentAmount,
+  transactionId,
+  source,
+}) {
+  const groups = new Map();
+  for (const line of allocation.allocations) {
+    const loc = invoiceLocationId(line.invoice) || "";
+    if (!groups.has(loc)) groups.set(loc, []);
+    groups.get(loc).push(line);
+  }
+  const entries = [...groups.entries()];
+  let payment = null;
+  let leftover = roundMoney(allocation.remainder || 0);
+
+  for (let i = 0; i < entries.length; i += 1) {
+    const [loc, lines] = entries[i];
+    const applied = roundMoney(
+      lines.reduce((sum, line) => sum + line.amount_applied, 0)
+    );
+    const isLast = i === entries.length - 1;
+    const amount = isLast ? roundMoney(applied + leftover) : applied;
+    const result = await recordInvoicePayment({
+      invoice_id: lines[0].invoice_id,
+      customer_id,
+      paymentAmount: amount,
+      amountApplied: applied,
+      invoices: lines.map((line) => ({
+        invoice_id: line.invoice_id,
+        amount_applied: line.amount_applied,
+      })),
+      transactionId,
+      source,
+      location_id: loc || null,
+    });
+    if (!result?.payment_id) {
+      return {
+        payment: null,
+        reason: result?.reason || "mark_paid_failed",
+        invoice_id: lines[0].invoice_id,
+        partialPaymentId: payment?.payment_id || null,
+      };
+    }
+    payment = result;
+  }
+
+  return { payment, reason: null, invoice_id: allocation.allocations[0]?.invoice_id };
 }
 
 async function logZohoMpesaPaymentResult(result, meta = {}) {
@@ -862,16 +979,25 @@ async function applyZohoPaymentForMpesa({
   }
 
   const customer_id = customer.contact_id;
-  const customerInvoices = await getInvoices_JS({
-    customer_id,
-    per_page: 200,
-    page: 1,
-    sort_column: "date",
-    sort_order: "A",
-  });
+  let customerInvoices;
+  try {
+    customerInvoices = await listOpenInvoicesForCustomer_JS(customer_id);
+  } catch (error) {
+    console.error(
+      "Zoho open invoice lookup failed — payment not applied:",
+      error.message
+    );
+    return {
+      paid: false,
+      reason: "invoice_lookup_failed",
+      customerNumber: companyName,
+      message: error.message,
+    };
+  }
   const pool = billedViaAgency
     ? filterAgencyInvoicesForCustomer(customerInvoices, companyName)
     : customerInvoices;
+  const hadOpenInvoice = (pool || []).some(isBlockingOpenInvoice);
 
   if (forceInvoiceId) {
     const forced = (pool || []).find(
@@ -885,15 +1011,24 @@ async function applyZohoPaymentForMpesa({
     }
   }
 
-  const allocation = allocatePaymentAcrossInvoices(
+  const allocation = await allocateAfterSendingDrafts(
     pool,
     companyName,
     paymentAmount,
     { preferInvoiceId: forceInvoiceId || null }
   );
 
-  // Nothing sent, overdue, or otherwise open → create one invoice and mark it paid.
+  // Nothing open → create one invoice and mark it paid.
+  // An open invoice that could not be paid must not be replaced by a second one.
   if (!allocation.allocations.length) {
+    if (hadOpenInvoice) {
+      return {
+        paid: false,
+        reason: "open_invoice_not_payable",
+        customerNumber: companyName,
+        message: "An open invoice exists but the payment could not be applied to it",
+      };
+    }
     return createAndMarkInvoicePaidForMpesa({
       companyName,
       customer_id,
@@ -904,33 +1039,28 @@ async function applyZohoPaymentForMpesa({
     });
   }
 
-  const paymentLines = allocation.allocations.map((line) => ({
-    invoice_id: line.invoice_id,
-    amount_applied: line.amount_applied,
-  }));
   const first = allocation.allocations[0];
   const appliedTotal = roundMoney(
-    paymentLines.reduce((sum, line) => sum + line.amount_applied, 0)
+    allocation.allocations.reduce((sum, line) => sum + line.amount_applied, 0)
   );
   const singlePlan = planInvoicePayment(
     paymentAmount,
     allocation.allocations.length === 1 ? first.invoice_balance : appliedTotal
   );
-  const payment = await recordInvoicePayment({
-    invoice_id: first.invoice_id,
+  const recorded = await recordAllocatedMpesaPayment({
+    allocation,
     customer_id,
     paymentAmount,
-    amountApplied: appliedTotal,
-    invoices: paymentLines,
     transactionId,
     source,
   });
+  const payment = recorded.payment;
 
   if (!payment?.payment_id) {
     return {
       paid: false,
-      reason: payment?.reason || "mark_paid_failed",
-      invoice_id: first.invoice_id,
+      reason: recorded.reason || "mark_paid_failed",
+      invoice_id: recorded.invoice_id || first.invoice_id,
       allocations: allocation.allocations,
     };
   }
@@ -1017,7 +1147,26 @@ async function createAndMarkInvoicePaidForMpesa({
     return { paid: false, reason: "create_failed" };
   }
 
-  let createdBalance = invoiceOutstandingBalance(created);
+  let payable = created;
+  if (isDraftInvoice(payable) || !payable.status) {
+    try {
+      const sent = await markInvoiceAsSent_JS(payable.invoice_id);
+      payable = {
+        ...payable,
+        ...(sent || {}),
+        invoice_id: payable.invoice_id,
+        status: sent?.status || "sent",
+      };
+    } catch (error) {
+      console.warn(
+        "Created Zoho invoice could not be marked sent:",
+        payable.invoice_id,
+        error.response?.data?.message || error.message
+      );
+    }
+  }
+
+  let createdBalance = invoiceOutstandingBalance(payable);
   if (!(createdBalance > 0)) {
     createdBalance = paymentAmount;
   }
@@ -1028,7 +1177,7 @@ async function createAndMarkInvoicePaidForMpesa({
         paymentAmount,
         invoice_total: created.total,
         invoice_balance: createdBalance,
-        invoice_id: created.invoice_id,
+        invoice_id: payable.invoice_id,
         is_inclusive_tax: ZOHO_INVOICE_TAX_INCLUSIVE,
       }
     );
@@ -1036,12 +1185,13 @@ async function createAndMarkInvoicePaidForMpesa({
 
   const plan = planInvoicePayment(paymentAmount, createdBalance);
   const payment = await recordInvoicePayment({
-    invoice_id: created.invoice_id,
+    invoice_id: payable.invoice_id,
     customer_id,
     paymentAmount: plan.payment_amount,
     amountApplied: plan.amount_applied,
     transactionId,
     source,
+    location_id: invoiceLocationId(payable),
   });
   if (!payment?.payment_id) {
     return {

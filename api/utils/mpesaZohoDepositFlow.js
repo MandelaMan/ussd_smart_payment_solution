@@ -175,6 +175,7 @@ async function recordMpesaDepositPayment({
   invoices,
   transactionId,
   source,
+  location_id,
 }) {
   let account_id;
   try {
@@ -199,6 +200,7 @@ async function recordMpesaDepositPayment({
     reference_number: transactionId ? String(transactionId) : undefined,
     description: mpesaPaymentDescription(source, transactionId),
     account_id,
+    location_id,
   });
   if (!payment?.payment_id) return null;
 

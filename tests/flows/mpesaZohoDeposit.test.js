@@ -162,6 +162,42 @@ describe("M-Pesa Zoho deposit flow", () => {
     ]);
   });
 
+  it("sends the invoice location with the M-Pesa receipt", async () => {
+    let created = null;
+    await recordMpesaDepositPayment({
+      resolveAccountId: async () => "acc-mpesa",
+      markPaid: async (body) => {
+        created = body;
+        return {
+          payment_id: "pay-loc",
+          account_id: "acc-mpesa",
+          customer_id: body.customer_id,
+          amount: body.amount,
+          invoices: body.invoices,
+          location_id: body.location_id,
+        };
+      },
+      updatePayment: async () => {
+        throw new Error("should not move a payment already on the paybill");
+      },
+      paymentMode: "Mobile Money",
+      invoice_id: "inv-848",
+      customer_id: "cust-et-g403",
+      paymentAmount: 3900,
+      amountApplied: 3900,
+      invoices: [{ invoice_id: "inv-848", amount_applied: 3900 }],
+      transactionId: "UK1100AHUO",
+      source: "C2B",
+      location_id: "loc-internet",
+    });
+    assert.equal(created.location_id, "loc-internet");
+    assert.equal(created.account_id, "acc-mpesa");
+    assert.equal(created.amount, 3900);
+    assert.deepEqual(created.invoices, [
+      { invoice_id: "inv-848", amount_applied: 3900 },
+    ]);
+  });
+
   it("does not create a Zoho payment when the paybill account cannot be resolved", async () => {
     let posted = false;
     const zoho = fakeZoho({

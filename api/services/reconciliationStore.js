@@ -22,6 +22,7 @@ const {
 const {
   findContactByLookupKeys_JS,
   getInvoices_JS,
+  listOpenInvoicesForCustomer_JS,
   getCustomerPayments_JS,
   getRecurringInvoices_JS,
   markInvoiceAsPaid_JS,
@@ -32,6 +33,7 @@ const { normalizeSubscriptionStatus } = require("../utils/subscriptionStatus");
 const integrationSnapshot = require("../repositories/integrationSnapshot.repository");
 const { mayCallZohoForCustomer } = require("../lib/zohoSyncPolicy");
 const { pickUnmatchedMpesaId } = require("../utils/billingGapFixes");
+const { allocatePaymentAcrossInvoices } = require("../utils/mpesaInvoiceMatching");
 
 const SYNC_INTERVAL_MS = Number(process.env.RECONCILIATION_SYNC_INTERVAL_MS || 5 * 60 * 1000);
 const ZOHO_CONCURRENCY = Number(process.env.RECONCILIATION_ZOHO_CONCURRENCY || 3);
@@ -475,13 +477,22 @@ async function findZohoContact(customer) {
 
 function mapInvoice(inv) {
   return {
-    id: String(inv.invoice_id),
-    invoiceNumber: inv.invoice_number || null,
+    id: String(inv.invoice_id || inv.id),
+    invoiceNumber: inv.invoice_number || inv.invoiceNumber || null,
+    invoice_number: inv.invoice_number || inv.invoiceNumber || null,
+    reference_number: inv.reference_number || inv.referenceNumber || null,
+    order_number: inv.order_number || inv.orderNumber || inv.salesorder_number || null,
     date: inv.date || null,
-    dueDate: inv.due_date || null,
+    dueDate: inv.due_date || inv.dueDate || null,
     status: inv.status || "unknown",
     total: inv.total != null ? Number(inv.total) : null,
-    balanceDue: inv.balance != null ? Number(inv.balance) : null,
+    balanceDue:
+      inv.balance != null
+        ? Number(inv.balance)
+        : inv.balanceDue != null
+          ? Number(inv.balanceDue)
+          : null,
+    location_id: inv.location_id || null,
   };
 }
 
@@ -896,32 +907,41 @@ async function getUnmatchedMpesaDetail(paymentId) {
         plannedAction = "Link customer to Zoho Books before allocating payment";
       } else {
         zohoLinked = true;
-        const rawInvoices = await getInvoices_JS({
-          customer_id: contact.contact_id,
-          per_page: 30,
-        });
-        openInvoices = (rawInvoices || []).map(mapInvoice).filter((inv) => roundMoney(inv.balanceDue ?? 0) > 0);
-
-        if (isB2BCustomer(customer)) {
-          openInvoices = filterAgencyInvoicesForCustomer(openInvoices, customer.customerNumber);
+        let rawInvoices = [];
+        let invoiceLookupFailed = false;
+        try {
+          rawInvoices = await listOpenInvoicesForCustomer_JS(contact.contact_id);
+        } catch (error) {
+          invoiceLookupFailed = true;
+          plannedAction = "Could not load open Zoho invoices — try again";
+          console.warn("[reconciliation] open invoice lookup failed:", error.message);
         }
-
-        if (openInvoices.length) {
-          const target = openInvoices.find(
-            (inv) =>
-              String(inv.invoiceNumber || "")
-                .toUpperCase()
-                .includes(String(customer.customerNumber || accountRef).toUpperCase()) ||
-              roundMoney(inv.balanceDue) === roundMoney(row.amount)
+        if (isB2BCustomer(customer)) {
+          rawInvoices = filterAgencyInvoicesForCustomer(
+            rawInvoices,
+            customer.customerNumber
           );
-          const pick = target || openInvoices[0];
-          plannedAction = target
-            ? `Mark invoice ${pick.invoiceNumber || pick.id} as paid (${formatKes(pick.balanceDue)} due)`
-            : `Review ${openInvoices.length} open invoice(s) — best match: ${pick.invoiceNumber || pick.id}`;
-        } else if (isB2BCustomer(customer)) {
+        }
+        openInvoices = (rawInvoices || [])
+          .map(mapInvoice)
+          .filter((inv) => roundMoney(inv.balanceDue ?? 0) > 0);
+
+        if (!invoiceLookupFailed && openInvoices.length) {
+          const plan = allocatePaymentAcrossInvoices(
+            rawInvoices,
+            customer.customerNumber || accountRef,
+            row.amount
+          );
+          const first = plan.allocations[0];
+          plannedAction = first
+            ? plan.allocations.length > 1
+              ? `Apply ${formatKes(row.amount)} from oldest invoice ${first.invoice_number || first.invoice_id} across ${plan.allocations.length} open invoices`
+              : `Mark invoice ${first.invoice_number || first.invoice_id} as paid (${formatKes(first.amount_applied)} of ${formatKes(first.invoice_balance)} due)`
+            : `Review ${openInvoices.length} open invoice(s)`;
+        } else if (!invoiceLookupFailed && isB2BCustomer(customer)) {
           plannedAction =
             "No agency invoice open — create agency invoice for payment amount and mark paid in Zoho";
-        } else {
+        } else if (!invoiceLookupFailed) {
           plannedAction = "No open invoice — create invoice for payment amount and mark paid in Zoho";
         }
         canAllocate = true;
