@@ -35,19 +35,41 @@ function calendarDateInTz(value, timeZone = DEFAULT_TZ) {
 }
 
 /**
+ * Absolute instant. Dashboard `created_at` values are Nairobi wall time with no
+ * offset (MySQL DATETIME). Zoho `created_time` includes an offset. `Date.parse`
+ * treats the naive form as the machine's local zone, so a UTC server sees a
+ * same-minute contact as hours older and retires a fresh tenant contact.
+ */
+function instantMs(value, timeZone = "Africa/Nairobi") {
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    return Number.isNaN(ms) ? NaN : ms;
+  }
+  const raw = String(value || "").trim();
+  if (!raw) return NaN;
+  if (/[zZ]$|[+-]\d{2}:?\d{2}$/.test(raw)) {
+    const absolute = moment.parseZone(raw);
+    return absolute.isValid() ? absolute.valueOf() : NaN;
+  }
+  const wall = moment.tz(raw, timeZone);
+  return wall.isValid() ? wall.valueOf() : NaN;
+}
+
+/**
  * True when a Zoho contact predates this dashboard customer — i.e. it belonged
  * to a former apartment tenant (or was wrongly reactivated for the new one).
  */
 function isZohoContactOlderThanCustomer(
   contact,
   customer,
-  skewMs = CONTACT_AGE_SKEW_MS
+  skewMs = CONTACT_AGE_SKEW_MS,
+  timeZone = "Africa/Nairobi"
 ) {
   const customerCreated = customerCreatedRaw(customer);
   const contactCreated = contactCreatedRaw(contact);
   if (!customerCreated || !contactCreated) return false;
-  const custMs = new Date(customerCreated).getTime();
-  const zohoMs = new Date(contactCreated).getTime();
+  const custMs = instantMs(customerCreated, timeZone);
+  const zohoMs = instantMs(contactCreated, timeZone);
   if (Number.isNaN(custMs) || Number.isNaN(zohoMs)) return false;
   return zohoMs < custMs - skewMs;
 }
@@ -74,7 +96,10 @@ function zohoContactLooksReusedByFormerTenant(
   timeZone = DEFAULT_TZ
 ) {
   if (!invoicesPredateCustomer(invoices, customer, timeZone)) return false;
-  if (contactCreatedRaw(contact) && !isZohoContactOlderThanCustomer(contact, customer)) {
+  if (
+    contactCreatedRaw(contact) &&
+    !isZohoContactOlderThanCustomer(contact, customer, CONTACT_AGE_SKEW_MS, timeZone)
+  ) {
     return false;
   }
   return true;

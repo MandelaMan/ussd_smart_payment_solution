@@ -7,7 +7,7 @@ const { query } = require("../config/db");
 const { sendZohoMail, isZohoMailConfigured } = require("../utils/zohoMail");
 const { logActivity } = require("./activityLogStore");
 
-const TZ = process.env.TZ || "Africa/Nairobi";
+const TZ = "Africa/Nairobi";
 const CHECK_INTERVAL_MS = 60 * 60 * 1000;
 const SEND_FROM_HOUR = Number(process.env.NOTE_REMINDER_EMAIL_HOUR || 8);
 
