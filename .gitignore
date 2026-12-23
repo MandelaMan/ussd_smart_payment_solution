@@ -17,6 +17,9 @@ xtream_ui_r22_backend_api_document-v2.docx
 public/email-images/*
 !public/email-images/.gitkeep
 !public/email-images/starlynx-logo.png
+!public/email-images/christmas-tree.jpg
+!public/email-images/christmas-heading.png
+!public/email-images/christmas-logos.png
 
 # Uploaded media library files (served from /media)
 public/media/*

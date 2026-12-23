@@ -121,7 +121,10 @@ jobs:
           ssh "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}" \
             "mkdir -p '${STAGING_TARGET}/public/email-images' '${STAGING_TARGET}/public/media'"
           scp public/email-images/starlynx-logo.png \
-            "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}:${STAGING_TARGET}/public/email-images/starlynx-logo.png"
+            public/email-images/christmas-tree.jpg \
+            public/email-images/christmas-heading.png \
+            public/email-images/christmas-logos.png \
+            "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}:${STAGING_TARGET}/public/email-images/"
 
       - name: Install, migrate, and reload staging API
         run: |
@@ -215,7 +218,10 @@ jobs:
           ssh "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}" \
             "mkdir -p '${PROD_TARGET}/public/email-images' '${PROD_TARGET}/public/media'"
           scp public/email-images/starlynx-logo.png \
-            "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}:${PROD_TARGET}/public/email-images/starlynx-logo.png"
+            public/email-images/christmas-tree.jpg \
+            public/email-images/christmas-heading.png \
+            public/email-images/christmas-logos.png \
+            "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}:${PROD_TARGET}/public/email-images/"
 
       - name: Install, migrate, and reload production
         run: |

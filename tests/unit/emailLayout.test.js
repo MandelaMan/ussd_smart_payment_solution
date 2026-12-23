@@ -4,6 +4,10 @@ const {
   wrapEmailDocument,
   emailFacts,
 } = require("../../api/utils/emailLayout");
+const {
+  CHRISTMAS_MESSAGE_TEMPLATE,
+} = require("../../api/utils/christmasMessageTemplate");
+const { ensureEmailFooter } = require("../../api/utils/emailFooter");
 const { wrapLifecycleHtml } = require("../../api/services/customerWelcomeEmail");
 const {
   CUSTOMER_EMAIL_TEMPLATE_DEFS,
@@ -110,5 +114,24 @@ describe("lightweight email layout", () => {
     assert.match(html, /data-slx="1"/);
     assert.match(html, /SL-10001/);
     assert.doesNotMatch(html, /<img\b/i);
+  });
+
+  it("keeps the Christmas card layout instead of the letter frame", () => {
+    const html = wrapEmailDocument({
+      bodyHtml: ensureEmailFooter(CHRISTMAS_MESSAGE_TEMPLATE.bodyHtml),
+      assetOrigin: "https://app.sulsolutions.biz",
+    });
+    assert.match(html, /Dear Valued Customers/);
+    assert.match(html, /The Starlynx Utility Limited Team/);
+    assert.match(
+      html,
+      /src="https:\/\/app\.sulsolutions\.biz\/email-images\/christmas-tree\.jpg"/
+    );
+    assert.match(html, /christmas-heading\.png/);
+    assert.match(html, /christmas-logos\.png/);
+    assert.match(html, /Thank you,<br\/>Starlynx Customer Support/);
+    assert.doesNotMatch(html, /width="560"/);
+    assert.doesNotMatch(html, /starlynx-logo\.png/);
+    assert.match(html, /max-width:640px/);
   });
 });
