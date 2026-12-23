@@ -76,6 +76,13 @@ const {
   dismissFormerTenantPrompt,
   getUpgradeQuote,
   getDowngradeQuote,
+} = require("../controllers/customers.controller");
+const {
+  getInvoiceStkConfig,
+  promptCustomerInvoiceStk,
+  promptAgencyInvoiceStk,
+} = require("../controllers/invoiceStk.controller");
+const {
   createCustomer,
   updateCustomer,
   updateCustomerNotes,
@@ -208,6 +215,7 @@ const {
   listEmailTemplates,
   createEmailTemplate,
   updateEmailTemplate,
+  previewEmailTemplate,
   sendEmailTemplateTest,
   deleteEmailTemplate,
   listEmailRecipients,
@@ -217,6 +225,9 @@ const {
   updateCustomerEmailSettings,
   updateCommunicationWhatsAppSettings,
   uploadEmailImage,
+  listMedia,
+  uploadMedia,
+  deleteMedia,
 } = require("../controllers/communication.controller");
 
 const {
@@ -531,6 +542,11 @@ router.post("/agencies", requirePermission("agencies.create"), createAgency);
 router.patch("/agencies/:id", requirePermission("agencies.edit"), updateAgency);
 router.get("/agencies/:id", requirePermission("agencies.view"), getAgency);
 router.get("/agencies/:id/invoices", requirePermission("agencies.view"), getAgencyInvoices);
+router.post(
+  "/agencies/:id/invoices/:invoiceId/stk",
+  requirePermission("billing.communicate", "customers.edit"),
+  promptAgencyInvoiceStk
+);
 router.post("/agencies/:id/invoices", requirePermission("agencies.create"), createAgencyInvoice);
 
 const {
@@ -748,6 +764,12 @@ router.post(
 );
 router.get("/customers/:id/transactions", requirePermission("customers.financials"), getCustomerTransactions);
 router.get("/customers/:id/invoices", requirePermission("customers.financials"), getCustomerInvoices);
+router.get("/invoice-stk/config", requirePermission("billing.communicate", "customers.edit"), getInvoiceStkConfig);
+router.post(
+  "/customers/:id/invoices/:invoiceId/stk",
+  requirePermission("billing.communicate", "customers.edit"),
+  promptCustomerInvoiceStk
+);
 router.get("/customers/:id/payments", requirePermission("customers.financials"), getCustomerPayments);
 router.post("/customers/:id/refresh", requirePermission("customers.edit"), refreshCustomerStatus);
 router.post(
@@ -839,9 +861,29 @@ router.post(
   requirePermission(...COMMUNICATION_ACCESS, "settings.edit", "leads.message"),
   uploadEmailImage
 );
+router.get(
+  "/communication/media",
+  requirePermission(...COMMUNICATION_ACCESS, "settings.edit", "leads.message"),
+  listMedia
+);
+router.post(
+  "/communication/media",
+  requirePermission(...COMMUNICATION_ACCESS, "settings.edit", "leads.message"),
+  uploadMedia
+);
+router.delete(
+  "/communication/media/:id",
+  requirePermission(...COMMUNICATION_ACCESS, "settings.edit"),
+  deleteMedia
+);
 router.get("/communication/email-templates", requirePermission(...COMMUNICATION_ACCESS), listEmailTemplates);
 router.post("/communication/email-templates", requirePermission(...COMMUNICATION_ACCESS), createEmailTemplate);
 router.put("/communication/email-templates/:id", requirePermission(...COMMUNICATION_ACCESS), updateEmailTemplate);
+router.post(
+  "/communication/email-templates/preview",
+  requirePermission(...COMMUNICATION_ACCESS),
+  previewEmailTemplate
+);
 router.post(
   "/communication/email-templates/test",
   requirePermission(...COMMUNICATION_ACCESS),

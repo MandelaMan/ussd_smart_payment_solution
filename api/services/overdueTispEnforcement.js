@@ -675,13 +675,13 @@ async function emailOverdueSummary({ today, outcomes }) {
   });
   const html = [
     `<p>Invoice check for ${today}. Customers were not emailed. This note goes to IT and digital marketing.</p>`,
-    "<h3>Disconnected</h3>",
+    `<p style="margin:16px 0 6px;font-size:13px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;color:#0e4858;">Disconnected</p>`,
     buildNoticeTable(disconnected.map(toRow)),
-    "<h3>Due date extended, kept connected</h3>",
+    `<p style="margin:16px 0 6px;font-size:13px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;color:#0e4858;">Due date extended, kept connected</p>`,
     buildNoticeTable(extended.map(toRow)),
-    "<h3>Not updated</h3>",
+    `<p style="margin:16px 0 6px;font-size:13px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;color:#0e4858;">Not updated</p>`,
     buildNoticeTable(failed.map(toRow)),
-    "<h3>B2B noted, not changed</h3>",
+    `<p style="margin:16px 0 6px;font-size:13px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;color:#0e4858;">B2B noted, not changed</p>`,
     buildNoticeTable(noted.map(toRow)),
   ].join("");
 

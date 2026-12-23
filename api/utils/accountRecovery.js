@@ -1,5 +1,6 @@
 const DEFAULT_RECOVERY_EMAIL = "it@sulsolutions.biz";
 const { TOKEN_TTL_MINUTES } = require("./passwordResetToken");
+const { wrapEmailDocument, emailButton, emailFacts } = require("./emailLayout");
 
 function recoveryInboxEmail() {
   const fromEnv = String(process.env.ACCOUNT_RECOVERY_EMAIL || "")
@@ -48,12 +49,42 @@ function buildPasswordResetEmail({ name, email, resetUrl, expiresMinutes = TOKEN
   return {
     toAddress: String(email || "").trim().toLowerCase(),
     subject: "Reset your SUL Bix password",
-    content: `
+    content: wrapEmailDocument({
+      eyebrow: "SUL Bix",
+      title: "Reset your password",
+      tone: "brand",
+      preheader: `This link expires in ${minutes} minutes.`,
+      bodyHtml: `
       <p>Hello ${safeName},</p>
       <p>We received a request to reset the password for your SUL Bix staff account.</p>
-      <p><a href="${safeUrl}">Reset your password</a></p>
+      ${emailButton(resetUrl, "Reset your password")}
+      <p style="margin:0 0 12px;font-size:13px;line-height:1.5;color:#5c6b73;">Or copy this link:<br/>${safeUrl}</p>
       <p>This link expires in ${minutes} minutes and can be used only once. If you did not request a reset, you can ignore this email.</p>
     `,
+    }),
+  };
+}
+
+function buildTemporaryPasswordEmail({ name, email, temporaryPassword, loginUrl }) {
+  const safeName = escapeHtml(name || "there");
+  const safePassword = escapeHtml(temporaryPassword);
+  const safeUrl = escapeHtml(loginUrl);
+  return {
+    toAddress: String(email || "").trim().toLowerCase(),
+    subject: "Your temporary admin password",
+    content: wrapEmailDocument({
+      eyebrow: "SUL Bix",
+      title: "Temporary password",
+      tone: "warning",
+      preheader: "Use this temporary password to sign in, then choose a new one.",
+      bodyHtml: `
+      <p>Hello ${safeName},</p>
+      <p>An administrator reset your account password. Use this temporary password to sign in:</p>
+      <table role="presentation" align="center" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:28px auto 8px;"><tr><td align="center" style="padding:22px 16px;border:1px solid #e7e7e7;border-radius:12px;background:#fafafa;font-family:Consolas,Menlo,monospace;font-size:28px;letter-spacing:0.16em;font-weight:700;color:#111111;text-align:center;">${safePassword}</td></tr></table>
+      <p>Sign in at <a href="${safeUrl}" style="color:#0e4858;">${safeUrl}</a>. You will be asked to choose a new password immediately.</p>
+      <p>If you did not expect this message, contact your administrator.</p>
+    `,
+    }),
   };
 }
 
@@ -91,15 +122,7 @@ function buildAccountRecoveryEmail({
     ["User agent", userAgent || "—"],
   ];
 
-  const tableRows = rows
-    .map(
-      ([label, value]) =>
-        `<tr>
-          <td style="padding:6px 12px 6px 0;vertical-align:top;color:#475569;white-space:nowrap;">${safe(label)}</td>
-          <td style="padding:6px 0;vertical-align:top;font-weight:600;color:#0f172a;">${safe(value)}</td>
-        </tr>`
-    )
-    .join("");
+  const tableRows = emailFacts(rows.map(([label, value]) => [safe(label), safe(value)]));
 
   let resetHint;
   if (staffLinkSent) {
@@ -115,11 +138,17 @@ function buildAccountRecoveryEmail({
   return {
     toAddress: recoveryInboxEmail(),
     subject: `SUL Bix password reset requested — ${email || "unknown"}`,
-    content: `
+    content: wrapEmailDocument({
+      eyebrow: "SUL Bix",
+      title: "Password reset requested",
+      tone: "warning",
+      preheader: "Someone requested a password reset from the login page.",
+      bodyHtml: `
       <p>Super Admin notice: someone requested a password reset from the SUL Bix login page. This includes administrator accounts.</p>
-      <table style="border-collapse:collapse;font-family:system-ui,sans-serif;font-size:14px;">${tableRows}</table>
+      ${tableRows}
       ${resetHint}
     `,
+    }),
   };
 }
 
@@ -131,5 +160,6 @@ module.exports = {
   shouldSendPasswordResetEmail,
   adminResetPasswordUrl,
   buildPasswordResetEmail,
+  buildTemporaryPasswordEmail,
   buildAccountRecoveryEmail,
 };

@@ -1606,8 +1606,10 @@ const initiateSTKPush = async (accountNumber, phone, amount, options = {}) => {
       "base64"
     );
 
-    // Normalize phone (remove leading + or 0)
-    const user_phone = String(phone || "").replace(/^(\+|0)+/, "");
+    // Daraja expects 2547XXXXXXXX. Accept 07…, +254…, and 254….
+    const { toMpesaMsisdn } = require("../utils/mpesaPhone");
+    const user_phone =
+      toMpesaMsisdn(phone) || String(phone || "").replace(/^(\+|0)+/, "");
 
     // Use provided accountNumber as AccountReference
     const AccountReference =
@@ -1701,6 +1703,18 @@ const mpesaCallback = async (req, res) => {
     // Update existing PENDING by CheckoutRequestID; if not found, append
     await upsertByCheckoutId(transaction.CheckoutRequestID, transaction);
 
+    let invoiceStkPrompt = null;
+    try {
+      const { completeInvoiceStkFromCallback } = require("../services/invoiceStkPrompt");
+      invoiceStkPrompt = await completeInvoiceStkFromCallback({
+        checkoutRequestId: transaction.CheckoutRequestID,
+        success: transaction.Status === "SUCCESS",
+        resultDesc: transaction.ResultDesc,
+      });
+    } catch (e) {
+      console.error("invoice STK prompt update failed:", e.message);
+    }
+
     const accountRefEarly =
       (await findLatestTxnByCheckoutOrPhone(
         transaction.CheckoutRequestID,
@@ -1784,7 +1798,7 @@ const mpesaCallback = async (req, res) => {
         const forceInvoiceId =
           upgradeCompleted && pendingUpgrade?.zohoInvoiceId
             ? pendingUpgrade.zohoInvoiceId
-            : null;
+            : invoiceStkPrompt?.zohoInvoiceId || null;
         const zohoResult = await applyZohoPaymentForMpesa({
           customerNumber: accountRef,
           amount: transaction.Amount,

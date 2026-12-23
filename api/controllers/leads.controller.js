@@ -2,6 +2,7 @@ const leadStore = require("../services/leadStore");
 const { emitSyncEvent } = require("../socket");
 const { emitAdminUpdate } = require("../lib/adminEvents");
 const { logActivitySafe } = require("../services/activityLogStore");
+const { wrapEmailDocument } = require("../utils/emailLayout");
 const {
   normalizeApartmentUnit,
   normalizeBlock,
@@ -665,7 +666,10 @@ async function sendLeadEmail(req, res, next) {
     const result = await sendZohoMail({
       toAddress,
       subject,
-      content: html,
+      content: wrapEmailDocument({
+        bodyHtml: html,
+        eyebrow: "Starlynx",
+      }),
       attachments,
     });
 

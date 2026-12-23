@@ -5,6 +5,7 @@
  */
 const { query } = require("../config/db");
 const { sendZohoMail, isZohoMailConfigured } = require("../utils/zohoMail");
+const { wrapEmailDocument } = require("../utils/emailLayout");
 const { logActivity } = require("./activityLogStore");
 
 const TZ = "Africa/Nairobi";
@@ -65,16 +66,20 @@ function buildNoteReminderEmail({ assignee, item }) {
   return {
     toAddress: String(assignee.email || "").trim(),
     subject: `Reminder: ${item.customerNumber || item.title || "customer"} is due tomorrow (${item.dueDisplay})`,
-    content: `<!DOCTYPE html><html><body style="font-family:Arial,sans-serif;color:#1a1a1a;line-height:1.5;max-width:600px">
-<p>Hello ${escapeHtml(assignee.name || "there")},</p>
+    content: wrapEmailDocument({
+      eyebrow: "SUL Bix",
+      title: "Due tomorrow",
+      tone: "warning",
+      preheader: `${item.customerNumber || item.title || "Reminder"} is due tomorrow.`,
+      bodyHtml: `<p>Hello ${escapeHtml(assignee.name || "there")},</p>
 <p>You were tagged on a reminder that is due <strong>tomorrow</strong> (${escapeHtml(item.dueDisplay)}). It stays at the top of the app from that day until you mark it done.</p>
-<p style="margin:16px 0 4px;font-weight:600">${escapeHtml(customerLabel || item.title)}</p>
-<p style="margin:0 0 8px;color:#555">${escapeHtml(what)}</p>
-${place ? `<p style="margin:0;color:#555">${escapeHtml(place)}</p>` : ""}
-<div style="margin:12px 0;padding:12px 14px;border-left:3px solid #2563eb;background:#f8fafc">${note}</div>
-<p style="margin:4px 0;color:#555">Priority: ${escapeHtml(item.priority)}</p>
-<p><a href="${escapeHtml(customerLink)}">Open customer</a> · <a href="${escapeHtml(reminderLink)}">Open reminder</a></p>
-</body></html>`,
+<p style="margin:16px 0 4px;font-weight:700;color:#0e4858;">${escapeHtml(customerLabel || item.title)}</p>
+<p style="margin:0 0 8px;color:#5c6b73;">${escapeHtml(what)}</p>
+${place ? `<p style="margin:0 0 12px;color:#5c6b73;">${escapeHtml(place)}</p>` : ""}
+<p style="margin:12px 0;padding:12px 14px;border-left:3px solid #0e4858;background:#f4f7f8;">${note}</p>
+<p style="margin:4px 0 12px;color:#5c6b73;">Priority: ${escapeHtml(item.priority)}</p>
+<p><a href="${escapeHtml(customerLink)}" style="color:#0e4858;">Open customer</a> · <a href="${escapeHtml(reminderLink)}" style="color:#0e4858;">Open reminder</a></p>`,
+    }),
   };
 }
 
@@ -196,18 +201,22 @@ function buildNoteAssignedEmail({ assignee, item }) {
   return {
     toAddress: String(assignee.email || "").trim(),
     subject: `Action needed: ${item.typeName || "Customer note"} · ${item.customerNumber || "customer"}`,
-    content: `<!DOCTYPE html><html><body style="font-family:Arial,sans-serif;color:#1a1a1a;line-height:1.5;max-width:600px">
-<p>Hello ${escapeHtml(assignee.name || "there")},</p>
+    content: wrapEmailDocument({
+      eyebrow: "SUL Bix",
+      title: "Action needed",
+      tone: "brand",
+      preheader: "You were tagged on a customer note.",
+      bodyHtml: `<p>Hello ${escapeHtml(assignee.name || "there")},</p>
 <p>You were tagged on a customer note. It stays on your reminders until you mark it done.${due}</p>
-<p style="margin:16px 0 4px;font-weight:600">${escapeHtml(customerLabel || item.title)}</p>
-${place ? `<p style="margin:0;color:#555">${escapeHtml(place)}</p>` : ""}
-<p style="margin:12px 0 4px;font-weight:600">What to do</p>
-${steps ? `<ol style="margin:0 0 12px;padding-left:18px">${steps}</ol>` : `<p>${escapeHtml(item.typeName || "Follow up on the note")}</p>`}
-<p style="margin:12px 0 4px;font-weight:600">The note</p>
-<div style="margin:0 0 12px;padding:12px 14px;border-left:3px solid #2563eb;background:#f8fafc">${note}</div>
-<p style="color:#555">This is internal. The customer is not copied on this email.</p>
-<p><a href="${escapeHtml(reminderLink)}">Open reminder</a> · <a href="${escapeHtml(customerLink)}">Open customer</a></p>
-</body></html>`,
+<p style="margin:16px 0 4px;font-weight:700;color:#0e4858;">${escapeHtml(customerLabel || item.title)}</p>
+${place ? `<p style="margin:0 0 12px;color:#5c6b73;">${escapeHtml(place)}</p>` : ""}
+<p style="margin:12px 0 4px;font-weight:700;">What to do</p>
+${steps ? `<ol style="margin:0 0 12px;padding-left:18px;">${steps}</ol>` : `<p>${escapeHtml(item.typeName || "Follow up on the note")}</p>`}
+<p style="margin:12px 0 4px;font-weight:700;">The note</p>
+<p style="margin:0 0 12px;padding:12px 14px;border-left:3px solid #0e4858;background:#f4f7f8;">${note}</p>
+<p style="color:#5c6b73;">This is internal. The customer is not copied on this email.</p>
+<p><a href="${escapeHtml(reminderLink)}" style="color:#0e4858;">Open reminder</a> · <a href="${escapeHtml(customerLink)}" style="color:#0e4858;">Open customer</a></p>`,
+    }),
   };
 }
 

@@ -69,9 +69,31 @@ function apiProxy(extra: ProxyOptions = {}): ProxyOptions {
   };
 }
 
+/**
+ * vite-plugin-pwa only exposes `virtual:pwa-register` during `vite build`
+ * when devOptions.enabled is false. The update banner imports it anyway, and
+ * Vite 8 still resolves that import in dev, which blanks the app.
+ */
+function pwaRegisterDevStub() {
+  const resolved = "\0virtual:pwa-register-dev-stub";
+  return {
+    name: "pwa-register-dev-stub",
+    apply: "serve" as const,
+    enforce: "pre" as const,
+    resolveId(id: string) {
+      if (id.split("?")[0] === "virtual:pwa-register") return resolved;
+    },
+    load(id: string) {
+      if (id !== resolved) return;
+      return "export function registerSW(){return function update(){return Promise.resolve()}}";
+    },
+  };
+}
+
 export default defineConfig({
   base: "/admin/",
   plugins: [
+    pwaRegisterDevStub(),
     react(),
     VitePWA({
       registerType: "prompt",
@@ -147,6 +169,8 @@ export default defineConfig({
       }),
       "/leads": apiProxy(),
       "/signup": apiProxy(),
+      "/email-images": apiProxy(),
+      "/media": apiProxy(),
     },
   },
   resolve: {

@@ -68,6 +68,7 @@ app.use(
 
     const isPublicLead =
       reqPath.startsWith("/api/public/leads") ||
+      reqPath.startsWith("/api/public/pay") ||
       reqPath === "/api/public/whatsapp/status";
 
     if (isPublicLead) {
@@ -111,18 +112,41 @@ app.use(
   })
 );
 
-app.use(
-  express.json({
-    limit: "12mb",
-    type: ["application/json", "text/plain"],
-    verify: (req, _res, buf) => {
-      const path = req.originalUrl?.split("?")[0] || "";
-      if (path === "/api/public/whatsapp/webhook") {
-        req.rawBody = buf;
-      }
-    },
-  })
-);
+const AUTH_BODY_MAX = 8 * 1024;
+
+app.use((req, res, next) => {
+  const path = (req.originalUrl || req.url || "").split("?")[0];
+  if (!path.startsWith("/api/auth/")) return next();
+  const len = Number(req.headers["content-length"]);
+  if (Number.isFinite(len) && len > AUTH_BODY_MAX) {
+    res.status(413).json({ error: "Request too large" });
+    res.on("finish", () => req.destroy());
+    return;
+  }
+  return next();
+});
+
+const authJson = express.json({
+  limit: "8kb",
+  type: ["application/json"],
+});
+
+const appJson = express.json({
+  limit: "12mb",
+  type: ["application/json", "text/plain"],
+  verify: (req, _res, buf) => {
+    const path = req.originalUrl?.split("?")[0] || "";
+    if (path === "/api/public/whatsapp/webhook") {
+      req.rawBody = buf;
+    }
+  },
+});
+
+app.use((req, res, next) => {
+  const path = (req.originalUrl || req.url || "").split("?")[0];
+  if (path.startsWith("/api/auth/")) return authJson(req, res, next);
+  return appJson(req, res, next);
+});
 app.use(express.urlencoded({ extended: true }));
 app.use(cookieParser());
 app.use(originGuard);
@@ -186,6 +210,17 @@ app.use(
   })
 );
 
+const publicMediaDir = path.join(__dirname, "public", "media");
+app.use(
+  "/media",
+  express.static(publicMediaDir, {
+    index: false,
+    maxAge: "365d",
+    immutable: true,
+    fallthrough: false,
+  })
+);
+
 const publicSignupDir = path.join(__dirname, "public", "signup");
 app.use(
   "/signup",
@@ -193,6 +228,9 @@ app.use(
     index: "index.html",
   })
 );
+
+const { sendPayPage } = require("./api/controllers/invoiceStkPay.controller");
+app.get("/pay/mpesa/:token", sendPayPage);
 
 const adminDist = path.join(__dirname, "admin", "dist");
 const adminIndex = path.join(adminDist, "index.html");

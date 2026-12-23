@@ -9,7 +9,7 @@ import {
   Spinner,
   Text,
 } from "@chakra-ui/react";
-import { FiArrowLeft, FiPlus, FiSend, FiTrash2, FiUsers } from "react-icons/fi";
+import { FiArrowLeft, FiEye, FiPlus, FiSend, FiTrash2, FiUsers } from "react-icons/fi";
 import { DeferredSearchInput } from "../ui/DeferredSearchInput";
 import { useMobileViewport } from "../../hooks/useMobileViewport";
 import {
@@ -34,6 +34,7 @@ import {
 import { PlaceholderInput } from "../ui/PlaceholderInput";
 import { CcEmailInput } from "./CcEmailInput";
 import { LockedEmailFooter } from "./LockedEmailFooter";
+import { EmailPreviewDialog } from "./EmailPreviewDialog";
 import { stripEmailFooter } from "../../lib/emailFooter";
 import {
   REUSABLE_EMAIL_PLACEHOLDER_OPTIONS,
@@ -138,6 +139,10 @@ export function EmailTemplatesPanel({ active = true }: EmailTemplatesPanelProps)
   const [lifecycleKey, setLifecycleKey] = useState<string | null>(null);
   const [savingLifecycle, setSavingLifecycle] = useState(false);
   const [sendingTest, setSendingTest] = useState(false);
+  const [previewing, setPreviewing] = useState(false);
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [previewSubject, setPreviewSubject] = useState("");
+  const [previewHtml, setPreviewHtml] = useState("");
   const [suggestedCc, setSuggestedCc] = useState<string[]>([]);
 
   const selectedTemplate =
@@ -311,6 +316,31 @@ export function EmailTemplatesPanel({ active = true }: EmailTemplatesPanelProps)
     !isRichTextEmpty(lifecycleDraft?.bodyHtml || "") &&
     !lifecycleSubjectError &&
     !lifecycleMessageError;
+
+  async function previewLayout(kind: "reusable" | "lifecycle") {
+    const subject = kind === "lifecycle" ? lifecycleDraft?.subject : draft.subject;
+    const bodyHtml = kind === "lifecycle" ? lifecycleDraft?.bodyHtml : draft.bodyHtml;
+    if (!subject?.trim() || isRichTextEmpty(bodyHtml || "")) return;
+    setPreviewing(true);
+    try {
+      const preview = await api.previewEmailTemplate({
+        kind,
+        templateKey: kind === "lifecycle" ? lifecycleKey || undefined : undefined,
+        subject: subject.trim(),
+        bodyHtml: sanitizeEmailHtml(bodyHtml || ""),
+      });
+      setPreviewSubject(preview.subject);
+      setPreviewHtml(preview.html);
+      setPreviewOpen(true);
+    } catch (e) {
+      toaster.create({
+        type: "error",
+        title: e instanceof Error ? e.message : "Failed to preview email",
+      });
+    } finally {
+      setPreviewing(false);
+    }
+  }
 
   async function sendLayoutTest(kind: "reusable" | "lifecycle") {
     const subject = kind === "lifecycle" ? lifecycleDraft?.subject : draft.subject;
@@ -729,18 +759,32 @@ export function EmailTemplatesPanel({ active = true }: EmailTemplatesPanelProps)
                       </Text>
                     ) : null}
                   </Flex>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    colorPalette="brand"
-                    loading={sendingTest}
-                    disabled={!canSaveLifecycle}
-                    title="Send this layout to it@sulsolutions.biz and digitalmarketing@sulsolutions.biz"
-                    onClick={() => void sendLayoutTest("lifecycle")}
-                  >
-                    <FiSend />
-                    Send test
-                  </Button>
+                  <Flex gap={2}>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      colorPalette="brand"
+                      loading={previewing}
+                      disabled={!canSaveLifecycle}
+                      title="Preview this email with sample customer details"
+                      onClick={() => void previewLayout("lifecycle")}
+                    >
+                      <FiEye />
+                      Preview
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      colorPalette="brand"
+                      loading={sendingTest}
+                      disabled={!canSaveLifecycle}
+                      title="Send this layout to it@sulsolutions.biz and digitalmarketing@sulsolutions.biz"
+                      onClick={() => void sendLayoutTest("lifecycle")}
+                    >
+                      <FiSend />
+                      Send test
+                    </Button>
+                  </Flex>
                 </Flex>
               ) : (
                 <Text px={3} py={2.5} fontSize="xs" color="fg.muted">
@@ -918,6 +962,18 @@ export function EmailTemplatesPanel({ active = true }: EmailTemplatesPanelProps)
                       size="sm"
                       variant="outline"
                       colorPalette="brand"
+                      loading={previewing}
+                      disabled={!canOpenSend}
+                      title="Preview this email with sample customer details"
+                      onClick={() => void previewLayout("reusable")}
+                    >
+                      <FiEye />
+                      Preview
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      colorPalette="brand"
                       loading={sendingTest}
                       disabled={!canOpenSend}
                       title="Send this layout to it@sulsolutions.biz and digitalmarketing@sulsolutions.biz"
@@ -956,6 +1012,12 @@ export function EmailTemplatesPanel({ active = true }: EmailTemplatesPanelProps)
         templateName={selectedTemplate?.name || draft.name || "Untitled template"}
         subject={draft.subject}
         bodyHtml={draft.bodyHtml}
+      />
+      <EmailPreviewDialog
+        open={previewOpen && active}
+        subject={previewSubject}
+        html={previewHtml}
+        onClose={() => setPreviewOpen(false)}
       />
     </Flex>
   );

@@ -12,6 +12,7 @@ const ALLOWED_ORIGINS = [
 
 const PUBLIC_MUTATION_PREFIXES = [
   "/api/public/leads",
+  "/api/public/pay",
   "/api/public/zoho/webhook",
   "/api/public/whatsapp/webhook",
   "/api/ussd",

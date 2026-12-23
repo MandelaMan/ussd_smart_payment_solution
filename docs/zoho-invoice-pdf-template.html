@@ -1,0 +1,118 @@
+<div style="padding: 4px 0.2in 0;">
+    <div style="display: table; width: 100%;">
+        <div style="float: left; width: 58%;"><span class="font" style="font-family:Open Sans"><img border="0" width="180px"
+                    src="https://i.postimg.cc/yN7qJT5V/SUL-Apartonet-logo.png"></span>
+            <div style=""><b style="font-family: &quot;Open Sans&quot;; font-size: 13px;">%CompanyName%</b> <br><span class="font"
+                    style="font-family:Open Sans"><span class="size" style="font-size:12px">Ground Floor, Azalea Square, Parkwest Center, General Mathenge Drive, Westlands, Nairobi, Kenya<br>accounts@sulsolutions.biz · PIN: P052433531U</span></span></div>
+        </div>
+        <div style="font-family: &quot;Open Sans&quot;; float: right; width: 38%; text-align: right;"><span class="size"
+                style="font-size:22px">${invoice.cf_invoice_type} Invoice</span> <br><span class="size" style="font-size:13px"><b>#:
+                    %InvoiceNumber%</b></span></div>
+    </div>
+    <table style="font-family: &quot;Open Sans&quot;; width: 100%; margin-top: 12px; table-layout: fixed; border-collapse: collapse;">
+        <tbody>
+            <tr>
+                <td style="width: 55%; vertical-align: bottom">
+                    <div style="font-size: 13px"><label style="font-size: 10px; color: #817d7d">Bill
+                            To</label><br>%CustomerName%<br><span>%CustomerBAddress%,&nbsp;</span>%CustomerBAddress%<br><span>%CustomerBCity%,
+                            %CustomerBCountry%</span></div>
+                </td>
+                <td align="right" style="vertical-align: bottom">
+                    <table width="280px" style="table-layout: fixed; word-wrap: break-word; border-collapse: collapse;">
+                        <tbody style="font-size: 13px">
+                            <tr align="right">
+                                <td style="color: #817d7d">DATE :<br></td>
+                                <td>%InvoiceDate%<br></td>
+                            </tr>
+                            <tr align="right">
+                                <td style="color: #817d7d">DUE DATE :<br></td>
+                                <td>%DueDate%<br></td>
+                            </tr>
+                            <tr align="right">
+                                <td style="color: #817d7d">SUBS MONTH :<br></td>
+                                <td>Monthly<br></td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </td>
+            </tr>
+        </tbody>
+    </table>
+    <table cellspacing="0" style="font-family: &quot;Open Sans&quot;; width: 100%; margin-top: 12px; table-layout: fixed;">
+        <thead>
+            <tr style="background-color: #49759c; font-size: 13px; color: white">
+                <td style="padding: 7px; width: 45%">ACTIVITY<br></td>
+                <td align="right" style="padding: 7px; width: 10%">QTY<br></td>
+                <td align="right" style="padding: 7px; width: 15%">RATE<br></td>
+                <td align="right" style="padding: 7px; width: 10%">TAX<br></td>
+                <td align="right" style="padding: 7px; width: 20%">LINE AMOUNT<br></td>
+            </tr>
+        </thead>
+        <tbody id="lineitem">
+            <tr valign="top" style="font-size: 13px">
+                <td style="padding: 5px; width: 45%">%ItemName% <br> <span class="size" style="font-size:11px">%ItemDescription%</span></td>
+                <td align="right" style="padding: 5px; width: 10%">%ItemQty%<br></td>
+                <td align="right" style="padding: 5px; width: 15%">%ItemRate%<br></td>
+                <td align="right" style="padding: 5px; width: 10%">TAX<br></td>
+                <td align="right" style="padding: 5px; width: 20%">%ItemAmount%<br></td>
+            </tr>
+        </tbody>
+        <tbody id="headerItem">
+            <tr>
+                <td colspan="5" style="font-size: 12px; background-color: #eee; padding: 7px" valign="top"><b>%ItemHeaderName%</b><br></td>
+            </tr>
+        </tbody>
+    </table>
+    <div style="font-family: &quot;Open Sans&quot;; width: 100%; margin-top: 8px;">
+        <div style="width: 50%; float: right">
+            <table width="100%" style="font-size: 13px">
+                <tbody>
+                    <tr valign="middle" align="right">
+                        <td style="padding-right: 15px">SUBTOTAL<br></td>
+                        <td>%InvoiceSubTotal%<br></td>
+                    </tr>
+                </tbody>
+                <tbody id="taxItems">
+                    <tr valign="middle" align="right">
+                        <td style="padding-right: 15px">%TaxName% <br></td>
+                        <td>%TaxValue%<br></td>
+                    </tr>
+                </tbody>
+                <tbody>
+                    <tr valign="middle" align="right">
+                        <td style="padding-right: 15px"><b>TOTAL</b><br></td>
+                        <td><b>%InvoiceTotal%</b><br></td>
+                    </tr>
+                </tbody>
+            </table>
+        </div>
+    </div>
+    <div style="font-family: &quot;Open Sans&quot;; clear: both; margin-top: 12px; width: 100%;"><b style="font-size: 13px">Payment Option 1: Online
+            Payment (Click on the image to open link)</b> <br> <a href="%PaymentLink%"><img width="160px"
+                src="https://i.ibb.co/SwGgRM1/payment.png"></a><br><i style=""><span class="size" style="font-size:12px"><b><u>Note:</u></b> When
+                paying with <b>MPESA</b>, click on either <b>Credit or Debit</b> and the option will be available on the <b>next
+                    screen.</b></span></i>
+        <table style="width: 100%; margin-top: 8px; border-collapse: collapse; table-layout: fixed;">
+            <tbody>
+                <tr>
+                    <td style="width: 50%; vertical-align: top; padding-right: 12px;">
+                        <b><span class="size" style="font-size:12px">Payment Option 2: Lipa na MPESA - From your phone</span></b><br>
+                        <span class="size" style="font-size:12px"><b>1. </b>Open sim toolkit or MPESA App<br><b>2. </b>Select <b>Lipa na M-PESA</b><br><b>3. </b>Select <b>Pay Bill</b><br><b>4. </b>Enter <b>Business No:</b> 4185091<br><b>5. </b>Enter <b>Account No:&nbsp;</b></span><span class="size" style="font-size:12px">%ContactCompanyName%</span><span class="size" style="font-size:12px"><br><b>6. </b>Enter <b>Amount (without commas):&nbsp;</b></span><span class="size" style="font-size: 12px;">%InvoiceTotal%</span><span class="size" style="font-size:12px"><br>then enter PIN and complete Transaction</span>
+                    </td>
+                    <td style="width: 50%; vertical-align: top; padding-left: 12px;">
+                        <b style="font-size: 12px">Payment Option 3: M-Pesa prompt on your phone</b><br>
+                        <span class="size" style="font-size:12px"><b>1. </b><a href="${invoice.cf_m_pesa_pay_link}">Click to initiate Mpesa prompt</a><br>
+                            <b>2. </b>The M-Pesa prompt is sent to the phone number on your account for <b>%InvoiceTotal%</b>.<br>
+                            <b>3. </b>Enter your M-Pesa PIN to complete payment.</span>
+                    </td>
+                </tr>
+            </tbody>
+        </table>
+    </div>
+</div>
+<style type="text/css" media="all">
+    #lineItem tr {
+        page-break-inside: avoid;
+        page-break-after: auto
+    }
+</style>

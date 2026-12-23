@@ -18,6 +18,7 @@ const {
 const { logActivity } = require("../services/activityLogStore");
 const { emitAdminUpdate } = require("../lib/adminEvents");
 const { ensureEmailFooter, stripEmailFooter } = require("../utils/emailFooter");
+const { wrapEmailDocument } = require("../utils/emailLayout");
 
 const MAX_ATTACHMENTS = 5;
 const MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024;
@@ -258,7 +259,11 @@ async function deliverCustomerEmail({
   const result = await sendZohoMail({
     toAddress,
     subject,
-    content: html,
+    content: wrapEmailDocument({
+      bodyHtml: html,
+      eyebrow: "Starlynx",
+      preheader: "",
+    }),
     ccAddress: ccAddress || undefined,
     attachments,
   });
@@ -420,6 +425,27 @@ async function updateEmailTemplate(req, res, next) {
     if (err.statusCode === 400 || err.message?.includes("required")) {
       return res.status(err.statusCode || 400).json({ error: err.message });
     }
+    next(err);
+  }
+}
+
+async function previewEmailTemplate(req, res, next) {
+  try {
+    const preview = emailTemplateTest.previewEmailTemplateTest({
+      kind: req.body?.kind,
+      templateKey: req.body?.templateKey,
+      subject: req.body?.subject,
+      bodyHtml: req.body?.bodyHtml ?? req.body?.body,
+    });
+    res.json({
+      ok: true,
+      subject: preview.subject,
+      html: preview.html,
+      to: preview.to,
+      cc: preview.cc,
+    });
+  } catch (err) {
+    if (err.statusCode) return res.status(err.statusCode).json({ error: err.message });
     next(err);
   }
 }
@@ -696,24 +722,60 @@ async function updateCustomerEmailSettings(req, res, next) {
 
 async function uploadEmailImage(req, res, next) {
   try {
-    const fs = require("fs");
-    const path = require("path");
-    const crypto = require("crypto");
-    const { decodeEmailImagePayload } = require("../utils/emailImageFile");
-    const image = decodeEmailImagePayload(req.body?.contentBase64);
-    const dir = path.join(__dirname, "../../public/email-images");
-    await fs.promises.mkdir(dir, { recursive: true });
-    const name = `${crypto.randomBytes(16).toString("hex")}.${image.ext}`;
-    await fs.promises.writeFile(path.join(dir, name), image.buffer);
-    const forwarded = String(req.headers["x-forwarded-proto"] || "")
-      .split(",")[0]
-      .trim();
-    const proto = forwarded || req.protocol || "https";
-    const host = String(req.headers["x-forwarded-host"] || req.get("host") || "").split(",")[0].trim();
+    const mediaStore = require("../services/mediaStore");
+    const item = await mediaStore.saveMedia({
+      contentBase64: req.body?.contentBase64,
+      fileName: req.body?.fileName || "image",
+      uploadedBy: req.user?.id || null,
+    });
+    if (item.kind !== "image") {
+      return res.status(400).json({ error: "Use a PNG, JPEG, GIF, or WebP image" });
+    }
     return res.json({
       ok: true,
-      url: `${proto}://${host}/email-images/${name}`,
+      url: item.url,
+      path: item.path,
+      previewUrl: item.previewUrl,
+      item,
     });
+  } catch (err) {
+    if (err.status) return res.status(err.status).json({ error: err.message });
+    return next(err);
+  }
+}
+
+async function listMedia(req, res, next) {
+  try {
+    const mediaStore = require("../services/mediaStore");
+    const items = await mediaStore.listMedia({ kind: req.query.kind });
+    return res.json({ ok: true, items });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+async function uploadMedia(req, res, next) {
+  try {
+    const mediaStore = require("../services/mediaStore");
+    const item = await mediaStore.saveMedia({
+      contentBase64: req.body?.contentBase64,
+      fileName: req.body?.fileName,
+      uploadedBy: req.user?.id || null,
+    });
+    emitAdminUpdate("communication", { action: "media_uploaded", mediaId: item.id });
+    return res.status(201).json({ ok: true, item });
+  } catch (err) {
+    if (err.status) return res.status(err.status).json({ error: err.message });
+    return next(err);
+  }
+}
+
+async function deleteMedia(req, res, next) {
+  try {
+    const mediaStore = require("../services/mediaStore");
+    await mediaStore.deleteMedia(req.params.id);
+    emitAdminUpdate("communication", { action: "media_deleted", mediaId: req.params.id });
+    return res.json({ ok: true });
   } catch (err) {
     if (err.status) return res.status(err.status).json({ error: err.message });
     return next(err);
@@ -762,6 +824,7 @@ module.exports = {
   listEmailTemplates,
   createEmailTemplate,
   updateEmailTemplate,
+  previewEmailTemplate,
   sendEmailTemplateTest,
   deleteEmailTemplate,
   listEmailRecipients,
@@ -771,4 +834,7 @@ module.exports = {
   updateCustomerEmailSettings,
   updateCommunicationWhatsAppSettings,
   uploadEmailImage,
+  listMedia,
+  uploadMedia,
+  deleteMedia,
 };

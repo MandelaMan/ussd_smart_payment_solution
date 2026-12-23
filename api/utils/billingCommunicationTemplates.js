@@ -5,6 +5,7 @@
 
 const { plainIssueText } = require("./productNameDisplay");
 const { EMAIL_FOOTER_HTML } = require("./emailFooter");
+const { wrapEmailDocument, emailFacts, escapeHtml } = require("./emailLayout");
 
 function roundMoney(value) {
   const n = Number(value);
@@ -18,13 +19,17 @@ function formatKes(amount) {
 
 function greeting(customerName, customerNumber) {
   const name = String(customerName || customerNumber || "Customer").trim();
-  return name.split(" ")[0] || name;
+  return escapeHtml(name.split(" ")[0] || name);
 }
 
-function wrapHtml(bodyHtml) {
-  return `<!DOCTYPE html><html><body style="font-family:Arial,sans-serif;color:#1a1a1a;line-height:1.5;max-width:600px">
-${bodyHtml}
-</body></html>`;
+function wrapHtml(bodyHtml, { title, tone, preheader } = {}) {
+  return wrapEmailDocument({
+    bodyHtml,
+    eyebrow: "Starlynx",
+    title,
+    tone,
+    preheader,
+  });
 }
 
 const TEMPLATE_DEFS = {
@@ -35,12 +40,22 @@ const TEMPLATE_DEFS = {
     build: (ctx) => {
       const g = greeting(ctx.customerName, ctx.customerNumber);
       const outstanding = formatKes(ctx.outstandingBalance);
-      return wrapHtml(`
+      return wrapHtml(
+        `
 <p>Dear ${g},</p>
-<p>Our records show an outstanding balance of <strong>${outstanding}</strong> on your Starlynx account <strong>${ctx.customerNumber}</strong>.</p>
-<p>Please settle via M-Pesa Paybill using your account number as the payment reference to avoid service interruption.</p>
-<p>If you have already paid, kindly disregard this message — we will reconcile shortly.</p>
-${EMAIL_FOOTER_HTML}`);
+<p>Our records show an outstanding balance on your Starlynx account. Pay with M-Pesa Paybill and use your account number as the reference.</p>
+${emailFacts([
+  ["Account", escapeHtml(ctx.customerNumber)],
+  ["Outstanding", outstanding],
+])}
+<p>If you have already paid, you can ignore this note. We will reconcile it shortly.</p>
+${EMAIL_FOOTER_HTML}`,
+        {
+          title: "Payment overdue",
+          tone: "danger",
+          preheader: `Outstanding balance on ${ctx.customerNumber}`,
+        }
+      );
     },
   },
   partial_payment: {
@@ -49,11 +64,21 @@ ${EMAIL_FOOTER_HTML}`);
     subject: (ctx) => `Remaining balance — ${ctx.customerNumber}`,
     build: (ctx) => {
       const g = greeting(ctx.customerName, ctx.customerNumber);
-      return wrapHtml(`
+      return wrapHtml(
+        `
 <p>Dear ${g},</p>
-<p>We received a partial payment on account <strong>${ctx.customerNumber}</strong>. The remaining balance is <strong>${formatKes(ctx.outstandingBalance)}</strong>.</p>
-<p>Please complete payment via M-Pesa Paybill to keep your service active.</p>
-${EMAIL_FOOTER_HTML}`);
+<p>We received a partial payment. Please pay the rest with M-Pesa Paybill so the service stays active.</p>
+${emailFacts([
+  ["Account", escapeHtml(ctx.customerNumber)],
+  ["Remaining balance", formatKes(ctx.outstandingBalance)],
+])}
+${EMAIL_FOOTER_HTML}`,
+        {
+          title: "Balance remaining",
+          tone: "warning",
+          preheader: `Remaining balance on ${ctx.customerNumber}`,
+        }
+      );
     },
   },
   missing_invoice: {
@@ -62,12 +87,23 @@ ${EMAIL_FOOTER_HTML}`);
     subject: (ctx) => `Billing update — ${ctx.customerNumber}`,
     build: (ctx) => {
       const g = greeting(ctx.customerName, ctx.customerNumber);
-      return wrapHtml(`
+      return wrapHtml(
+        `
 <p>Dear ${g},</p>
-<p>We are preparing your invoice for the current billing period on account <strong>${ctx.customerNumber}</strong>.</p>
-<p>Your package: ${ctx.productName || "Internet service"} (${ctx.billingFrequency || "monthly"} billing).</p>
-<p>You will receive your invoice shortly. Expected amount: <strong>${formatKes(ctx.expectedAmount)}</strong>.</p>
-${EMAIL_FOOTER_HTML}`);
+<p>We are preparing your invoice for the current billing period. You will receive it shortly.</p>
+${emailFacts([
+  ["Account", escapeHtml(ctx.customerNumber)],
+  ["Package", escapeHtml(ctx.productName || "Internet service")],
+  ["Billing", escapeHtml(ctx.billingFrequency || "monthly")],
+  ["Expected amount", formatKes(ctx.expectedAmount)],
+])}
+${EMAIL_FOOTER_HTML}`,
+        {
+          title: "Billing update",
+          tone: "brand",
+          preheader: `Invoice coming for ${ctx.customerNumber}`,
+        }
+      );
     },
   },
   skipped_payment: {
@@ -76,14 +112,22 @@ ${EMAIL_FOOTER_HTML}`);
     subject: (ctx) => `Missed monthly payment — ${ctx.customerNumber}`,
     build: (ctx) => {
       const g = greeting(ctx.customerName, ctx.customerNumber);
-      const outstanding = formatKes(ctx.outstandingBalance);
-      return wrapHtml(`
+      return wrapHtml(
+        `
 <p>Dear ${g},</p>
-<p>Our records show that a monthly invoice on account <strong>${ctx.customerNumber}</strong> was not paid after earlier payments were received.</p>
-<p>Outstanding balance: <strong>${outstanding}</strong>.</p>
-<p>Please settle via M-Pesa Paybill using your account number as the payment reference to avoid service interruption.</p>
-<p>If you have already paid, kindly disregard this message — we will reconcile shortly.</p>
-${EMAIL_FOOTER_HTML}`);
+<p>A monthly invoice was not paid after earlier payments were received. Pay with M-Pesa Paybill and use your account number as the reference.</p>
+${emailFacts([
+  ["Account", escapeHtml(ctx.customerNumber)],
+  ["Outstanding", formatKes(ctx.outstandingBalance)],
+])}
+<p>If you have already paid, you can ignore this note. We will reconcile it shortly.</p>
+${EMAIL_FOOTER_HTML}`,
+        {
+          title: "Missed payment",
+          tone: "danger",
+          preheader: `Missed monthly payment on ${ctx.customerNumber}`,
+        }
+      );
     },
   },
   recurring_invoice: {
@@ -92,11 +136,18 @@ ${EMAIL_FOOTER_HTML}`);
     subject: (ctx) => `Recurring billing — ${ctx.customerNumber}`,
     build: (ctx) => {
       const g = greeting(ctx.customerName, ctx.customerNumber);
-      return wrapHtml(`
+      return wrapHtml(
+        `
 <p>Dear ${g},</p>
-<p>Your recurring billing profile on Starlynx account <strong>${ctx.customerNumber}</strong> requires attention — automatic invoicing may have stopped.</p>
-<p>Our team is reviewing your account to restore regular billing.</p>
-${EMAIL_FOOTER_HTML}`);
+<p>Automatic invoicing on your account may have stopped. Our team is reviewing it so regular billing can resume.</p>
+${emailFacts([["Account", escapeHtml(ctx.customerNumber)]])}
+${EMAIL_FOOTER_HTML}`,
+        {
+          title: "Recurring billing",
+          tone: "warning",
+          preheader: `Recurring billing needs a look on ${ctx.customerNumber}`,
+        }
+      );
     },
   },
   disconnected_billing: {
@@ -105,12 +156,21 @@ ${EMAIL_FOOTER_HTML}`);
     subject: (ctx) => `Service suspended — ${ctx.customerNumber}`,
     build: (ctx) => {
       const g = greeting(ctx.customerName, ctx.customerNumber);
-      return wrapHtml(`
+      return wrapHtml(
+        `
 <p>Dear ${g},</p>
-<p>Your internet service on account <strong>${ctx.customerNumber}</strong> is currently suspended.</p>
-<p>We are resolving a billing gap on your account. Once your invoice is issued and payment is confirmed, service will be restored.</p>
-<p>Expected package amount: <strong>${formatKes(ctx.expectedAmount)}</strong>.</p>
-${EMAIL_FOOTER_HTML}`);
+<p>Your internet service is currently suspended while we resolve a billing gap. Service returns once the invoice is issued and payment is confirmed.</p>
+${emailFacts([
+  ["Account", escapeHtml(ctx.customerNumber)],
+  ["Expected amount", formatKes(ctx.expectedAmount)],
+])}
+${EMAIL_FOOTER_HTML}`,
+        {
+          title: "Service suspended",
+          tone: "danger",
+          preheader: `Service is suspended on ${ctx.customerNumber}`,
+        }
+      );
     },
   },
   reconnection: {
@@ -119,11 +179,19 @@ ${EMAIL_FOOTER_HTML}`);
     subject: (ctx) => `Payment received — reconnecting ${ctx.customerNumber}`,
     build: (ctx) => {
       const g = greeting(ctx.customerName, ctx.customerNumber);
-      return wrapHtml(`
+      return wrapHtml(
+        `
 <p>Dear ${g},</p>
-<p>We confirm payment on account <strong>${ctx.customerNumber}</strong>. Your service reconnection is being processed.</p>
-<p>Service should be active shortly. If you remain offline after 30 minutes, please contact support.</p>
-${EMAIL_FOOTER_HTML}`);
+<p>We confirm your payment. Reconnection is being processed and service should be active shortly.</p>
+${emailFacts([["Account", escapeHtml(ctx.customerNumber)]])}
+<p>If you are still offline after 30 minutes, email wecare@sulsolutions.biz.</p>
+${EMAIL_FOOTER_HTML}`,
+        {
+          title: "Reconnecting your service",
+          tone: "success",
+          preheader: `Payment received for ${ctx.customerNumber}`,
+        }
+      );
     },
   },
   payment_required: {
@@ -132,11 +200,21 @@ ${EMAIL_FOOTER_HTML}`);
     subject: (ctx) => `Payment required — ${ctx.customerNumber}`,
     build: (ctx) => {
       const g = greeting(ctx.customerName, ctx.customerNumber);
-      return wrapHtml(`
+      return wrapHtml(
+        `
 <p>Dear ${g},</p>
-<p>Your Starlynx account <strong>${ctx.customerNumber}</strong> has active service but no matching payment on record.</p>
-<p>Outstanding: <strong>${formatKes(ctx.outstandingBalance)}</strong>. Please pay via M-Pesa Paybill to avoid disconnection.</p>
-${EMAIL_FOOTER_HTML}`);
+<p>Your service is active, and we do not have a matching payment on record. Pay with M-Pesa Paybill to avoid disconnection.</p>
+${emailFacts([
+  ["Account", escapeHtml(ctx.customerNumber)],
+  ["Outstanding", formatKes(ctx.outstandingBalance)],
+])}
+${EMAIL_FOOTER_HTML}`,
+        {
+          title: "Payment required",
+          tone: "warning",
+          preheader: `Payment required on ${ctx.customerNumber}`,
+        }
+      );
     },
   },
   payment_allocation: {
@@ -145,11 +223,19 @@ ${EMAIL_FOOTER_HTML}`);
     subject: (ctx) => `Payment received — ${ctx.customerNumber}`,
     build: (ctx) => {
       const g = greeting(ctx.customerName, ctx.customerNumber);
-      return wrapHtml(`
+      return wrapHtml(
+        `
 <p>Dear ${g},</p>
-<p>We received your M-Pesa payment on account <strong>${ctx.customerNumber}</strong> and it is being applied to your invoice.</p>
-<p>Your service will remain active while we complete allocation. No action is needed unless we contact you.</p>
-${EMAIL_FOOTER_HTML}`);
+<p>We received your M-Pesa payment and it is being applied to your invoice. Service stays active while that finishes.</p>
+${emailFacts([["Account", escapeHtml(ctx.customerNumber)]])}
+<p>No action is needed unless we contact you.</p>
+${EMAIL_FOOTER_HTML}`,
+        {
+          title: "Payment received",
+          tone: "success",
+          preheader: `Payment received on ${ctx.customerNumber}`,
+        }
+      );
     },
   },
   billing_frequency: {
@@ -158,11 +244,21 @@ ${EMAIL_FOOTER_HTML}`);
     subject: (ctx) => `Billing frequency — ${ctx.customerNumber}`,
     build: (ctx) => {
       const g = greeting(ctx.customerName, ctx.customerNumber);
-      return wrapHtml(`
+      return wrapHtml(
+        `
 <p>Dear ${g},</p>
-<p>We noticed a mismatch between your payment and billing frequency on account <strong>${ctx.customerNumber}</strong>.</p>
-<p>Please contact us to confirm your preferred billing cycle (${ctx.billingFrequency || "monthly"}).</p>
-${EMAIL_FOOTER_HTML}`);
+<p>Your payment and billing frequency do not match. Contact us to confirm the cycle you want.</p>
+${emailFacts([
+  ["Account", escapeHtml(ctx.customerNumber)],
+  ["Billing cycle", escapeHtml(ctx.billingFrequency || "monthly")],
+])}
+${EMAIL_FOOTER_HTML}`,
+        {
+          title: "Billing frequency",
+          tone: "brand",
+          preheader: `Confirm the billing cycle for ${ctx.customerNumber}`,
+        }
+      );
     },
   },
   billing_setup: {
@@ -171,11 +267,18 @@ ${EMAIL_FOOTER_HTML}`);
     subject: (ctx) => `Account setup — ${ctx.customerNumber}`,
     build: (ctx) => {
       const g = greeting(ctx.customerName, ctx.customerNumber);
-      return wrapHtml(`
+      return wrapHtml(
+        `
 <p>Dear ${g},</p>
-<p>We are completing billing setup for your Starlynx account <strong>${ctx.customerNumber}</strong>.</p>
-<p>Your service is registered with us; invoicing will be activated shortly. No payment is required until you receive your first invoice.</p>
-${EMAIL_FOOTER_HTML}`);
+<p>We are finishing billing setup. Invoicing starts shortly. No payment is due until you receive the first invoice.</p>
+${emailFacts([["Account", escapeHtml(ctx.customerNumber)]])}
+${EMAIL_FOOTER_HTML}`,
+        {
+          title: "Account setup",
+          tone: "brand",
+          preheader: `Billing setup for ${ctx.customerNumber}`,
+        }
+      );
     },
   },
   general_billing: {
@@ -184,12 +287,19 @@ ${EMAIL_FOOTER_HTML}`);
     subject: (ctx) => `Billing review — ${ctx.customerNumber}`,
     build: (ctx) => {
       const g = greeting(ctx.customerName, ctx.customerNumber);
-      const issue = ctx.issueBasis || "a billing discrepancy";
-      return wrapHtml(`
+      const issue = escapeHtml(ctx.issueBasis || "a billing discrepancy");
+      return wrapHtml(
+        `
 <p>Dear ${g},</p>
-<p>We are reviewing your Starlynx account <strong>${ctx.customerNumber}</strong> regarding ${issue}.</p>
-<p>Our billing team will follow up if any action is required from you.</p>
-${EMAIL_FOOTER_HTML}`);
+<p>We are reviewing your account regarding ${issue}. Our billing team will follow up if we need anything from you.</p>
+${emailFacts([["Account", escapeHtml(ctx.customerNumber)]])}
+${EMAIL_FOOTER_HTML}`,
+        {
+          title: "Billing review",
+          tone: "brand",
+          preheader: `Billing review for ${ctx.customerNumber}`,
+        }
+      );
     },
   },
 };

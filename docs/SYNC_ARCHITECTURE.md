@@ -1,6 +1,6 @@
 # Background Synchronization Architecture
 
-This document describes the event-driven background sync system introduced to eliminate blocking third-party API calls during dashboard page loads.
+Dashboard pages read MySQL. TISP, Zoho, and M-Pesa calls run in background workers, so a page load does not wait on them.
 
 ## Overview
 
@@ -30,7 +30,7 @@ TISP  Zoho  M-Pesa
 
 1. **TISP** does not support `updated_after` filtering — customer sync uses paginated full scans with optional `customers.updated_at` filter for incremental mode.
 2. **Zoho Books** uses org-level incremental sync (`last_modified_time`) via `api/services/zoho/zohoIncrementalSync.service.js` — not per-customer API loops. See [ZOHO_SYNC_SETUP.md](./ZOHO_SYNC_SETUP.md).
-3. **Billing reconciliation** (`reconciliationStore.doRunSync`) remains the authoritative full sync; it is executed by the `reconciliation` worker.
+3. **Billing reconciliation** (`reconciliationStore.doRunSync`) is the full sync. The `reconciliation` worker runs it.
 4. **M-Pesa payments** are already stored locally; the `payments` worker refreshes unmatched-payment cache without external API calls.
 5. **Products/packages** are local MySQL data; the `products` worker refreshes the catalog cache.
 
@@ -157,7 +157,7 @@ workers/index.js
 
 ## Fallback
 
-If Redis is unavailable at startup, the API falls back to the legacy in-process `setInterval` reconciliation scheduler so existing functionality is preserved.
+If Redis is down at startup, the API uses the old in-process `setInterval` reconciliation scheduler.
 
 ## Related
 

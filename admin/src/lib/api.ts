@@ -705,6 +705,21 @@ export type EmailTemplate = {
   updatedAt: string;
 };
 
+export type MediaItem = {
+  id: number | string;
+  storedName: string;
+  originalName: string;
+  mime: string;
+  kind: "image" | "file";
+  folder: string;
+  sizeBytes: number;
+  system: boolean;
+  path: string;
+  previewUrl: string;
+  url: string;
+  createdAt: string | null;
+};
+
 export type EmailTemplateInput = {
   name: string;
   subject: string;
@@ -3677,10 +3692,31 @@ export const api = {
       body: JSON.stringify(data),
     }),
 
-  uploadEmailImage: (contentBase64: string) =>
-    request<{ ok: boolean; url: string }>("/admin/communication/email-images", {
+  uploadEmailImage: (contentBase64: string, fileName?: string) =>
+    request<{
+      ok: boolean;
+      url: string;
+      path?: string;
+      previewUrl?: string;
+    }>("/admin/communication/email-images", {
       method: "POST",
-      body: JSON.stringify({ contentBase64 }),
+      body: JSON.stringify({ contentBase64, fileName }),
+    }),
+
+  listMedia: (kind?: "image" | "file") =>
+    request<{ ok: boolean; items: MediaItem[] }>(
+      `/admin/communication/media${kind ? `?kind=${kind}` : ""}`
+    ),
+
+  uploadMedia: (data: { contentBase64: string; fileName?: string }) =>
+    request<{ ok: boolean; item: MediaItem }>("/admin/communication/media", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }),
+
+  deleteMedia: (id: number | string) =>
+    request<{ ok: boolean }>(`/admin/communication/media/${id}`, {
+      method: "DELETE",
     }),
 
   listEmailTemplates: () =>
@@ -3702,6 +3738,17 @@ export const api = {
     request<{ ok: boolean }>(`/admin/communication/email-templates/${id}`, {
       method: "DELETE",
     }),
+
+  previewEmailTemplate: (data: {
+    kind: "reusable" | "lifecycle";
+    templateKey?: string;
+    subject: string;
+    bodyHtml: string;
+  }) =>
+    request<{ ok: boolean; subject: string; html: string; to: string; cc: string }>(
+      "/admin/communication/email-templates/preview",
+      { method: "POST", body: JSON.stringify(data) }
+    ),
 
   sendEmailTemplateTest: (data: {
     kind: "reusable" | "lifecycle";
@@ -4137,6 +4184,47 @@ export const api = {
       `/admin/customers/${id}/dismiss-former-tenant-prompt`,
       { method: "POST" }
     ),
+
+  getInvoiceStkConfig: () =>
+    request<{
+      testPhone: string | null;
+      testOverride: boolean;
+      liveAmount: boolean;
+    }>("/admin/invoice-stk/config"),
+
+  promptCustomerInvoiceStk: (customerId: number, invoiceId: string) =>
+    request<{
+      ok: boolean;
+      payment: {
+        checkoutRequestId: string;
+        merchantRequestId: string | null;
+        phone: string;
+        amount: number;
+        invoiceBalance: number;
+        invoiceNumber: string | null;
+        testOverride: boolean;
+        liveAmount: boolean;
+      };
+    }>(`/admin/customers/${customerId}/invoices/${encodeURIComponent(invoiceId)}/stk`, {
+      method: "POST",
+    }),
+
+  promptAgencyInvoiceStk: (agencyId: number, invoiceId: string) =>
+    request<{
+      ok: boolean;
+      payment: {
+        checkoutRequestId: string;
+        merchantRequestId: string | null;
+        phone: string;
+        amount: number;
+        invoiceBalance: number;
+        invoiceNumber: string | null;
+        testOverride: boolean;
+        liveAmount: boolean;
+      };
+    }>(`/admin/agencies/${agencyId}/invoices/${encodeURIComponent(invoiceId)}/stk`, {
+      method: "POST",
+    }),
 
   getCustomerInvoices: (id: number) =>
     coalesceInflight(`customer:${id}:invoices`, () =>

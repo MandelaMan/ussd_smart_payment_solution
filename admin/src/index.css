@@ -143,16 +143,16 @@ input[disabled],
   }
 
   /*
-   * Floating pill sits 8px above the shell's safe bottom. The shell itself is
-   * the visual viewport, so this is not a safe-area offset (that painted a
-   * dead strip). Class is versioned (v6) so a stale stylesheet cannot
-   * restore the old position or hide the bar below 1024px.
+   * Pill sits on the shell's safe bottom. The shell itself is the visual
+   * viewport, so this is not a safe-area offset (that painted a dead strip).
+   * Class is versioned (v7) so a stale stylesheet cannot restore the old
+   * position or hide the bar below 1024px.
    */
-  .sul-mobile-nav-v6 {
+  .sul-mobile-nav-v7 {
     position: absolute !important;
     left: 0 !important;
     right: 0 !important;
-    bottom: 8px !important;
+    bottom: 0 !important;
     z-index: 1000 !important;
     margin: 0 !important;
     padding: 0 !important;
@@ -167,18 +167,19 @@ input[disabled],
     transform: none !important;
   }
 
-  .sul-mobile-nav-v6 nav {
+  .sul-mobile-nav-v7 nav {
     pointer-events: auto !important;
     margin: 0 12px !important;
   }
 
   /* Hide the pill only while a dialog is actually open, not while a closed
      or kept-alive dialog node is still in the document. */
-  body:has([aria-modal="true"]:not([hidden])) .sul-mobile-nav-v6 {
+  body:has([aria-modal="true"]:not([hidden])) .sul-mobile-nav-v7 {
     display: none !important;
   }
 
   /* Legacy selectors — neutralize any cached stylesheet still targeting them. */
+  .sul-mobile-nav-v6,
   .sul-mobile-nav-v5,
   .sul-mobile-nav-v4,
   .sul-mobile-nav-v3,
@@ -200,6 +201,7 @@ input[disabled],
 }
 
 @media (min-width: 1024px) {
+  .sul-mobile-nav-v7,
   .sul-mobile-nav-v6,
   .sul-mobile-nav-v5,
   .sul-mobile-nav-v4,

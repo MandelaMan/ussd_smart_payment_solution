@@ -8,7 +8,7 @@ const {
 const DISCONNECT_APOLOGY_TEMPLATE = {
   name: "Apology for disconnection email",
   subject: "Please disregard our disconnection email — {{customerNumber}}",
-  bodyHtml: `<p>Dear {{firstName}},</p>
+  bodyHtml: `<p data-slx="1">Dear {{firstName}},</p>
 <p>We are sorry. You received an email saying your Starlynx internet service on account <strong>{{customerNumber}}</strong> had been disconnected. That email was sent by mistake.</p>
 <p>Please ignore it. Your service was not disconnected, and you do not need to do anything because of that message.</p>
 <p>We apologise for the confusion and for any worry it caused.</p>

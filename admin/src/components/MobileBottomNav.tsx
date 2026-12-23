@@ -93,7 +93,7 @@ export function MobileBottomNav({ onOpenMenu }: Props) {
       as="nav"
       mx={0}
       mb={0}
-      // Pill hugs its content — clearance is on the outer shell `bottom`, not padding here.
+      // Pill hugs its content and sits on the shell bottom.
       p={1}
       pb={1}
       bg="whiteAlpha.900"

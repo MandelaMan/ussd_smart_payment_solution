@@ -2627,7 +2627,7 @@ export function CustomersListPage() {
           </ListPageStickyChrome>
         }
       >
-      {canMutate ? (
+      {canMutate && expanded == null ? (
         <MobileFAB onClick={() => setAddChoiceOpen(true)} aria-label="Add customer">
           <FiUserPlus size={24} />
         </MobileFAB>
@@ -3385,6 +3385,9 @@ export function CustomersListPage() {
         customer={reminderCustomer}
         onClose={() => setReminderCustomer(null)}
       />
+      {canMutate && expanded == null ? (
+        <Box display={{ base: "block", lg: "none" }} h="4.5rem" aria-hidden flexShrink={0} />
+      ) : null}
     </ListPageStack>
   );
 }

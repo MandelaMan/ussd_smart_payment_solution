@@ -17,6 +17,7 @@ const { resolveOperationalEmailRecipients } = require("../utils/b2bBilling");
 const customerEmailStore = require("./customerEmailStore");
 const { logActivity } = require("./activityLogStore");
 const { ensureEmailFooter } = require("../utils/emailFooter");
+const { wrapEmailDocument, chromeForTemplate } = require("../utils/emailLayout");
 const {
   LIFECYCLE_EMAIL_PLACEHOLDERS: PLACEHOLDER_KEYS,
 } = require("../utils/emailPlaceholders");
@@ -171,8 +172,8 @@ function ensureInstallationBlock(bodyHtml, vars) {
     const block = `<p><strong>Installation:</strong> ${escapeHtml(dt)}${
       tech ? `<br/><strong>Technician:</strong> ${escapeHtml(tech)}` : ""
     }</p>`;
-    if (/<p>Thank you/i.test(html)) {
-      html = html.replace(/<p>Thank you/i, `${block}\n<p>Thank you`);
+    if (/<p\b[^>]*>\s*Thank you/i.test(html)) {
+      html = html.replace(/<p(\b[^>]*)>\s*Thank you/i, `${block}\n<p$1>Thank you`);
     } else {
       html = `${html}\n${block}`;
     }
@@ -190,10 +191,16 @@ function ensureInstallationBlock(bodyHtml, vars) {
   return html;
 }
 
-function wrapLifecycleHtml(bodyHtml) {
-  return `<!DOCTYPE html><html><body style="font-family:Arial,sans-serif;color:#1a1a1a;line-height:1.5;max-width:600px">
-${bodyHtml}
-</body></html>`;
+function wrapLifecycleHtml(bodyHtml, options = {}) {
+  const chrome = chromeForTemplate(options.templateKey || options.key);
+  return wrapEmailDocument({
+    bodyHtml,
+    eyebrow: options.eyebrow || chrome.eyebrow || "Starlynx",
+    title: options.title != null ? options.title : chrome.title || "",
+    tone: options.tone || chrome.tone || "brand",
+    preheader: options.preheader != null ? options.preheader : chrome.preheader || "",
+    assetOrigin: options.assetOrigin,
+  });
 }
 
 /**
@@ -260,7 +267,7 @@ async function sendCustomerLifecycleEmail(
     templateKey === "welcome" || templateKey === "apartment_move"
       ? ensureInstallationBlock(templatedBody, vars)
       : templatedBody;
-  const content = wrapLifecycleHtml(bodyInner);
+  const content = wrapLifecycleHtml(bodyInner, { templateKey });
   const ccAddress = [
     ...new Set(
       [...(vars.ccAddresses || []), ...(template.ccEmails || [])]

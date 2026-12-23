@@ -25,7 +25,8 @@ describe("email template layout test", () => {
     assert.match(rendered.html, /This is a no-reply email/);
     assert.match(rendered.html, /Starlynx Customer Support/);
     assert.doesNotMatch(rendered.html, /\{\{customerNumber\}\}/);
-    assert.doesNotMatch(rendered.html, /<!DOCTYPE html>/i);
+    assert.match(rendered.html, /<!DOCTYPE html>/i);
+    assert.match(rendered.html, /starlynx-logo\.png/);
   });
 
   it("wraps an automatic email and adds the installation line when the template omits it", () => {

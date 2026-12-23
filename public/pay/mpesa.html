@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Pay with M-Pesa — Starlynx Utility</title>
+    <meta name="theme-color" content="#0e4858" />
+    <link rel="icon" type="image/png" href="/email-images/starlynx-logo.png" />
+    <style>
+      :root {
+        --ink: #10242c;
+        --muted: #5d7178;
+        --line: #e3ecee;
+        --brand: #0e4858;
+        --brand-deep: #0a3542;
+        --mpesa: #1f9d4b;
+        --mpesa-soft: #eaf7ef;
+        --bg: #eef4f5;
+        --card: #ffffff;
+        --danger: #9b2c2c;
+        --danger-soft: #fdecec;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        font-family: "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+        color: var(--ink);
+        background:
+          radial-gradient(1200px 420px at 50% -80px, rgba(14, 72, 88, 0.16), transparent 70%),
+          var(--bg);
+      }
+      .shell {
+        width: min(460px, calc(100% - 28px));
+        margin: 28px auto 36px;
+      }
+      .card {
+        background: var(--card);
+        border: 1px solid rgba(14, 72, 88, 0.08);
+        border-radius: 22px;
+        overflow: hidden;
+        box-shadow: 0 22px 50px rgba(10, 36, 44, 0.1);
+      }
+      .brand {
+        padding: 26px 26px 18px;
+        text-align: center;
+        background: linear-gradient(180deg, #f7fbfb 0%, #ffffff 100%);
+        border-bottom: 1px solid var(--line);
+      }
+      .logo {
+        display: block;
+        height: 52px;
+        width: auto;
+        max-width: 240px;
+        margin: 0 auto;
+      }
+      .content { padding: 24px 26px 26px; }
+      .eyebrow {
+        margin: 0 0 8px;
+        color: var(--brand);
+        font-size: 12px;
+        font-weight: 700;
+        letter-spacing: 0.12em;
+        text-transform: uppercase;
+      }
+      h1 {
+        margin: 0 0 8px;
+        font-size: 28px;
+        line-height: 1.2;
+        letter-spacing: -0.03em;
+      }
+      .intro {
+        margin: 0 0 22px;
+        color: var(--muted);
+        line-height: 1.55;
+      }
+      .amount {
+        margin: 0 0 18px;
+        padding: 18px 18px 16px;
+        border-radius: 16px;
+        background: #f4f8f8;
+        text-align: center;
+      }
+      .amount span {
+        display: block;
+        color: var(--muted);
+        font-size: 12px;
+        font-weight: 700;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+      }
+      .amount strong {
+        display: block;
+        margin-top: 6px;
+        color: var(--brand-deep);
+        font-size: 34px;
+        line-height: 1.1;
+        letter-spacing: -0.03em;
+      }
+      dl { margin: 0 0 18px; }
+      .row {
+        display: flex;
+        justify-content: space-between;
+        align-items: baseline;
+        gap: 16px;
+        padding: 13px 0;
+        border-bottom: 1px solid var(--line);
+      }
+      .row:last-child { border-bottom: 0; }
+      dt { color: var(--muted); font-size: 14px; }
+      dd { margin: 0; font-weight: 700; text-align: right; }
+      .choice { margin-top: 4px; }
+      .choice[hidden], .alt[hidden], button[hidden], .status[hidden] { display: none; }
+      label.field-label {
+        display: block;
+        margin: 0 0 8px;
+        color: var(--muted);
+        font-size: 13px;
+        font-weight: 700;
+      }
+      input[type="tel"] {
+        width: 100%;
+        margin: 0 0 12px;
+        border: 1px solid var(--line);
+        border-radius: 12px;
+        padding: 13px 14px;
+        font: inherit;
+        color: var(--ink);
+        background: #fff;
+      }
+      input[type="tel"]:focus {
+        outline: 2px solid rgba(14, 72, 88, 0.25);
+        border-color: var(--brand);
+      }
+      button {
+        width: 100%;
+        border: 0;
+        border-radius: 12px;
+        background: var(--brand);
+        color: #fff;
+        font: inherit;
+        font-weight: 700;
+        padding: 14px 16px;
+        cursor: pointer;
+      }
+      button.secondary {
+        margin-top: 10px;
+        background: #fff;
+        color: var(--brand);
+        border: 1px solid #c9d8db;
+      }
+      button:disabled { opacity: 0.6; cursor: default; }
+      .status {
+        margin: 16px 0 0;
+        padding: 14px 16px;
+        border-radius: 14px;
+        background: var(--mpesa-soft);
+        color: #145c2e;
+        line-height: 1.5;
+        font-weight: 600;
+      }
+      .status.error {
+        background: var(--danger-soft);
+        color: var(--danger);
+      }
+      .intro.error { color: var(--danger); }
+      .foot {
+        margin: 16px 4px 0;
+        color: var(--muted);
+        font-size: 12px;
+        line-height: 1.5;
+        text-align: center;
+      }
+      @media (max-width: 420px) {
+        .shell { margin-top: 16px; }
+        .brand, .content { padding-left: 20px; padding-right: 20px; }
+        h1 { font-size: 24px; }
+        .amount strong { font-size: 30px; }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="shell">
+      <main class="card">
+        <div class="brand">
+          <img class="logo" src="/email-images/starlynx-logo.png" alt="Starlynx Utility" />
+        </div>
+        <div class="content">
+          <p class="eyebrow">Invoice payment</p>
+          <h1>Pay with M-Pesa</h1>
+          <p id="intro" class="intro">Loading invoice…</p>
+          <div id="details" hidden>
+            <div class="amount">
+              <span>Amount due</span>
+              <strong id="balance">—</strong>
+            </div>
+            <dl>
+              <div class="row"><dt>Invoice</dt><dd id="invoiceNumber">—</dd></div>
+              <div class="row"><dt>Number on file</dt><dd id="phone">—</dd></div>
+            </dl>
+          </div>
+          <div id="choice" class="choice" hidden>
+            <button id="currentBtn" type="button">Proceed with current number</button>
+            <button id="otherBtn" class="secondary" type="button">Prompt a different number</button>
+          </div>
+          <div id="alt" class="alt" hidden>
+            <label class="field-label" for="otherPhone">Different M-Pesa number</label>
+            <input id="otherPhone" type="tel" inputmode="tel" autocomplete="tel" placeholder="07XXXXXXXX" />
+            <button id="otherSendBtn" type="button">Send prompt to this number</button>
+            <button id="backBtn" class="secondary" type="button">Use number on file</button>
+          </div>
+          <p id="status" class="status" hidden></p>
+        </div>
+      </main>
+      <p class="foot">Starlynx Utility Limited · Secure M-Pesa payment</p>
+    </div>
+    <script>
+      const token = decodeURIComponent(location.pathname.split("/").filter(Boolean).pop() || "");
+      const intro = document.getElementById("intro");
+      const details = document.getElementById("details");
+      const choice = document.getElementById("choice");
+      const alt = document.getElementById("alt");
+      const currentBtn = document.getElementById("currentBtn");
+      const otherBtn = document.getElementById("otherBtn");
+      const otherSendBtn = document.getElementById("otherSendBtn");
+      const backBtn = document.getElementById("backBtn");
+      const otherPhone = document.getElementById("otherPhone");
+      const statusEl = document.getElementById("status");
+      const balanceEl = document.getElementById("balance");
+      let currentPhone = "";
+      let canPrompt = false;
+
+      function money(value) {
+        const amount = Number(value);
+        if (!Number.isFinite(amount)) return "—";
+        return "KES " + amount.toLocaleString("en-KE", { maximumFractionDigits: 2 });
+      }
+
+      function maskPhone(phone) {
+        const raw = String(phone || "").trim();
+        if (!raw) return "";
+        if (raw.includes("*")) return raw;
+        const digits = raw.replace(/\D/g, "");
+        let local = digits;
+        if (local.startsWith("254") && local.length === 12) local = "0" + local.slice(3);
+        if (local.length < 7) return local ? "****" : "";
+        return local.slice(0, 4) + "*".repeat(local.length - 7) + local.slice(-3);
+      }
+
+      function showStatus(message, isError) {
+        statusEl.hidden = false;
+        statusEl.textContent = message;
+        statusEl.className = isError ? "status error" : "status";
+      }
+
+      function setBusy(busy) {
+        currentBtn.disabled = busy;
+        otherBtn.disabled = busy;
+        otherSendBtn.disabled = busy;
+        backBtn.disabled = busy;
+      }
+
+      function showChoice() {
+        alt.hidden = true;
+        choice.hidden = !canPrompt;
+        currentBtn.hidden = !currentPhone;
+        currentBtn.textContent = currentPhone
+          ? "Proceed with " + currentPhone
+          : "Proceed with current number";
+        otherBtn.hidden = false;
+        otherBtn.textContent = currentPhone
+          ? "Prompt a different number"
+          : "Enter M-Pesa number";
+      }
+
+      function showOtherNumber() {
+        choice.hidden = true;
+        alt.hidden = false;
+        backBtn.hidden = !currentPhone;
+        otherPhone.focus();
+      }
+
+      async function loadInvoice() {
+        const res = await fetch("/api/public/pay/mpesa/" + encodeURIComponent(token));
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          intro.textContent = data.error || "This payment link is not valid.";
+          intro.className = "intro error";
+          return;
+        }
+        canPrompt = Boolean(data.canPrompt);
+        currentPhone = data.phone ? maskPhone(data.phone) : "";
+        intro.textContent = data.canPrompt
+          ? currentPhone
+            ? "Choose the number on file, or enter a different M-Pesa number. Then enter your PIN to pay."
+            : "Enter an M-Pesa number to receive the prompt, then enter your PIN to pay."
+          : data.message || "This invoice cannot receive an M-Pesa prompt.";
+        document.getElementById("invoiceNumber").textContent = data.invoiceNumber || "—";
+        balanceEl.textContent = money(data.balanceDue);
+        document.getElementById("phone").textContent = currentPhone || "Not on file";
+        details.hidden = false;
+        if (data.canPrompt) {
+          if (currentPhone) showChoice();
+          else showOtherNumber();
+        }
+      }
+
+      async function sendPrompt(phone) {
+        setBusy(true);
+        showStatus("Sending M-Pesa prompt…");
+        try {
+          const res = await fetch("/api/public/pay/mpesa/" + encodeURIComponent(token), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(phone ? { phone: phone } : {}),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            showStatus(data.error || "The M-Pesa prompt could not be sent.", true);
+            setBusy(false);
+            return;
+          }
+          choice.hidden = true;
+          alt.hidden = true;
+          const amount = data.payment && data.payment.amount != null
+            ? money(data.payment.amount)
+            : "the invoice amount";
+          showStatus(
+            "Check " + (data.payment && data.payment.phone ? maskPhone(data.payment.phone) : "your phone") +
+              " and enter your M-Pesa PIN to pay " + amount + "."
+          );
+        } catch (err) {
+          showStatus("The M-Pesa prompt could not be sent.", true);
+          setBusy(false);
+        }
+      }
+
+      currentBtn.addEventListener("click", () => {
+        void sendPrompt();
+      });
+      otherBtn.addEventListener("click", () => {
+        statusEl.hidden = true;
+        showOtherNumber();
+      });
+      backBtn.addEventListener("click", () => {
+        statusEl.hidden = true;
+        showChoice();
+      });
+      otherSendBtn.addEventListener("click", () => {
+        const phone = String(otherPhone.value || "").trim();
+        if (!phone) {
+          showStatus("Enter a Safaricom M-Pesa number.", true);
+          otherPhone.focus();
+          return;
+        }
+        void sendPrompt(phone);
+      });
+      otherPhone.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          otherSendBtn.click();
+        }
+      });
+
+      loadInvoice().catch(() => {
+        intro.textContent = "This payment link could not be loaded.";
+        intro.className = "intro error";
+      });
+    </script>
+  </body>
+</html>

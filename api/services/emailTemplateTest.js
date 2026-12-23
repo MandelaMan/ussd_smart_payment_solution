@@ -13,6 +13,7 @@ const {
   describePlaceholderProblems,
 } = require("../utils/emailPlaceholders");
 const { sendZohoMail, isZohoMailConfigured } = require("../utils/zohoMail");
+const { emailPublicOrigin, wrapEmailDocument } = require("../utils/emailLayout");
 const {
   applyTemplate,
   wrapLifecycleHtml,
@@ -123,7 +124,14 @@ function assertSendablePlaceholders(text, allowed, label) {
  * Build the same HTML a customer would receive, with sample values filled in.
  * `kind` is "reusable" (bulk templates) or "lifecycle" (automatic emails).
  */
-function renderEmailTemplateTest({ kind, templateKey, subject, bodyHtml }) {
+function renderEmailTemplateTest({
+  kind,
+  templateKey,
+  subject,
+  bodyHtml,
+  assetOrigin,
+} = {}) {
+  const origin = assetOrigin == null ? emailPublicOrigin() : assetOrigin;
   const mode = kind === "lifecycle" ? "lifecycle" : kind === "reusable" ? "reusable" : "";
   if (!mode) throw httpError(400, "Template kind is required");
 
@@ -151,19 +159,36 @@ function renderEmailTemplateTest({ kind, templateKey, subject, bodyHtml }) {
     }
     return {
       subject: `[Test] ${renderedSubject}`,
-      html: wrapLifecycleHtml(body),
+      html: wrapLifecycleHtml(body, { templateKey: key, assetOrigin: origin }),
       to: EMAIL_TEMPLATE_TEST_TO,
       cc: EMAIL_TEMPLATE_TEST_CC,
     };
   }
 
   const renderedSubject = applyReusableVariables(subjectTemplate);
-  const html = applyReusableVariables(bodyToHtml(ensureEmailFooter(rawBody)), { html: true });
+  const html = wrapEmailDocument({
+    bodyHtml: applyReusableVariables(bodyToHtml(ensureEmailFooter(rawBody)), {
+      html: true,
+    }),
+    eyebrow: "Starlynx",
+    preheader: "",
+    assetOrigin: origin,
+  });
   return {
     subject: `[Test] ${renderedSubject}`,
     html,
     to: EMAIL_TEMPLATE_TEST_TO,
     cc: EMAIL_TEMPLATE_TEST_CC,
+  };
+}
+
+function previewEmailTemplateTest(input) {
+  const rendered = renderEmailTemplateTest({ ...input, assetOrigin: "" });
+  return {
+    subject: rendered.subject.replace(/^\[Test\]\s*/, ""),
+    html: rendered.html,
+    to: rendered.to,
+    cc: rendered.cc,
   };
 }
 
@@ -195,5 +220,6 @@ module.exports = {
   EMAIL_TEMPLATE_TEST_CC,
   SAMPLE_TEMPLATE_VARS,
   renderEmailTemplateTest,
+  previewEmailTemplateTest,
   sendEmailTemplateTest,
 };

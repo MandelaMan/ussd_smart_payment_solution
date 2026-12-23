@@ -3,6 +3,7 @@
  * Only newly granted access is described — revocations are never included.
  */
 const { getPermission } = require("../rbac/permissionCatalog");
+const { wrapEmailDocument } = require("./emailLayout");
 
 function escapeHtml(value) {
   return String(value ?? "")
@@ -84,13 +85,21 @@ function buildPermissionGrantEmail({
     subject: becameAdministrator
       ? "You now have administrator access in SUL Bix"
       : "New access granted in SUL Bix",
-    content: `
+    content: wrapEmailDocument({
+      eyebrow: "SUL Bix",
+      title: becameAdministrator ? "Administrator access" : "New access",
+      tone: "brand",
+      preheader: becameAdministrator
+        ? "You can now use every module in SUL Bix."
+        : "An administrator granted you additional access.",
+      bodyHtml: `
       <p>Hello ${safeName},</p>
       <p>An administrator granted you additional access in SUL Bix.</p>
       ${capabilityBlock}
-      <p>Sign in at <a href="${loginUrl}">${loginUrl}</a> to use these capabilities. Refresh the app (or sign in again) if you are already signed in.</p>
+      <p>Sign in at <a href="${loginUrl}" style="color:#0e4858;">${loginUrl}</a> to use these capabilities. Refresh the app (or sign in again) if you are already signed in.</p>
       <p>If you did not expect this change, contact your administrator.</p>
     `,
+    }),
   };
 }
 

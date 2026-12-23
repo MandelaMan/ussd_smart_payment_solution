@@ -1,6 +1,10 @@
 const express = require("express");
 const { getLoginStats, zohoWebhook } = require("../controllers/public.controller");
 const {
+  getPublicInvoicePay,
+  postPublicInvoicePay,
+} = require("../controllers/invoiceStkPay.controller");
+const {
   publicCors,
   getLeadFormConfig,
   submitLead,
@@ -21,8 +25,16 @@ const leadSubmitLimiter = createRateLimiter({
   message: { error: "Too many submissions. Please try again later." },
 });
 
+const invoicePayLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  message: { error: "Too many payment requests. Please try again later." },
+});
+
 router.get("/login-stats", getLoginStats);
 router.post("/zoho/webhook", zohoWebhook);
+router.get("/pay/mpesa/:token", invoicePayLimiter, getPublicInvoicePay);
+router.post("/pay/mpesa/:token", invoicePayLimiter, postPublicInvoicePay);
 
 router.options("/leads", (req, res) => {
   publicCors(res);

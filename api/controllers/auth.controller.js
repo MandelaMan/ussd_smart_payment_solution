@@ -23,6 +23,7 @@ const {
   genericRecoveryResponse,
   buildAccountRecoveryEmail,
   buildPasswordResetEmail,
+  buildTemporaryPasswordEmail,
   shouldSendPasswordResetEmail,
   adminResetPasswordUrl,
 } = require("../utils/accountRecovery");
@@ -36,8 +37,11 @@ const {
   MAX_FAILED_ATTEMPTS,
   LOCKOUT_MINUTES,
   isAccountLocked,
-  lockoutMessage,
+  publicLockoutResponse,
+  isUnknownLoginLocked,
+  noteUnknownLoginFailure,
 } = require("../utils/accountLockout");
+const { readLoginCredentials, passwordMatches } = require("../utils/loginCredentials");
 const { logActivitySafe } = require("../services/activityLogStore");
 const {
   newSessionId,
@@ -64,14 +68,6 @@ function isValidRole(role) {
   return VALID_ROLES.includes(role);
 }
 
-function escapeHtml(value) {
-  return String(value ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
-
 function adminLoginUrl() {
   const origin = String(process.env.ADMIN_ORIGIN || "").replace(/\/$/, "");
   return origin ? `${origin}/admin/login` : "/admin/login";
@@ -88,21 +84,14 @@ async function sendTemporaryPasswordEmail({ name, email, temporaryPassword }) {
       "Email is not configured — set Zoho Mail OAuth credentials, or copy the password instead"
     );
   }
-  const loginUrl = adminLoginUrl();
-  const safeName = escapeHtml(name || "there");
-  const safePassword = escapeHtml(temporaryPassword);
-  const safeUrl = escapeHtml(loginUrl);
-  await sendZohoMail({
-    toAddress: email,
-    subject: "Your temporary admin password",
-    content: `
-      <p>Hello ${safeName},</p>
-      <p>An administrator reset your account password. Use this temporary password to sign in:</p>
-      <p style="font-family: monospace; font-size: 20px; letter-spacing: 0.08em; font-weight: bold;">${safePassword}</p>
-      <p>Sign in at <a href="${safeUrl}">${safeUrl}</a>. You will be asked to choose a new password immediately.</p>
-      <p>If you did not expect this message, contact your administrator.</p>
-    `,
-  });
+  await sendZohoMail(
+    buildTemporaryPasswordEmail({
+      name,
+      email,
+      temporaryPassword,
+      loginUrl: adminLoginUrl(),
+    })
+  );
 }
 
 
@@ -182,13 +171,56 @@ function loginNotice(_req, res) {
   return res.json(require("../utils/stagingStaffGate").loginNotice());
 }
 
+function rejectsNonJson(req, res) {
+  const contentType = String(req.headers["content-type"] || "").toLowerCase();
+  if (!contentType.startsWith("application/json")) {
+    res.status(415).json({ error: "Unsupported media type" });
+    return true;
+  }
+  return false;
+}
+
+async function rejectUnknownLogin(res, req, emailInput, password) {
+  if (isUnknownLoginLocked(emailInput)) {
+    await logAuthEvent({
+      email: emailInput,
+      outcome: "lockout",
+      req,
+      reason: "invalid_credentials",
+    });
+    return res.status(429).json(publicLockoutResponse());
+  }
+  await passwordMatches(password, null);
+  const locked = noteUnknownLoginFailure(emailInput);
+  await logAuthEvent({
+    email: emailInput,
+    outcome: locked ? "lockout" : "failure",
+    req,
+    reason: "invalid_credentials",
+  });
+  if (locked) return res.status(429).json(publicLockoutResponse());
+  return res.status(401).json({ error: "Invalid email or password" });
+}
+
 async function login(req, res, next) {
-  const emailInput = req.body?.email ? normalizeEmail(req.body.email) : null;
   try {
-    const { email, password } = req.body || {};
-    if (!email || !password) {
+    if (rejectsNonJson(req, res)) return;
+
+    const credentials = readLoginCredentials(req.body);
+    if (!credentials.ok) {
+      if (credentials.reason === "invalid" && credentials.email) {
+        await logAuthEvent({
+          email: credentials.email,
+          outcome: "failure",
+          req,
+          reason: "invalid_credentials",
+        });
+        return res.status(401).json({ error: "Invalid email or password" });
+      }
       return res.status(400).json({ error: "Email and password are required" });
     }
+    const emailInput = credentials.email;
+    const password = credentials.password;
 
     const rows = await query(
       `SELECT id, name, email, password_hash, role, job_title, is_active, token_version,
@@ -198,7 +230,11 @@ async function login(req, res, next) {
     );
     const user = rows[0];
 
-    if (user && isAccountLocked(user)) {
+    if (!user || !user.is_active) {
+      return rejectUnknownLogin(res, req, emailInput, password);
+    }
+
+    if (isAccountLocked(user)) {
       await logAuthEvent({
         email: emailInput,
         userId: user.id,
@@ -206,20 +242,10 @@ async function login(req, res, next) {
         req,
         reason: "account_locked",
       });
-      return res.status(429).json(lockoutMessage(user));
+      return res.status(429).json(publicLockoutResponse());
     }
 
-    if (!user || !user.is_active) {
-      await logAuthEvent({
-        email: emailInput,
-        outcome: "failure",
-        req,
-        reason: "invalid_credentials",
-      });
-      return res.status(401).json({ error: "Invalid email or password" });
-    }
-
-    const valid = await bcrypt.compare(String(password), user.password_hash);
+    const valid = await passwordMatches(password, user.password_hash);
     if (!valid) {
       await recordFailedLogin(user.id);
       const updated = await query(
@@ -235,7 +261,7 @@ async function login(req, res, next) {
         reason: "invalid_credentials",
       });
       if (locked) {
-        return res.status(429).json(lockoutMessage(updated[0]));
+        return res.status(429).json(publicLockoutResponse());
       }
       return res.status(401).json({ error: "Invalid email or password" });
     }
@@ -380,13 +406,16 @@ async function sendStaffPasswordResetEmail({ user, createdByUserId = null, req }
 }
 
 async function requestAccountRecovery(req, res, next) {
-  const emailInput = req.body?.email ? normalizeEmail(req.body.email) : "";
-  const note = String(req.body?.note || "")
-    .trim()
-    .slice(0, 1000);
-
   try {
-    if (!emailInput || !emailInput.includes("@")) {
+    if (rejectsNonJson(req, res)) return;
+
+    const emailInput =
+      typeof req.body?.email === "string" ? normalizeEmail(req.body.email) : "";
+    const note = String(req.body?.note || "")
+      .trim()
+      .slice(0, 1000);
+
+    if (!emailInput || !emailInput.includes("@") || emailInput.length > 254) {
       return res.status(400).json({ error: "A valid email address is required" });
     }
 

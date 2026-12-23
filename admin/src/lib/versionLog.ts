@@ -8,6 +8,45 @@ export type VersionEntry = {
 /** Product versioning log — feature releases only (newest first). */
 export const VERSION_LOG: VersionEntry[] = [
   {
+    version: "1.34.0",
+    date: "2026-12-23",
+    title: "Media library and email preview",
+    features: [
+      "Communication has a Media tab where admins upload images and PDFs for reuse.",
+      "Email templates can insert a stored image. Customer mail loads that image from the public site.",
+      "Email templates have Preview and Send test, so the layout can be checked before it goes to customers.",
+    ],
+  },
+  {
+    version: "1.33.0",
+    date: "2026-12-21",
+    title: "Invoice M-Pesa link and full amount prompt",
+    features: [
+      "The Zoho invoice PDF prints the M-Pesa pay link in Payment Option 3.",
+      "Opening the link sends an STK prompt for the invoice balance, so the customer only enters the M-Pesa PIN.",
+    ],
+  },
+  {
+    version: "1.32.0",
+    date: "2026-12-21",
+    title: "M-Pesa pay link on Zoho invoices",
+    features: [
+      "Unpaid Zoho invoices include an M-Pesa payment link in the invoice terms.",
+      "Customers open the link and tap Send Mpesa prompt to receive the STK request.",
+      "Customer invoice links use https://app.sulsolutions.biz. Staging invoice STK prompts go to the test number 0701057515. Production prompts the customer phone.",
+    ],
+  },
+  {
+    version: "1.31.0",
+    date: "2026-12-21",
+    title: "M-Pesa prompt for unpaid invoices",
+    features: [
+      "Staff can request an M-Pesa STK prompt from an unpaid customer or agency invoice.",
+      "A successful prompt is applied to that invoice through the existing M-Pesa callback.",
+      "Staging invoice STK prompts go to the test number 0701057515. Production prompts the customer phone.",
+    ],
+  },
+  {
     version: "1.30.0",
     date: "2026-11-25",
     title: "DSTV partner reports stay DSTV-only",

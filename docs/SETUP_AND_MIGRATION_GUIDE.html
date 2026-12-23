@@ -319,7 +319,7 @@
   <header class="doc-header">
     <h1>USSD Smart Payment Solution</h1>
     <p style="color: var(--muted); margin-bottom: 1rem;">
-      Complete step-by-step guide for first-time setup, environment migration, and production deployment.
+      First install, moving an existing environment, and production deploy.
     </p>
     <div class="meta">
       <span>Last updated: <strong>2026-08-26</strong> (v1.15.0 — self-serve staff password reset)</span>
@@ -512,7 +512,7 @@ cd ussd_smart_payment_solution</code></pre>
         <tr><td><code>PARTNER_*</code></td><td>Seed user: system role <code>user</code> + Customer Relations group</td></tr>
       </tbody>
     </table>
-    <p>Each seed user uses <code>NAME</code>, <code>EMAIL</code>, and <code>PASSWORD</code> suffixes. See <code>.env.dist</code> for defaults. <strong>Development only</strong> — change all passwords before production. Access is permission-driven (see <a href="#rbac">§15</a> and <a href="./RBAC.md"><code>docs/RBAC.md</code></a>).</p>
+    <p>Each seed user uses <code>NAME</code>, <code>EMAIL</code>, and <code>PASSWORD</code> suffixes. See <code>.env.dist</code> for defaults. <strong>Development only.</strong> Change all passwords before production. Access is permission keys (see <a href="#rbac">§15</a> and <a href="./RBAC.md"><code>docs/RBAC.md</code></a>).</p>
     <p>
       Staff who forget a password use <strong>Can&apos;t access your account?</strong> on
       <code>/admin/login</code>. The app emails a 60-minute, single-use reset link to that
@@ -1137,20 +1137,19 @@ pm2 startup              # follow printed instructions</code></pre>
     </p>
 
     <div class="callout info">
-      <strong>UI placement decision:</strong> Add <strong>Create custom invoice</strong> as a
-      <strong>new item on the customer card kebab menu</strong> (active customers only), next to
-      Upgrade / Downgrade / Update frequency — not as a Billing Reconciliation screen, and not as
-      a replacement for the Invoices tab’s “Retry billing setup”.
-      Optional secondary button on the <strong>Invoices</strong> tab is fine for empty/gap states;
-      the primary entry should match other lifecycle actions on the card.
+      <strong>Where it lives:</strong> <strong>Create custom invoice</strong> is on the customer card
+      ⋮ menu, active customers only, next to Upgrade, Downgrade, and Update frequency.
+      It is not a Billing Reconciliation screen, and it does not replace
+      <strong>Retry billing setup</strong> on the Invoices tab.
+      A second button on the Invoices tab is optional when the tab is empty or shows a gap.
     </div>
 
-    <h4>Why a new menu item (not only the Invoices tab)</h4>
+    <h4>Where staff find it</h4>
     <ul>
-      <li>Customer card actions already own billing mutations (upgrade, downgrade, update frequency, pause, cancel).</li>
-      <li>The Invoices tab is for viewing synced invoices and retrying signup onboarding — not day-to-day issuing.</li>
-      <li>B2B already uses an explicit <strong>Invoice</strong> action on the agency page; C2B should mirror that pattern on the customer.</li>
-      <li>Keeps “change standing frequency” (<strong>Update frequency</strong>) separate from “bill this period once” (<strong>Create custom invoice</strong>).</li>
+      <li>Upgrade, downgrade, update frequency, pause, and cancel are already on the customer card. This action sits with them.</li>
+      <li>The Invoices tab shows synced invoices and retries signup onboarding. Staff do not issue this invoice from that tab.</li>
+      <li>B2B already has <strong>Invoice</strong> on the agency page. C2B uses the customer card.</li>
+      <li><strong>Update frequency</strong> changes the standing cycle. <strong>Create custom invoice</strong> bills one period and leaves the standing cycle alone.</li>
     </ul>
 
     <h4>Operator flow</h4>
@@ -1245,10 +1244,9 @@ pm2 startup              # follow printed instructions</code></pre>
     </ul>
 
     <div class="callout warn">
-      <strong>Do not confuse</strong> a customer whose standing frequency is already <code>custom</code>
-      (stored <code>custom_period_days</code>) with this one-off invoice. Standing custom frequency
-      affects signup invoices and recurring mapping; this action always bills an explicit day
-      window you enter in the dialog, without rewriting the customer record.
+      A customer already stored as frequency <code>custom</code> (<code>custom_period_days</code>)
+      is a different case. That stored value changes signup invoices and recurring mapping.
+      This menu bills the day count typed in the dialog. It does not rewrite the customer record.
     </div>
   </section>
 
@@ -1333,9 +1331,9 @@ pm2 startup              # follow printed instructions</code></pre>
   <section id="rbac">
     <h2><span class="num">15</span> Roles &amp; access control</h2>
     <p>
-      Access is permission-driven (product <strong>1.11.0+</strong>). See
-      <a href="./RBAC.md"><code>docs/RBAC.md</code></a> for the full catalog.
-      System roles set the baseline only; day-to-day access comes from <strong>groups</strong> and optional per-user overrides.
+      Staff access is a list of permission keys (product <strong>1.11.0+</strong>). See
+      <a href="./RBAC.md"><code>docs/RBAC.md</code></a> for the catalog.
+      System roles are only the baseline. Day-to-day access comes from <strong>groups</strong> and optional per-user overrides.
     </p>
     <table>
       <thead><tr><th>System role</th><th>Meaning</th></tr></thead>

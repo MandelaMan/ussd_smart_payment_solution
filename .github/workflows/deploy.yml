@@ -111,9 +111,17 @@ jobs:
             --exclude ".env" \
             --exclude ".env.*" \
             --exclude "public/email-images/" \
+            --exclude "public/media/" \
             --exclude "logs/" \
             --exclude ".tmp*" \
             ./ "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}:${STAGING_TARGET}/"
+
+      - name: Publish email logo and media folders on staging
+        run: |
+          ssh "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}" \
+            "mkdir -p '${STAGING_TARGET}/public/email-images' '${STAGING_TARGET}/public/media'"
+          scp public/email-images/starlynx-logo.png \
+            "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}:${STAGING_TARGET}/public/email-images/starlynx-logo.png"
 
       - name: Install, migrate, and reload staging API
         run: |
@@ -197,9 +205,17 @@ jobs:
             --exclude ".env" \
             --exclude ".env.*" \
             --exclude "public/email-images/" \
+            --exclude "public/media/" \
             --exclude "logs/" \
             --exclude ".tmp*" \
             ./ "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}:${PROD_TARGET}/"
+
+      - name: Publish email logo and media folders on production
+        run: |
+          ssh "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}" \
+            "mkdir -p '${PROD_TARGET}/public/email-images' '${PROD_TARGET}/public/media'"
+          scp public/email-images/starlynx-logo.png \
+            "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}:${PROD_TARGET}/public/email-images/starlynx-logo.png"
 
       - name: Install, migrate, and reload production
         run: |

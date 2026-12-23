@@ -35,14 +35,14 @@ export type MobileNavTab = {
 export const MOBILE_BOTTOM_NAV_H = "56px";
 
 /**
- * Float the pill this far above the shell content box.
+ * Pin the pill to the shell content box.
  * Safe-area lives on the shell padding, not on this gap.
  */
-export const MOBILE_BOTTOM_NAV_GAP = "8px";
+export const MOBILE_BOTTOM_NAV_GAP = "0px";
 
 /**
- * Space to reserve above the floating bottom nav so content can scroll clear.
- * Nav height + 8px float gap + shadow clearance.
+ * Space to reserve above the bottom nav so content can scroll clear.
+ * Nav height + shadow clearance.
  */
 export const MOBILE_BOTTOM_NAV_OFFSET = `calc(${MOBILE_BOTTOM_NAV_H} + ${MOBILE_BOTTOM_NAV_GAP} + 16px)`;
 

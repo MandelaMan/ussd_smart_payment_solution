@@ -11,6 +11,8 @@ import {
   Table,
   Text,
 } from "@chakra-ui/react";
+import { InvoiceStkPromptDialog } from "../components/billing/InvoiceStkPromptDialog";
+import { canPromptZohoInvoiceStk } from "../lib/invoiceStk";
 import { FiArrowLeft, FiFileText, FiRefreshCw } from "react-icons/fi";
 import { AgencyInvoiceDialog } from "../components/agencies/AgencyInvoiceDialog";
 import { DisplayText } from "../components/ui/DisplayText";
@@ -35,7 +37,7 @@ import {
   type Customer,
   type ZohoInvoice,
 } from "../lib/api";
-import { canMutateAgencies } from "../lib/rbac";
+import { canMutateAgencies, hasPermission } from "../lib/rbac";
 import { useAuth } from "../lib/authContext";
 import { DataTableExportButton } from "../components/ui/DataTableExportButton";
 import { customerListExportColumns } from "../lib/dataTableExportColumns";
@@ -59,6 +61,8 @@ export function AgencyDetailPage() {
   const { id } = useParams<{ id: string }>();
   const { user } = useAuth();
   const canInvoice = canMutateAgencies(user);
+  const canPromptInvoiceStk =
+    hasPermission(user, "billing.communicate") || hasPermission(user, "customers.edit");
   const [agency, setAgency] = useState<Agency | null>(null);
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [billing, setBilling] = useState<AgencyBilling | null>(null);
@@ -68,6 +72,7 @@ export function AgencyDetailPage() {
   const [invoicesLoading, setInvoicesLoading] = useState(false);
   const [invoiceDialog, setInvoiceDialog] = useState<InvoiceDialogState>({ open: false });
   const [creatingInvoice, setCreatingInvoice] = useState(false);
+  const [stkInvoice, setStkInvoice] = useState<ZohoInvoice | null>(null);
   const [exporting, setExporting] = useState(false);
   const { sorts, toggleSort } = useTableSort<AgencyCustomerSortKey>({
     sortBy: "fullName",
@@ -485,6 +490,13 @@ export function AgencyDetailPage() {
                           value: (inv.balanceDue || 0) > 0 ? formatCurrency(inv.balanceDue) : "—",
                         },
                       ]}
+                      footer={
+                        canPromptInvoiceStk && canPromptZohoInvoiceStk(inv) ? (
+                          <Button w="full" size="sm" variant="outline" onClick={() => setStkInvoice(inv)}>
+                            Send Mpesa prompt
+                          </Button>
+                        ) : undefined
+                      }
                     />
                   )}
                 />
@@ -499,12 +511,15 @@ export function AgencyDetailPage() {
                 <DataTableColumnHeader>Status</DataTableColumnHeader>
                 <DataTableColumnHeader>Total</DataTableColumnHeader>
                 <DataTableColumnHeader>Balance</DataTableColumnHeader>
+                {canPromptInvoiceStk ? (
+                  <DataTableColumnHeader>Collect</DataTableColumnHeader>
+                ) : null}
               </Table.Row>
             </Table.Header>
             <Table.Body>
               {invoices.length === 0 ? (
                 <Table.Row>
-                  <Table.Cell colSpan={5} py={6} textAlign="center" color="fg.muted">
+                  <Table.Cell colSpan={canPromptInvoiceStk ? 6 : 5} py={6} textAlign="center" color="fg.muted">
                     {invoicesLoading ? "Loading invoices…" : "No Zoho invoices yet"}
                   </Table.Cell>
                 </Table.Row>
@@ -526,6 +541,17 @@ export function AgencyDetailPage() {
                         ? formatCurrency(inv.balanceDue)
                         : "—"}
                     </Table.Cell>
+                    {canPromptInvoiceStk ? (
+                      <Table.Cell>
+                        {canPromptZohoInvoiceStk(inv) ? (
+                          <Button size="xs" variant="outline" onClick={() => setStkInvoice(inv)}>
+                            Send Mpesa prompt
+                          </Button>
+                        ) : (
+                          "—"
+                        )}
+                      </Table.Cell>
+                    ) : null}
                   </Table.Row>
                 ))
               )}
@@ -535,6 +561,18 @@ export function AgencyDetailPage() {
           />
         </Box>
       ) : null}
+
+      <InvoiceStkPromptDialog
+        target={
+          stkInvoice && id
+            ? { kind: "agency", agencyId: Number(id), invoice: stkInvoice }
+            : null
+        }
+        onClose={() => setStkInvoice(null)}
+        onSent={() => {
+          void loadInvoices();
+        }}
+      />
 
       {invoiceDialog.open ? (
         <AgencyInvoiceDialog

@@ -24,10 +24,10 @@ export function AppUpdateBanner() {
     let cancelled = false;
     let pollId: number | undefined;
 
-    void import("virtual:pwa-register").then(({ registerSW }) => {
+    void import("../../lib/registerProdServiceWorker").then(({ registerProdServiceWorker }) => {
       if (cancelled) return;
 
-      updateSWRef.current = registerSW({
+      updateSWRef.current = registerProdServiceWorker({
         immediate: true,
         onNeedRefresh() {
           if (!cancelled) setReady(true);

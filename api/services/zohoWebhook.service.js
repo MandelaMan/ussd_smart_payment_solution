@@ -119,6 +119,17 @@ async function processZohoWebhookPayload(body) {
     if (fullRecord !== record) apiCallsUsed = 1;
 
     const upsert = await upsertFromWebhook(type, fullRecord);
+    if (type === "invoice" && fullRecord?.invoice_id) {
+      try {
+        const { stampInvoiceStkPayLinkSafe } = require("./invoiceStkPayLink");
+        await stampInvoiceStkPayLinkSafe(fullRecord);
+      } catch (stampErr) {
+        syncLog.warn("invoice_stk_pay_link_stamp_failed", {
+          invoiceId: fullRecord.invoice_id,
+          error: stampErr.message,
+        });
+      }
+    }
     await logWebhookEvent({
       eventType: type,
       zohoRecordId:

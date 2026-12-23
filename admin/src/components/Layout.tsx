@@ -12,18 +12,16 @@ import {
   MOBILE_BOTTOM_NAV_H,
   MOBILE_BOTTOM_NAV_OFFSET,
 } from "../lib/mobileNav";
-import { MobileSearchProvider, useMobileSearchClose, useMobileSearchOpen } from "../lib/mobileSearch";
+import { MobileSearchProvider, useMobileSearchClose } from "../lib/mobileSearch";
 
-/** Float the pill 8px above the shell content box. Safe area is padding on the shell. */
+/** Pin the pill to the shell content box. Safe area is padding on the shell. */
 const MOBILE_NAV_BOTTOM = MOBILE_BOTTOM_NAV_GAP;
 
 function LayoutShell() {
   const [open, setOpen] = useState(false);
-  const searchOpen = useMobileSearchOpen();
   const closeSearch = useMobileSearchClose();
   const closeSearchRef = useRef(closeSearch);
   closeSearchRef.current = closeSearch;
-  const hideBottomNav = searchOpen;
   const { pathname } = useLocation();
 
   useEffect(() => {
@@ -64,9 +62,7 @@ function LayoutShell() {
             p={{ base: 0, lg: 3 }}
             pt={{ base: 0, lg: 3 }}
             pb={{
-              base: hideBottomNav
-                ? "max(1rem, env(safe-area-inset-bottom, 0px))"
-                : MOBILE_BOTTOM_NAV_OFFSET,
+              base: MOBILE_BOTTOM_NAV_OFFSET,
               lg: 3,
             }}
           >
@@ -84,26 +80,24 @@ function LayoutShell() {
           </Box>
         </Flex>
 
-        {!open && !hideBottomNav ? (
-          <Box
-            className="sul-mobile-nav-v6"
-            display={{ base: "block", lg: "none" }}
-            position="absolute"
-            left={0}
-            right={0}
-            bottom={MOBILE_NAV_BOTTOM}
-            zIndex={1000}
-            bg="transparent"
-            pointerEvents="none"
-            p={0}
-            m={0}
-            minH={0}
-            h="auto"
-            maxH="none"
-          >
-            <MobileBottomNav onOpenMenu={() => setOpen(true)} />
-          </Box>
-        ) : null}
+        <Box
+          className="sul-mobile-nav-v7"
+          display={{ base: "block", lg: "none" }}
+          position="absolute"
+          left={0}
+          right={0}
+          bottom={MOBILE_NAV_BOTTOM}
+          zIndex={1000}
+          bg="transparent"
+          pointerEvents="none"
+          p={0}
+          m={0}
+          minH={0}
+          h="auto"
+          maxH="none"
+        >
+          <MobileBottomNav onOpenMenu={() => setOpen(true)} />
+        </Box>
       </Flex>
     </Flex>
   );

@@ -6,8 +6,8 @@
 export const NO_REPLY_LINE =
   "This is a no-reply email. If you have any issues, please email wecare@sulsolutions.biz or support@sulsolutions.biz.";
 
-export const EMAIL_FOOTER_HTML = `<p>${NO_REPLY_LINE}</p>
-<p>Thank you,<br/>Starlynx Customer Support</p>`;
+export const EMAIL_FOOTER_HTML = `<p align="left" style="margin:32px 0 0;padding-top:20px;border-top:1px solid #ececec;font-size:13px;line-height:1.6;color:#6b7280;text-align:left;">${NO_REPLY_LINE}</p>
+<p align="left" style="margin:16px 0 0;font-size:15px;line-height:1.5;color:#111111;text-align:left;">Thank you,<br/>Starlynx Customer Support</p>`;
 
 function paragraphText(html: string): string {
   return String(html || "")

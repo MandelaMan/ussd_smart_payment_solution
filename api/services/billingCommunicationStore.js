@@ -10,6 +10,7 @@ const {
   listTemplateOptions,
   buildTemplateContext,
 } = require("../utils/billingCommunicationTemplates");
+const { appendInsideEmail } = require("../utils/emailLayout");
 const { plainIssueText } = require("../utils/productNameDisplay");
 const { findContactByLookupKeys_JS } = require("../controllers/zoho.controller");
 const { getZohoContactLookupKeys, resolveInvoiceEmail, isB2BCustomer } = require("../utils/b2bBilling");
@@ -235,7 +236,10 @@ async function sendCommunication(customerId, { templateKey, user } = {}) {
   const result = await sendZohoMail({
     toAddress: RECONCILIATION_NOTICE_EMAIL,
     subject: `[${preview.customerNumber}] ${preview.subject}`,
-    content: `${preview.html}<p>This notice was not sent to the customer. Email on file: ${escapeHtml(preview.email || "none")}.</p>`,
+    content: appendInsideEmail(
+      preview.html,
+      `<p>This notice was not sent to the customer. Email on file: ${escapeHtml(preview.email || "none")}.</p>`
+    ),
     mailFormat: "html",
   });
 

@@ -718,7 +718,17 @@ const markInvoiceAsSent_JS = async (invoiceId) => {
     10_000,
     "mark-invoice-sent",
   );
-  return data.invoice || { invoice_id: invoiceId, status: "sent" };
+  const invoice = data.invoice || { invoice_id: invoiceId, status: "sent" };
+  try {
+    const { stampInvoiceStkPayLinkSafe } = require("../services/invoiceStkPayLink");
+    await stampInvoiceStkPayLinkSafe(invoice.invoice_id || invoiceId);
+  } catch (stampErr) {
+    console.warn(
+      "invoice STK pay link stamp skipped:",
+      stampErr.message || stampErr,
+    );
+  }
+  return invoice;
 };
 
 /** Void a Zoho Books invoice (POST /invoices/{id}/status/void). */
@@ -2243,6 +2253,16 @@ const createInvoice_JS = async ({
         ),
         10_000,
         "update-invoice-template",
+      );
+    }
+
+    try {
+      const { stampInvoiceStkPayLinkSafe } = require("../services/invoiceStkPayLink");
+      await stampInvoiceStkPayLinkSafe(invoice);
+    } catch (stampErr) {
+      console.warn(
+        "invoice STK pay link stamp skipped:",
+        stampErr.message || stampErr,
       );
     }
 

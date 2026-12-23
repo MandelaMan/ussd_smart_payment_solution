@@ -10,12 +10,14 @@ import { ModuleReportsButton } from "../components/module/ModuleReportsButton";
 import { CustomerWhatsAppChannel } from "../components/communication/CustomerWhatsAppChannel";
 import { CustomerEmailChannel } from "../components/communication/CustomerEmailChannel";
 import { EmailTemplatesPanel } from "../components/communication/EmailTemplatesPanel";
+import { MediaPanel } from "../components/communication/MediaPanel";
 import { MOBILE_BOTTOM_NAV_OFFSET } from "../lib/mobileNav";
 
 const SECTIONS = [
   { id: "whatsapp", label: "WhatsApp" },
   { id: "email", label: "Email" },
   { id: "templates", label: "Email templates" },
+  { id: "media", label: "Media" },
 ] as const;
 
 type Section = (typeof SECTIONS)[number]["id"];
@@ -91,6 +93,9 @@ export function CommunicationPage() {
           </RetainedPanel>
           <RetainedPanel active={section === "templates"} mounted={mounted.has("templates")} fill>
             <EmailTemplatesPanel active={section === "templates"} />
+          </RetainedPanel>
+          <RetainedPanel active={section === "media"} mounted={mounted.has("media")} fill>
+            <MediaPanel />
           </RetainedPanel>
         </Box>
       </Box>

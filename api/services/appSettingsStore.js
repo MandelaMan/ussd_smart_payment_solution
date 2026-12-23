@@ -5,6 +5,8 @@ const {
   ensureEmailFooter,
   stripEmailFooter,
 } = require("../utils/emailFooter");
+const { emailFacts } = require("../utils/emailLayout");
+const { isUneditedLegacyBody } = require("../utils/legacyLifecycleEmailBodies");
 const {
   LIFECYCLE_EMAIL_PLACEHOLDERS,
   assertEmailPlaceholders,
@@ -113,14 +115,14 @@ async function saveCommunicationEmailSettings(patch = {}, updatedBy = null) {
 const DEFAULT_WELCOME_SUBJECT = "Welcome to Starlynx — {{customerNumber}}";
 
 const DEFAULT_WELCOME_BODY_HTML = `<p>Dear {{firstName}},</p>
-<p>Welcome to <strong>Starlynx</strong>! Your internet service has been set up.</p>
-<p>
-  <strong>Account number:</strong> {{customerNumber}}<br/>
-  <strong>Building:</strong> {{buildingName}}<br/>
-  <strong>Apartment:</strong> {{apartmentNumber}}<br/>
-  <strong>Package:</strong> {{productName}}<br/>
-  <strong>Installation:</strong> {{installationDateTime}}
-</p>
+<p>Welcome to <strong>Starlynx</strong>. Your internet service has been set up.</p>
+${emailFacts([
+  ["Account number", "{{customerNumber}}"],
+  ["Building", "{{buildingName}}"],
+  ["Apartment", "{{apartmentNumber}}"],
+  ["Package", "{{productName}}"],
+  ["Installation", "{{installationDateTime}}"],
+])}
 <p>Please use your account number as the M-Pesa Paybill reference for payments.</p>
 ${EMAIL_FOOTER_HTML}`;
 
@@ -140,12 +142,12 @@ const CUSTOMER_EMAIL_TEMPLATE_DEFS = {
     defaultSubject: "Package upgraded — {{customerNumber}}",
     defaultBodyHtml: `<p>Dear {{firstName}},</p>
 <p>Your Starlynx package has been upgraded.</p>
-<p>
-  <strong>Account:</strong> {{customerNumber}}<br/>
-  <strong>Previous package:</strong> {{previousProductName}} ({{previousMbps}} Mbps)<br/>
-  <strong>New package:</strong> {{productName}} ({{productMbps}} Mbps)<br/>
-  <strong>Billing:</strong> {{paymentFrequency}} · {{packagePrice}}
-</p>
+${emailFacts([
+  ["Account", "{{customerNumber}}"],
+  ["Previous package", "{{previousProductName}} ({{previousMbps}} Mbps)"],
+  ["New package", "{{productName}} ({{productMbps}} Mbps)"],
+  ["Billing", "{{paymentFrequency}} · {{packagePrice}}"],
+])}
 <p>Your new speeds should be available shortly.</p>
 ${EMAIL_FOOTER_HTML}`,
   },
@@ -156,12 +158,12 @@ ${EMAIL_FOOTER_HTML}`,
     defaultSubject: "Package changed — {{customerNumber}}",
     defaultBodyHtml: `<p>Dear {{firstName}},</p>
 <p>Your Starlynx package has been changed as requested.</p>
-<p>
-  <strong>Account:</strong> {{customerNumber}}<br/>
-  <strong>Previous package:</strong> {{previousProductName}} ({{previousMbps}} Mbps)<br/>
-  <strong>New package:</strong> {{productName}} ({{productMbps}} Mbps)<br/>
-  <strong>Billing:</strong> {{paymentFrequency}} · {{packagePrice}}
-</p>
+${emailFacts([
+  ["Account", "{{customerNumber}}"],
+  ["Previous package", "{{previousProductName}} ({{previousMbps}} Mbps)"],
+  ["New package", "{{productName}} ({{productMbps}} Mbps)"],
+  ["Billing", "{{paymentFrequency}} · {{packagePrice}}"],
+])}
 <p>If a credit applies, it will appear on your Zoho Books account.</p>
 ${EMAIL_FOOTER_HTML}`,
   },
@@ -172,13 +174,13 @@ ${EMAIL_FOOTER_HTML}`,
     defaultSubject: "Apartment move complete — {{customerNumber}}",
     defaultBodyHtml: `<p>Dear {{firstName}},</p>
 <p>Your Starlynx service has been moved to a new apartment.</p>
-<p>
-  <strong>Previous account:</strong> {{previousCustomerNumber}} (apt {{previousApartment}})<br/>
-  <strong>New account:</strong> {{customerNumber}} (apt {{apartmentNumber}})<br/>
-  <strong>Building:</strong> {{buildingName}}<br/>
-  <strong>Package:</strong> {{productName}}<br/>
-  <strong>Installation:</strong> {{installationDateTime}}
-</p>
+${emailFacts([
+  ["Previous account", "{{previousCustomerNumber}} (apt {{previousApartment}})"],
+  ["New account", "{{customerNumber}} (apt {{apartmentNumber}})"],
+  ["Building", "{{buildingName}}"],
+  ["Package", "{{productName}}"],
+  ["Installation", "{{installationDateTime}}"],
+])}
 <p>Please use your <strong>new</strong> account number as the M-Pesa Paybill reference going forward.</p>
 ${EMAIL_FOOTER_HTML}`,
   },
@@ -189,15 +191,12 @@ ${EMAIL_FOOTER_HTML}`,
     defaultSubject: "Subscription cancelled — {{customerNumber}}",
     defaultBodyHtml: `<p>Dear {{firstName}},</p>
 <p>Your Starlynx subscription on account <strong>{{customerNumber}}</strong> has been cancelled.</p>
-<p>
-  <strong>Building:</strong> {{buildingName}} · apt {{apartmentNumber}}<br/>
-  <strong>Package:</strong> {{productName}}<br/>
-  {{#cancellationReason}}<strong>Reason:</strong> {{cancellationReason}}{{/cancellationReason}}
-</p>
-${EMAIL_FOOTER_HTML}`.replace(
-      "{{#cancellationReason}}<strong>Reason:</strong> {{cancellationReason}}{{/cancellationReason}}",
-      "<strong>Reason:</strong> {{cancellationReason}}"
-    ),
+${emailFacts([
+  ["Building", "{{buildingName}} · apt {{apartmentNumber}}"],
+  ["Package", "{{productName}}"],
+  ["Reason", "{{cancellationReason}}"],
+])}
+${EMAIL_FOOTER_HTML}`,
   },
   pause: {
     label: "Service pause",
@@ -208,13 +207,13 @@ ${EMAIL_FOOTER_HTML}`.replace(
     defaultBodyHtml: `<p>Dear {{firstName}},</p>
 <p>Your Starlynx internet service on account <strong>{{customerNumber}}</strong> has been paused.</p>
 <p>{{serviceSwitchNote}}</p>
-<p>
-  <strong>Service switched off:</strong> {{serviceOffDate}}<br/>
-  <strong>Service switched on:</strong> {{serviceOnDate}}<br/>
-  <strong>Away period:</strong> {{pauseStartDate}} → {{pauseEndDate}}<br/>
-  <strong>Reason:</strong> {{pauseReason}}<br/>
-  <strong>Building:</strong> {{buildingName}} · apt {{apartmentNumber}}
-</p>
+${emailFacts([
+  ["Service switched off", "{{serviceOffDate}}"],
+  ["Service switched on", "{{serviceOnDate}}"],
+  ["Away period", "{{pauseStartDate}} to {{pauseEndDate}}"],
+  ["Reason", "{{pauseReason}}"],
+  ["Building", "{{buildingName}} · apt {{apartmentNumber}}"],
+])}
 <p><strong>Pause policy.</strong> ${PAUSE_POLICY_TEXT}</p>
 <p>{{pauseAllowanceNote}}</p>
 <p>{{pauseCreditNote}}</p>
@@ -228,10 +227,10 @@ ${EMAIL_FOOTER_HTML}`,
     defaultSubject: "Service disconnected — {{customerNumber}}",
     defaultBodyHtml: `<p>Dear {{firstName}},</p>
 <p>Your Starlynx internet service on account <strong>{{customerNumber}}</strong> has been disconnected.</p>
-<p>
-  <strong>Building:</strong> {{buildingName}} · apt {{apartmentNumber}}<br/>
-  <strong>Package:</strong> {{productName}}
-</p>
+${emailFacts([
+  ["Building", "{{buildingName}} · apt {{apartmentNumber}}"],
+  ["Package", "{{productName}}"],
+])}
 ${EMAIL_FOOTER_HTML}`,
   },
   trial_started: {
@@ -241,12 +240,12 @@ ${EMAIL_FOOTER_HTML}`,
     defaultSubject: "Your Starlynx trial has started — {{customerNumber}}",
     defaultBodyHtml: `<p>Dear {{firstName}},</p>
 <p>Your 30-day Starlynx trial is active.</p>
-<p>
-  <strong>Account:</strong> {{customerNumber}}<br/>
-  <strong>Building:</strong> {{buildingName}} · apt {{apartmentNumber}}<br/>
-  <strong>Package:</strong> {{productName}}<br/>
-  <strong>Trial ends:</strong> {{trialEndsAt}}
-</p>
+${emailFacts([
+  ["Account", "{{customerNumber}}"],
+  ["Building", "{{buildingName}} · apt {{apartmentNumber}}"],
+  ["Package", "{{productName}}"],
+  ["Trial ends", "{{trialEndsAt}}"],
+])}
 <p>After the trial, billing continues on your selected plan. Use your account number as the M-Pesa Paybill reference.</p>
 ${EMAIL_FOOTER_HTML}`,
   },
@@ -258,11 +257,11 @@ ${EMAIL_FOOTER_HTML}`,
     defaultSubject: "A new customer used your referral — {{customerNumber}}",
     defaultBodyHtml: `<p>Dear {{firstName}},</p>
 <p>A new Starlynx customer has been registered using your referral.</p>
-<p>
-  <strong>Referred customer:</strong> {{referredCustomerName}} ({{referredCustomerNumber}})<br/>
-  <strong>Your account:</strong> {{customerNumber}}<br/>
-  <strong>Pending reward:</strong> {{referralDiscountPercent}}% off your next subscription after they complete their first payment
-</p>
+${emailFacts([
+  ["Referred customer", "{{referredCustomerName}} ({{referredCustomerNumber}})"],
+  ["Your account", "{{customerNumber}}"],
+  ["Pending reward", "{{referralDiscountPercent}}% off your next subscription after they complete their first payment"],
+])}
 <p>We will email you again when the discount is applied to your next billing cycle.</p>
 ${EMAIL_FOOTER_HTML}`,
   },
@@ -274,18 +273,15 @@ ${EMAIL_FOOTER_HTML}`,
     defaultSubject:
       "You've earned a {{referralDiscountPercent}}% referral discount — {{customerNumber}}",
     defaultBodyHtml: `<p>Dear {{firstName}},</p>
-<p>Thank you for referring a new Starlynx customer{{#referredCustomerNumber}} (<strong>{{referredCustomerNumber}}</strong>){{/referredCustomerNumber}}.</p>
+<p>Thank you for referring a new Starlynx customer (<strong>{{referredCustomerNumber}}</strong>).</p>
 <p>As a thank you, your <strong>next subscription</strong> will be discounted by <strong>{{referralDiscountPercent}}%</strong>.</p>
-<p>
-  <strong>Your account:</strong> {{customerNumber}}<br/>
-  <strong>Usual package price:</strong> {{packagePrice}}<br/>
-  <strong>Next cycle with referral discount:</strong> {{referralDiscountedPrice}}
-</p>
+${emailFacts([
+  ["Your account", "{{customerNumber}}"],
+  ["Usual package price", "{{packagePrice}}"],
+  ["Next cycle with referral discount", "{{referralDiscountedPrice}}"],
+])}
 <p>After that billing cycle, your recurring amount returns to the normal package price automatically.</p>
-${EMAIL_FOOTER_HTML}`.replace(
-      "{{#referredCustomerNumber}} (<strong>{{referredCustomerNumber}}</strong>){{/referredCustomerNumber}}",
-      " (<strong>{{referredCustomerNumber}}</strong>)"
-    ),
+${EMAIL_FOOTER_HTML}`,
   },
   action_opened: {
     label: "Reminder opened",
@@ -295,12 +291,12 @@ ${EMAIL_FOOTER_HTML}`.replace(
     defaultSubject: "{{actionTypeName}} — {{customerNumber}}",
     defaultBodyHtml: `<p>Dear {{firstName}},</p>
 <p>Our team has opened a follow-up on your Starlynx account <strong>{{customerNumber}}</strong>.</p>
-<p>
-  <strong>Type:</strong> {{actionTypeName}}<br/>
-  <strong>Details:</strong> {{actionTitle}}<br/>
-  <strong>Scheduled for:</strong> {{dueDate}}<br/>
-  <strong>Building:</strong> {{buildingName}} · apt {{apartmentNumber}}
-</p>
+${emailFacts([
+  ["Type", "{{actionTypeName}}"],
+  ["Details", "{{actionTitle}}"],
+  ["Scheduled for", "{{dueDate}}"],
+  ["Building", "{{buildingName}} · apt {{apartmentNumber}}"],
+])}
 <p>{{actionNotes}}</p>
 <p>{{checklistSummary}}</p>
 <p>A team member may contact you if we need access to the apartment or equipment.</p>
@@ -313,11 +309,11 @@ ${EMAIL_FOOTER_HTML}`,
     defaultSubject: "{{actionTypeName}} complete — {{customerNumber}}",
     defaultBodyHtml: `<p>Dear {{firstName}},</p>
 <p>We have completed the following follow-up on your Starlynx account <strong>{{customerNumber}}</strong>.</p>
-<p>
-  <strong>Type:</strong> {{actionTypeName}}<br/>
-  <strong>Details:</strong> {{actionTitle}}<br/>
-  <strong>Building:</strong> {{buildingName}} · apt {{apartmentNumber}}
-</p>
+${emailFacts([
+  ["Type", "{{actionTypeName}}"],
+  ["Details", "{{actionTitle}}"],
+  ["Building", "{{buildingName}} · apt {{apartmentNumber}}"],
+])}
 <p>{{actionNotes}}</p>
 ${EMAIL_FOOTER_HTML}`,
   },
@@ -329,12 +325,12 @@ ${EMAIL_FOOTER_HTML}`,
     defaultSubject: "Installation complete — {{customerNumber}}",
     defaultBodyHtml: `<p>Dear {{firstName}},</p>
 <p>Your Starlynx installation is complete.</p>
-<p>
-  <strong>Account:</strong> {{customerNumber}}<br/>
-  <strong>Building:</strong> {{buildingName}} · apt {{apartmentNumber}}<br/>
-  <strong>Visit:</strong> {{installationDateTime}}<br/>
-  <strong>Technician:</strong> {{technicianName}}
-</p>
+${emailFacts([
+  ["Account", "{{customerNumber}}"],
+  ["Building", "{{buildingName}} · apt {{apartmentNumber}}"],
+  ["Visit", "{{installationDateTime}}"],
+  ["Technician", "{{technicianName}}"],
+])}
 <p>Your service should now be ready to use.</p>
 ${EMAIL_FOOTER_HTML}`,
   },
@@ -345,11 +341,11 @@ ${EMAIL_FOOTER_HTML}`,
     defaultSubject: "Installation cancelled — {{customerNumber}}",
     defaultBodyHtml: `<p>Dear {{firstName}},</p>
 <p>The scheduled Starlynx installation for account <strong>{{customerNumber}}</strong> has been cancelled.</p>
-<p>
-  <strong>Building:</strong> {{buildingName}} · apt {{apartmentNumber}}<br/>
-  <strong>Scheduled visit:</strong> {{installationDateTime}}<br/>
-  <strong>Reason:</strong> {{cancellationReason}}
-</p>
+${emailFacts([
+  ["Building", "{{buildingName}} · apt {{apartmentNumber}}"],
+  ["Scheduled visit", "{{installationDateTime}}"],
+  ["Reason", "{{cancellationReason}}"],
+])}
 ${EMAIL_FOOTER_HTML}`,
   },
 };
@@ -453,9 +449,9 @@ function migrateNoReplyEmailCopy(html) {
 function normalizeTemplateEntry(key, raw = {}) {
   const def = CUSTOMER_EMAIL_TEMPLATE_DEFS[key];
   if (!def) return null;
-  let bodyHtml = migrateNoReplyEmailCopy(
-    String(raw.bodyHtml || "").trim() || def.defaultBodyHtml
-  );
+  let source = String(raw.bodyHtml || "").trim();
+  if (!source || isUneditedLegacyBody(key, source)) source = def.defaultBodyHtml;
+  let bodyHtml = migrateNoReplyEmailCopy(source);
   if (key === "pause") bodyHtml = migratePauseEmailCopy(bodyHtml);
   bodyHtml = ensureEmailFooter(bodyHtml);
   return {

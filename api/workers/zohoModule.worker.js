@@ -72,6 +72,7 @@ function createZohoModuleProcessor(integration) {
     });
 
     let emailRepair = null;
+    let payLinkRepair = null;
     if (integration === "invoices") {
       try {
         const {
@@ -82,6 +83,18 @@ function createZohoModuleProcessor(integration) {
         });
       } catch (err) {
         syncLog.warn("zoho_invoice_email_repair_skipped", {
+          integration,
+          correlationId,
+          error: err.message || String(err),
+        });
+      }
+      try {
+        const {
+          repairOpenInvoiceStkPayLinks,
+        } = require("../services/invoiceStkPayLink");
+        payLinkRepair = await repairOpenInvoiceStkPayLinks();
+      } catch (err) {
+        syncLog.warn("invoice_stk_pay_link_repair_skipped", {
           integration,
           correlationId,
           error: err.message || String(err),
@@ -105,6 +118,7 @@ function createZohoModuleProcessor(integration) {
       integration,
       ...result,
       emailRepair,
+      payLinkRepair,
       durationMs,
       correlationId,
       syncJobDbId,

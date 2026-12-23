@@ -25,6 +25,12 @@ import {
 } from "react-icons/fi";
 import { api } from "../lib/api";
 import { useAuth } from "../lib/authContext";
+import {
+  acceptLoginNotice,
+  publicAuthError,
+  safeLoginHref,
+  safeReturnPath,
+} from "../lib/loginSecurity";
 import { BRAND } from "../theme";
 
 const BRAND_NAME = "SUL Bix";
@@ -373,13 +379,15 @@ function StatTileCard({
           </Text>
         </Box>
         {!compact && wide ? (
-          <Box w="42%" maxW="140px" alignSelf="flex-end" pb={0.5}>
+          <Box className="login-spark" w="42%" maxW="140px" alignSelf="flex-end" pb={0.5}>
             <MiniSparkline id={`${label}-w`.replace(/\s+/g, "-")} points={sparkPoints} stroke={accent} />
           </Box>
         ) : null}
       </Flex>
       {!compact && !wide ? (
-        <MiniSparkline id={label.replace(/\s+/g, "-")} points={sparkPoints} stroke={accent} />
+        <Box className="login-spark">
+          <MiniSparkline id={label.replace(/\s+/g, "-")} points={sparkPoints} stroke={accent} />
+        </Box>
       ) : null}
     </Box>
   );
@@ -583,16 +591,21 @@ function DesktopCustomerCard({
 }
 
 function TextWithLink({ text, url }: { text: string; url: string }) {
-  const target = url || text.match(/https?:\/\/\S+/)?.[0] || "";
-  if (!target || !text.includes(target)) return <>{text}</>;
-  const start = text.indexOf(target);
+  const href = url ? safeLoginHref(url) : null;
+  if (!href || !text.includes(url)) return <>{text}</>;
+  const start = text.indexOf(url);
   return (
     <>
       {text.slice(0, start)}
-      <a href={target} style={{ color: "inherit", fontWeight: 600, textDecoration: "underline" }}>
-        {target}
+      <a
+        href={href}
+        rel="noopener noreferrer"
+        referrerPolicy="no-referrer"
+        style={{ color: "inherit", fontWeight: 600, textDecoration: "underline" }}
+      >
+        {url}
       </a>
-      {text.slice(start + target.length)}
+      {text.slice(start + url.length)}
     </>
   );
 }
@@ -603,9 +616,10 @@ export function LoginPage() {
   const navigate = useNavigate();
   const sessionExpired =
     (location.state as { reason?: string } | null)?.reason === "session_expired";
-  const redirectTo =
-    (location.state as { from?: { pathname?: string } } | null)?.from
-      ?.pathname || "/";
+  const redirectTo = safeReturnPath(
+    (location.state as { from?: { pathname?: string; search?: string; hash?: string } } | null)
+      ?.from
+  );
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
@@ -630,8 +644,10 @@ export function LoginPage() {
       .loginNotice()
       .then((notice) => {
         if (cancelled || !notice.restricted) return;
-        setLoginNotice(notice.message || "");
-        setProductionLoginUrl(notice.appUrl || "");
+        const safe = acceptLoginNotice(notice.message || "", notice.appUrl || "");
+        if (!safe) return;
+        setLoginNotice(safe.message);
+        setProductionLoginUrl(safe.appUrl);
       })
       .catch(() => {
         /* login still works if the notice cannot be loaded */
@@ -647,12 +663,15 @@ export function LoginPage() {
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
+    if (submitting) return;
     setError("");
     setSubmitting(true);
+    const attemptPassword = password;
     try {
-      await login(email, password);
+      await login(email.trim(), attemptPassword);
+      setPassword("");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Login failed");
+      setError(publicAuthError(err, attemptPassword, "Login failed"));
     } finally {
       setSubmitting(false);
     }
@@ -675,13 +694,14 @@ export function LoginPage() {
 
   async function handleRecoverSubmit(e: FormEvent) {
     e.preventDefault();
+    if (submitting) return;
     setError("");
     setSubmitting(true);
     try {
-      await api.recoverAccount(email);
+      await api.recoverAccount(email.trim());
       setRecoverSent(true);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Unable to send a reset email");
+      setError(publicAuthError(err, "", "Unable to send a reset email"));
     } finally {
       setSubmitting(false);
     }
@@ -711,7 +731,7 @@ export function LoginPage() {
   );
 
   const loginForm = (
-    <Box as="form" onSubmit={handleSubmit} w="full">
+    <form method="post" data-no-draft="" onSubmit={handleSubmit} style={{ width: "100%" }}>
       <Stack gap={{ base: 5, md: 4 }}>
         {statusBanner}
 
@@ -727,9 +747,14 @@ export function LoginPage() {
           </Field.Label>
           <InputGroup startElement={<FiMail color="gray" size={16} />}>
             <Input
+              name="email"
               type="email"
-              autoComplete="email"
+              autoComplete="username"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
               inputMode="email"
+              maxLength={254}
               placeholder="Enter email address"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
@@ -766,9 +791,14 @@ export function LoginPage() {
             }
           >
             <Input
+              name="password"
               data-no-draft=""
               type={showPassword ? "text" : "password"}
               autoComplete="current-password"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              maxLength={128}
               placeholder="Enter your password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
@@ -809,7 +839,7 @@ export function LoginPage() {
           Can't access your account?
         </Button>
       </Stack>
-    </Box>
+    </form>
   );
 
   const recoverForm = recoverSent ? (
@@ -838,7 +868,7 @@ export function LoginPage() {
       </Button>
     </Stack>
   ) : (
-    <Box as="form" onSubmit={handleRecoverSubmit} w="full">
+    <form method="post" data-no-draft="" onSubmit={handleRecoverSubmit} style={{ width: "100%" }}>
       <Stack gap={{ base: 5, md: 4 }}>
         {statusBanner}
         <Text fontSize="sm" color="fg.muted" lineHeight="1.55">
@@ -858,9 +888,14 @@ export function LoginPage() {
           </Field.Label>
           <InputGroup startElement={<FiMail color="gray" size={16} />}>
             <Input
+              name="email"
               type="email"
-              autoComplete="email"
+              autoComplete="username"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
               inputMode="email"
+              maxLength={254}
               placeholder="Enter email address"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
@@ -900,7 +935,7 @@ export function LoginPage() {
           Back to sign in
         </Button>
       </Stack>
-    </Box>
+    </form>
   );
 
   const authPanel = mode === "recover" ? recoverForm : loginForm;
@@ -925,14 +960,48 @@ export function LoginPage() {
         position="relative"
         overflowX="hidden"
         overflowY="auto"
+        className="login-mobile"
         css={{
           WebkitOverflowScrolling: "touch",
           overscrollBehaviorY: "contain",
+          "@media (max-height: 760px)": {
+            "& .login-hero": {
+              paddingTop: "max(1rem, calc(env(safe-area-inset-top, 0px) + 0.75rem))",
+              paddingBottom: "0.75rem",
+            },
+            "& .login-hero-brand": {
+              marginBottom: "0.75rem",
+            },
+            "& .login-hero-title": {
+              marginBottom: "0.75rem",
+              fontSize: "16px",
+            },
+            "& .login-stats": {
+              gap: "0.5rem",
+            },
+            "& .login-spark": {
+              display: "none",
+            },
+            "& .login-sheet": {
+              paddingTop: "0.65rem",
+              marginTop: "0.25rem",
+            },
+            "& .login-sheet-form": {
+              marginTop: "0.75rem",
+            },
+            "& .login-sheet-form form > div": {
+              gap: "0.75rem",
+            },
+            "& .login-copyright": {
+              marginTop: "0.5rem",
+            },
+          },
         }}
       >
         <HeroBackdrop />
 
         <Box
+          className="login-hero"
           position="relative"
           zIndex={1}
           flexShrink={0}
@@ -940,7 +1009,7 @@ export function LoginPage() {
           pt="max(2.5rem, calc(env(safe-area-inset-top, 0px) + 1.5rem))"
           pb={6}
         >
-          <Flex align="center" gap={3} mb={6}>
+          <Flex className="login-hero-brand" align="center" gap={3} mb={6}>
             <Flex
               boxSize="48px"
               borderRadius="xl"
@@ -975,6 +1044,7 @@ export function LoginPage() {
           </Flex>
 
           <Heading
+            className="login-hero-title"
             color="white"
             fontSize="18.5px"
             lineHeight="1.4"
@@ -986,7 +1056,7 @@ export function LoginPage() {
             {HERO_HEADLINE}
           </Heading>
 
-          <Box display="grid" gridTemplateColumns="1fr 1fr" gap={3.5} w="full">
+          <Box className="login-stats" display="grid" gridTemplateColumns="1fr 1fr" gap={3.5} w="full">
             <StatTileCard
               label="Transactions"
               value={heroStats.transactions}
@@ -1017,6 +1087,7 @@ export function LoginPage() {
         </Box>
 
         <Flex
+          className="login-sheet"
           position="relative"
           zIndex={2}
           direction="column"
@@ -1045,9 +1116,9 @@ export function LoginPage() {
             {panelTitle}
           </Heading>
 
-          <Box flexShrink={0} mt={5}>{authPanel}</Box>
+          <Box className="login-sheet-form" flexShrink={0} mt={5}>{authPanel}</Box>
 
-          <Text mt={4} mb={1} fontSize="2xs" color="fg.subtle" textAlign="center" flexShrink={0}>
+          <Text className="login-copyright" mt={4} mb={1} fontSize="2xs" color="fg.subtle" textAlign="center" flexShrink={0}>
             {COPYRIGHT}
           </Text>
         </Flex>

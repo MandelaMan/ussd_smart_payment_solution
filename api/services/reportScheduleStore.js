@@ -6,6 +6,7 @@ const { query } = require("../config/db");
 const { getReportDefinition, runReport } = require("./reportStore");
 const { toExcel, toPdf, toCsv } = require("../utils/reportExport");
 const { sendZohoMail, isZohoMailConfigured } = require("../utils/zohoMail");
+const { wrapEmailDocument, escapeHtml: escapeMailHtml } = require("../utils/emailLayout");
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -406,7 +407,13 @@ async function deliverSchedule(schedule) {
   const fileName = `${safeTitle}.${file.ext}`;
   const covered = periodLabel(runParams, report);
   const subject = `${def.title} — ${covered}`;
-  const html = `<p>${def.title} is attached.</p><p>Period: ${covered}</p>`;
+  const html = wrapEmailDocument({
+    eyebrow: "SUL Bix",
+    title: "Scheduled report",
+    tone: "brand",
+    preheader: `${def.title} is attached.`,
+    bodyHtml: `<p><strong>${escapeMailHtml(def.title)}</strong> is attached.</p><p>Period: ${escapeMailHtml(covered)}</p>`,
+  });
 
   if (!isZohoMailConfigured()) {
     await query(

@@ -6,7 +6,9 @@ import Underline from "@tiptap/extension-underline";
 import Link from "@tiptap/extension-link";
 import Placeholder from "@tiptap/extension-placeholder";
 import { api } from "../../lib/api";
+import { blobToDataUrl, prepareEmailImage } from "../../lib/mediaUpload";
 import { EmailImage, emailImageWidth } from "./resizableEmailImage";
+import { MediaLibraryDialog } from "../communication/MediaLibraryDialog";
 import TextAlign from "@tiptap/extension-text-align";
 import { TextStyle, Color } from "@tiptap/extension-text-style";
 import { TableKit } from "@tiptap/extension-table";
@@ -18,6 +20,7 @@ import {
   FiLink,
   FiType,
   FiHash,
+  FiFolder,
   FiImage,
   FiUpload,
   FiCode,
@@ -88,63 +91,7 @@ function ToolbarButton({
   );
 }
 
-const MAX_EMAIL_IMAGE_BYTES = 4 * 1024 * 1024;
 const IMAGE_WIDTH_PRESETS = [160, 320, 480] as const;
-
-function blobToDataUrl(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result || ""));
-    reader.onerror = () => reject(new Error("Could not read the image."));
-    reader.readAsDataURL(blob);
-  });
-}
-
-/** Shrink large photos before upload. GIFs are kept so animation is not lost. */
-async function prepareEmailImage(file: File): Promise<Blob> {
-  const allowed = ["image/jpeg", "image/png", "image/gif", "image/webp"];
-  if (!allowed.includes(file.type)) {
-    throw new Error("Use a PNG, JPEG, GIF, or WebP image.");
-  }
-  if (file.size > MAX_EMAIL_IMAGE_BYTES && file.type === "image/gif") {
-    throw new Error("GIF images must be under 4 MB.");
-  }
-  if (file.type === "image/gif" || file.size <= 400 * 1024) {
-    if (file.size > MAX_EMAIL_IMAGE_BYTES) {
-      throw new Error("Image must be under 4 MB.");
-    }
-    return file;
-  }
-  const bitmap = await createImageBitmap(file);
-  try {
-    const maxEdge = 1600;
-    const scale = Math.min(1, maxEdge / Math.max(bitmap.width, bitmap.height));
-    const width = Math.max(1, Math.round(bitmap.width * scale));
-    const height = Math.max(1, Math.round(bitmap.height * scale));
-    if (scale === 1 && file.size <= MAX_EMAIL_IMAGE_BYTES) return file;
-    const canvas = document.createElement("canvas");
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) {
-      if (file.size > MAX_EMAIL_IMAGE_BYTES) {
-        throw new Error("Image must be under 4 MB.");
-      }
-      return file;
-    }
-    ctx.drawImage(bitmap, 0, 0, width, height);
-    const type = file.type === "image/png" ? "image/png" : "image/jpeg";
-    const blob = await new Promise<Blob | null>((resolve) => {
-      canvas.toBlob((next) => resolve(next), type, 0.86);
-    });
-    if (!blob || blob.size > MAX_EMAIL_IMAGE_BYTES) {
-      throw new Error("Image must be under 4 MB.");
-    }
-    return blob;
-  } finally {
-    bitmap.close();
-  }
-}
 
 function ToolbarDivider() {
   return <Box w="1px" h="18px" bg="border" mx={1} flexShrink={0} />;
@@ -175,6 +122,7 @@ export function RichTextEditor({
   const externalUpdate = useRef(false);
   const proxyRef = useRef<HTMLTextAreaElement>(null);
   const [uploadingImage, setUploadingImage] = useState(false);
+  const [libraryOpen, setLibraryOpen] = useState(false);
   const minHeightPx = parsePx(minH, 120);
   const [bodyHeight, setBodyHeight] = useState(minHeightPx);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
@@ -323,9 +271,10 @@ export function RichTextEditor({
     try {
       const prepared = await prepareEmailImage(file);
       const contentBase64 = await blobToDataUrl(prepared);
-      const uploaded = await api.uploadEmailImage(contentBase64);
-      if (!uploaded?.url) throw new Error("Image upload did not return a link.");
-      editor.chain().focus().setImage({ src: uploaded.url, alt: file.name }).run();
+      const uploaded = await api.uploadEmailImage(contentBase64, file.name);
+      const src = uploaded.previewUrl || uploaded.path || uploaded.url;
+      if (!src) throw new Error("Image upload did not return a link.");
+      editor.chain().focus().setImage({ src, alt: file.name }).run();
     } catch (err) {
       window.alert(err instanceof Error ? err.message : "Could not upload the image.");
     } finally {
@@ -544,6 +493,20 @@ export function RichTextEditor({
         >
           <FiUpload />
           {uploadingImage ? "Uploading…" : "Upload image"}
+        </Button>
+        <Button
+          size="xs"
+          variant="ghost"
+          gap={1}
+          title="Insert an image already stored in Media"
+          disabled={toolsDisabled}
+          onMouseDown={(e) => {
+            e.preventDefault();
+            setLibraryOpen(true);
+          }}
+        >
+          <FiFolder />
+          Media
         </Button>
         <input
           ref={imageInputRef}
@@ -921,6 +884,17 @@ export function RichTextEditor({
       </Flex>
       <PlaceholderSuggestMenu
         {...(htmlMode ? textSuggest.menuProps : editorSuggest.menuProps)}
+      />
+      <MediaLibraryDialog
+        open={libraryOpen}
+        onClose={() => setLibraryOpen(false)}
+        onSelect={(item) => {
+          editor
+            .chain()
+            .focus()
+            .setImage({ src: item.previewUrl || item.path, alt: item.originalName })
+            .run();
+        }}
       />
     </Box>
   );

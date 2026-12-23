@@ -80,12 +80,14 @@ import {
 } from "./CustomerNoteCard";
 import { useAuth } from "../../lib/authContext";
 import { canViewDstvSerial, hasPermission, isDstvPartner } from "../../lib/rbac";
-import { DataTable, DataTableSortHeader, dataTableCellProps } from "../ui/DataTable";
+import { DataTable, DataTableColumnHeader, DataTableSortHeader, dataTableCellProps } from "../ui/DataTable";
 import { TextStatus } from "../ui/TextStatus";
 import { DetailCard, DetailGrid } from "../module/EntityExpandShell";
 import { DstvSerialMissingBadge } from "./DstvSerialMissingBadge";
 import { CatalogPackageMissingBadge } from "./CatalogPackageMissingBadge";
 import { AppDialog } from "../ui/AppDialog";
+import { InvoiceStkPromptDialog } from "../billing/InvoiceStkPromptDialog";
+import { canPromptZohoInvoiceStk } from "../../lib/invoiceStk";
 import { SelectField } from "../ui/SelectField";
 import { DateField } from "../ui/DateField";
 import { todayYmd } from "../../lib/advanceDueDate";
@@ -146,9 +148,23 @@ const expandPanelMotion = {
   },
 } as const;
 
+function mobileHeaderOffset() {
+  if (typeof window === "undefined") return 0;
+  if (!window.matchMedia("(max-width: 1023px)").matches) return 0;
+  const header = document.querySelector<HTMLElement>(".mobile-page-header");
+  if (!header || getComputedStyle(header).display === "none") return 0;
+  return Math.ceil(header.getBoundingClientRect().height) + 8;
+}
+
 function scrollPanelIntoView(el: HTMLElement | null) {
   if (!el) return;
   window.requestAnimationFrame(() => {
+    const headerOffset = mobileHeaderOffset();
+    if (headerOffset > 0) {
+      el.style.scrollMarginTop = `${headerOffset}px`;
+      el.scrollIntoView({ behavior: "smooth", block: "start" });
+      return;
+    }
     el.scrollIntoView({ behavior: "smooth", block: "nearest" });
   });
 }
@@ -1431,6 +1447,9 @@ export function CustomerExpandPanel({
 }: Props) {
   const { user } = useAuth();
   const canViewReminders = hasPermission(user, "action_items.view");
+  const canPromptInvoiceStk =
+    !readOnly &&
+    (hasPermission(user, "billing.communicate") || hasPermission(user, "customers.edit"));
   const canCreateAction = hasPermission(user, "action_items.create");
   const allowViewDstvSerial = canViewDstvSerial(user);
   const dstvPartner = isDstvPartner(user);
@@ -1454,6 +1473,7 @@ export function CustomerExpandPanel({
   const [dismissFormerPromptOpen, setDismissFormerPromptOpen] = useState(false);
   const [dismissingFormerPrompt, setDismissingFormerPrompt] = useState(false);
   const [removeExtraTvsOpen, setRemoveExtraTvsOpen] = useState(false);
+  const [stkInvoice, setStkInvoice] = useState<ZohoInvoice | null>(null);
   const [removingExtraTvs, setRemovingExtraTvs] = useState(false);
   const [paymentAlreadyMade, setPaymentAlreadyMade] = useState(true);
   const [paymentMethod, setPaymentMethod] = useState<"" | "mpesa" | "paystack" | "bank">("");
@@ -1506,6 +1526,10 @@ export function CustomerExpandPanel({
         balanceDue: (invoice) => invoice.balanceDue,
       }),
     [zohoStatus?.invoices, invoiceSorts]
+  );
+  const promptableInvoices = useMemo(
+    () => sortedInvoices.filter((invoice) => canPromptZohoInvoiceStk(invoice)),
+    [sortedInvoices]
   );
 
   /** Former-tenant history still on the linked Zoho contact (hidden from the table). */
@@ -2396,6 +2420,46 @@ export function CustomerExpandPanel({
               loading={integrationsLoading || zohoLoading}
               skeletonCount={4}
             />
+            {canPromptInvoiceStk &&
+            !hideFinancials &&
+            !zohoStatus?.billedViaAgency &&
+            promptableInvoices.length > 0 ? (
+              <Stack
+                gap={2}
+                border="1px solid"
+                borderColor="border.muted"
+                borderRadius="md"
+                px={{ base: 2.5, md: 3 }}
+                py={{ base: 2.5, md: 3 }}
+              >
+                {promptableInvoices.map((invoice) => (
+                  <Flex
+                    key={invoice.id}
+                    align={{ base: "stretch", sm: "center" }}
+                    justify="space-between"
+                    gap={2}
+                    direction={{ base: "column", sm: "row" }}
+                  >
+                    <Box minW={0}>
+                      <Text fontSize="xs" fontWeight="semibold" fontFamily="mono" color="brand.700">
+                        {invoice.invoiceNumber || invoice.id}
+                      </Text>
+                      <Text fontSize="2xs" color="fg.muted">
+                        Balance{" "}
+                        {invoice.balanceDue != null ? formatCurrency(invoice.balanceDue) : "—"}
+                      </Text>
+                    </Box>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setStkInvoice(invoice)}
+                    >
+                      Send Mpesa prompt
+                    </Button>
+                  </Flex>
+                ))}
+              </Stack>
+            ) : null}
             {showMediaServerStatus ? (
               <StatusNarrationBlock
                 title="Media server"
@@ -3079,26 +3143,39 @@ export function CustomerExpandPanel({
                   w="full"
                 >
                   {sortedInvoices.map((invoice) => (
-                    <Flex key={invoice.id} px={2.5} py={2} justify="space-between" gap={2} minW={0}>
-                      <Box flex={1} minW={0}>
-                        <Text fontSize="xs" fontWeight="semibold" color="brand.700" fontFamily="mono" lineClamp={1}>
-                          {invoice.invoiceNumber || invoice.id}
-                        </Text>
-                        <Text fontSize="2xs" color="fg.muted" mt={0.5}>
-                          Sent {invoice.date ? formatDate(invoice.date) : "—"}
-                          {" · "}
-                          Due {invoice.dueDate ? formatDate(invoice.dueDate) : "—"}
-                        </Text>
-                      </Box>
-                      <Box textAlign="right" flexShrink={0}>
-                        <Text fontSize="xs" fontWeight="semibold" whiteSpace="nowrap">
-                          {invoice.balanceDue != null ? formatCurrency(invoice.balanceDue) : "—"}
-                        </Text>
-                        <Box mt={0.5} display="flex" justifyContent="flex-end">
-                          <TextStatus status={invoice.status} />
+                    <Box key={invoice.id} px={2.5} py={2.5} minW={0}>
+                      <Flex justify="space-between" align="flex-start" gap={2} minW={0}>
+                        <Box flex={1} minW={0}>
+                          <Text fontSize="xs" fontWeight="semibold" color="brand.700" fontFamily="mono" lineClamp={1}>
+                            {invoice.invoiceNumber || invoice.id}
+                          </Text>
+                          <Text fontSize="2xs" color="fg.muted" mt={0.5}>
+                            Sent {invoice.date ? formatDate(invoice.date) : "—"}
+                            {" · "}
+                            Due {invoice.dueDate ? formatDate(invoice.dueDate) : "—"}
+                          </Text>
                         </Box>
-                      </Box>
-                    </Flex>
+                        <Box textAlign="right" flexShrink={0}>
+                          <Text fontSize="xs" fontWeight="semibold" whiteSpace="nowrap">
+                            {invoice.balanceDue != null ? formatCurrency(invoice.balanceDue) : "—"}
+                          </Text>
+                          <Box mt={0.5} display="flex" justifyContent="flex-end">
+                            <TextStatus status={invoice.status} />
+                          </Box>
+                        </Box>
+                      </Flex>
+                      {canPromptInvoiceStk && canPromptZohoInvoiceStk(invoice) ? (
+                        <Button
+                          mt={2}
+                          w="full"
+                          size="sm"
+                          variant="outline"
+                          onClick={() => setStkInvoice(invoice)}
+                        >
+                          Send Mpesa prompt
+                        </Button>
+                      ) : null}
+                    </Box>
                   ))}
                 </Stack>
                 <Box display={{ base: "none", lg: "block" }}>
@@ -3111,6 +3188,9 @@ export function CustomerExpandPanel({
                         <DataTableSortHeader label="Status" column="status" sorts={invoiceSorts} onSort={toggleInvoiceSort} />
                         <DataTableSortHeader label="Total" column="total" sorts={invoiceSorts} onSort={toggleInvoiceSort} defaultDir="desc" />
                         <DataTableSortHeader label="Balance" column="balanceDue" sorts={invoiceSorts} onSort={toggleInvoiceSort} defaultDir="desc" />
+                        {canPromptInvoiceStk ? (
+                          <DataTableColumnHeader>Collect</DataTableColumnHeader>
+                        ) : null}
                       </Table.Row>
                     </Table.Header>
                     <Table.Body>
@@ -3134,6 +3214,21 @@ export function CustomerExpandPanel({
                           <Table.Cell {...dataTableCellProps} color="fg.muted">
                             {invoice.balanceDue != null ? formatCurrency(invoice.balanceDue) : "—"}
                           </Table.Cell>
+                          {canPromptInvoiceStk ? (
+                            <Table.Cell {...dataTableCellProps}>
+                              {canPromptZohoInvoiceStk(invoice) ? (
+                                <Button
+                                  size="xs"
+                                  variant="outline"
+                                  onClick={() => setStkInvoice(invoice)}
+                                >
+                                  Send Mpesa prompt
+                                </Button>
+                              ) : (
+                                "—"
+                              )}
+                            </Table.Cell>
+                          ) : null}
                         </Table.Row>
                       ))}
                     </Table.Body>
@@ -3245,6 +3340,37 @@ export function CustomerExpandPanel({
       </Box>
       </Box>
     </Box>
+
+      <InvoiceStkPromptDialog
+        target={
+          stkInvoice && customer
+            ? { kind: "customer", customerId: customer.id, invoice: stkInvoice }
+            : null
+        }
+        onClose={() => setStkInvoice(null)}
+        onSent={() => {
+          void api.getCustomerInvoices(customerId).then((invoiceRes) => {
+            setZohoStatus(
+              buildZohoStatusFromInvoices(
+                invoiceRes.invoices,
+                invoiceRes.zohoLinked,
+                invoiceRes.zohoContactId,
+                {
+                  billedViaAgency: invoiceRes.billedViaAgency,
+                  agencyName: invoiceRes.agencyName,
+                  billingNote: invoiceRes.billingNote,
+                  lastSyncedAt: invoiceRes.lastSyncedAt,
+                  fromSnapshot: invoiceRes.fromSnapshot,
+                  cacheFresh: invoiceRes.cacheFresh,
+                  creditBalance: invoiceRes.creditBalance,
+                  hasFormerTenantInvoices: invoiceRes.hasFormerTenantInvoices,
+                  formerTenantInvoiceCount: invoiceRes.formerTenantInvoiceCount,
+                }
+              )
+            );
+          });
+        }}
+      />
 
       <AppDialog
         open={removeExtraTvsOpen}

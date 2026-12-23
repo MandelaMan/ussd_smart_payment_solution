@@ -43,7 +43,7 @@ describe("reconciliation notices", () => {
         detail: "Payment PAY-Y on invoice INV-Y. Customer was not emailed.",
       },
     ]);
-    assert.match(html, /<th>Payment<\/th>/);
+    assert.match(html, /<th\b[^>]*>Payment<\/th>/);
     assert.match(html, /PAY-Y/);
     assert.match(html, /MPESA-Y/);
     assert.match(html, /KES 30,000/);
