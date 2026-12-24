@@ -367,6 +367,32 @@ function paybillRefTokens(value) {
   return { normalized, compact, lastSegment };
 }
 
+/**
+ * Paybill refs sometimes include the payer name after the account:
+ * "GM-401 Roshan Verjee" → ["GM-401 Roshan Verjee", "GM-401-ROSHAN", "GM-401"].
+ * Trailing segments without a digit are treated as a name, not a unit.
+ */
+function paybillRefCandidates(value) {
+  const raw = String(value || "").trim();
+  const normalized = normalizePaybillAccountRef(raw);
+  const candidates = [];
+  const seen = new Set();
+  const add = (item) => {
+    const key = String(item || "").trim();
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    candidates.push(key);
+  };
+  add(raw);
+  add(normalized);
+  const parts = normalized.split("-").filter(Boolean);
+  while (parts.length > 1 && !/[0-9]/.test(parts[parts.length - 1])) {
+    parts.pop();
+    add(parts.join("-"));
+  }
+  return candidates;
+}
+
 function significantPhoneDigits(value) {
   const digits = String(value || "").replace(/\D/g, "");
   if (digits.length < 9) return "";
@@ -499,6 +525,7 @@ module.exports = {
   compactCustomerNumber,
   normalizePaybillAccountRef,
   paybillRefTokens,
+  paybillRefCandidates,
   scoreCustomerAgainstPaybillRef,
   pickUniquePaybillCustomer,
   isValidPaybillAccountRef,

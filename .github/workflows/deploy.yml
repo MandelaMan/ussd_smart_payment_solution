@@ -124,6 +124,8 @@ jobs:
             public/email-images/christmas-tree.jpg \
             public/email-images/christmas-heading.png \
             public/email-images/christmas-logos.png \
+            public/email-images/christmas-lockup.png \
+            public/email-images/dstv-business.png \
             "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}:${STAGING_TARGET}/public/email-images/"
 
       - name: Install, migrate, and reload staging API
@@ -221,6 +223,8 @@ jobs:
             public/email-images/christmas-tree.jpg \
             public/email-images/christmas-heading.png \
             public/email-images/christmas-logos.png \
+            public/email-images/christmas-lockup.png \
+            public/email-images/dstv-business.png \
             "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}:${PROD_TARGET}/public/email-images/"
 
       - name: Install, migrate, and reload production

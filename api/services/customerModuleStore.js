@@ -27,6 +27,7 @@ const {
   liveCustomerNumber,
   archiveCancelledCustomerNumber,
   paybillRefTokens,
+  paybillRefCandidates,
   pickUniquePaybillCustomer,
   normalizePremiseType,
   shopLocationCode,
@@ -5277,6 +5278,15 @@ async function findCustomerByNumber(customerNumber) {
  * Uses the paying MSISDN to break ties when several apartments share the token.
  */
 async function resolveCustomerByPaybillRef(rawRef, options = {}) {
+  const raw = String(rawRef || "").trim();
+  for (const candidate of paybillRefCandidates(raw)) {
+    const hit = await resolveCustomerByPaybillRefExact(candidate, options);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+async function resolveCustomerByPaybillRefExact(rawRef, options = {}) {
   const raw = String(rawRef || "").trim();
   const { normalized, compact, lastSegment } = paybillRefTokens(raw);
   if (!compact || compact.length < 3) return null;

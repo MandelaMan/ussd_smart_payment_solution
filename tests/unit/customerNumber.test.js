@@ -9,6 +9,7 @@ const {
   archiveCancelledCustomerNumber,
   compactCustomerNumber,
   normalizePaybillAccountRef,
+  paybillRefCandidates,
   pickUniquePaybillCustomer,
   isValidPaybillAccountRef,
   normalizePremiseType,
@@ -344,6 +345,17 @@ describe("paybill customer recognition", () => {
     const word = "\u0418\u0412\u0410\u041D502";
     assert.equal(normalizePaybillAccountRef(word), word);
     assert.equal(isValidPaybillAccountRef(word), false);
+  });
+
+  it("drops a trailing payer name from a paybill account ref", () => {
+    assert.deepEqual(paybillRefCandidates("GM-401 Roshan Verjee"), [
+      "GM-401 Roshan Verjee",
+      "GM-401-ROSHAN-VERJEE",
+      "GM-401-ROSHAN",
+      "GM-401",
+    ]);
+    assert.deepEqual(paybillRefCandidates("ET-A502"), ["ET-A502"]);
+    assert.deepEqual(paybillRefCandidates("AZE-AH-SHP-S20"), ["AZE-AH-SHP-S20"]);
   });
 
   it("ignores cancelled and archived customers", () => {

@@ -207,7 +207,7 @@ function isDesignedCardLayout(html) {
   const src = String(html || "");
   return (
     /data-slx-layout\s*=\s*["']card["']/i.test(src) ||
-    /\/email-images\/christmas-tree\.jpg/i.test(src)
+    /\/email-images\/christmas-heading\.png/i.test(src)
   );
 }
 
@@ -215,7 +215,10 @@ function wrapDesignedCardDocument(src, { preheader = "", origin = "" } = {}) {
   const hidden = preheader
     ? `<div style="display:none;font-size:1px;line-height:1px;max-height:0;max-width:0;opacity:0;overflow:hidden;mso-hide:all;">${escapeHtml(preheader)}</div>`
     : "";
-  const html = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light"><meta name="supported-color-schemes" content="light"><title>Starlynx</title><style type="text/css">@media only screen and (max-width:620px){.slx-card-side,.slx-card-copy{display:block!important;width:100%!important;}.slx-card-side img{width:100%!important;max-width:100%!important;height:auto!important;}}</style></head><body style="margin:0;padding:0;background:#eef1f3;">${hidden}<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#eef1f3" style="background:#eef1f3;"><tr><td align="center" style="padding:24px 12px;"><table role="presentation" width="640" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:640px;"><tr><td data-slx-body="1" align="center" style="padding:0;font-family:${FONT};">${src}${BODY_END}</td></tr></table></td></tr></table></body></html>`;
+  const centered = String(src || "")
+    .replace(/\salign=(["'])left\1/gi, ' align="center"')
+    .replace(/text-align\s*:\s*left/gi, "text-align:center");
+  const html = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light"><meta name="supported-color-schemes" content="light"><title>Starlynx</title></head><body style="margin:0;padding:0;background:#eef1f3;">${hidden}<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#eef1f3" style="background:#eef1f3;"><tr><td align="center" style="padding:24px 12px;"><table role="presentation" width="640" cellpadding="0" cellspacing="0" border="0" bgcolor="#eef1f3" style="width:100%;max-width:640px;background:#eef1f3;"><tr><td data-slx-body="1" align="center" style="padding:0;font-family:${FONT};text-align:center;">${centered}${BODY_END}</td></tr></table></td></tr></table></body></html>`;
   return rewriteEmailAssetUrls(html, origin);
 }
 

@@ -123,15 +123,17 @@ describe("lightweight email layout", () => {
     });
     assert.match(html, /Dear Valued Customers/);
     assert.match(html, /The Starlynx Utility Limited Team/);
-    assert.match(
-      html,
-      /src="https:\/\/app\.sulsolutions\.biz\/email-images\/christmas-tree\.jpg"/
-    );
-    assert.match(html, /christmas-heading\.png/);
-    assert.match(html, /christmas-logos\.png/);
+    assert.match(html, /Merry Christmas/);
+    assert.match(html, /christmas-lockup\.png/);
+    assert.doesNotMatch(html, /christmas-heading\.png/);
+    assert.doesNotMatch(html, /christmas-logos\.png/);
+    assert.doesNotMatch(html, /christmas-tree\.jpg/);
     assert.match(html, /Thank you,<br\/>Starlynx Customer Support/);
+    assert.match(html, /text-align:center/);
+    assert.doesNotMatch(html, /text-align:left/);
     assert.doesNotMatch(html, /width="560"/);
     assert.doesNotMatch(html, /starlynx-logo\.png/);
     assert.match(html, /max-width:640px/);
+    assert.match(html, /background:#eef1f3/);
   });
 });

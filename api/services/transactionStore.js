@@ -21,12 +21,19 @@ function rowToLegacyTxn(row) {
   };
 }
 
+/** Daraja may send a 12-digit MSISDN or a 64-character hashed MSISDN. */
+function storedMpesaPhone(phone) {
+  const value = String(phone || "").trim();
+  if (!value) return null;
+  return value.slice(0, 128);
+}
+
 function legacyToRow(txn = {}) {
   return {
     checkout_request_id: txn.CheckoutRequestID || null,
     merchant_request_id: txn.MerchantRequestID || null,
     mpesa_receipt: txn.MpesaReceiptNumber || null,
-    phone: txn.PhoneNumber ? String(txn.PhoneNumber) : null,
+    phone: storedMpesaPhone(txn.PhoneNumber),
     amount: txn.Amount != null ? Number(txn.Amount) : null,
     account_reference: txn.AccountReference || null,
     status: txn.Status || "PENDING",
@@ -226,7 +233,7 @@ async function recordC2BConfirmation({
      VALUES (?, ?, ?, ?, 'SUCCESS', ?, 'C2B', ?)`,
     [
       receipt,
-      phone ? String(phone) : null,
+      storedMpesaPhone(phone),
       amount != null ? Number(amount) : null,
       accountReference ? String(accountReference) : null,
       transactionDate ? String(transactionDate) : null,
@@ -274,4 +281,5 @@ module.exports = {
   recordC2BConfirmation,
   updateAccountReferenceById,
   findByMpesaReceipt,
+  storedMpesaPhone,
 };

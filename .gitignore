@@ -20,6 +20,8 @@ public/email-images/*
 !public/email-images/christmas-tree.jpg
 !public/email-images/christmas-heading.png
 !public/email-images/christmas-logos.png
+!public/email-images/christmas-lockup.png
+!public/email-images/dstv-business.png
 
 # Uploaded media library files (served from /media)
 public/media/*
