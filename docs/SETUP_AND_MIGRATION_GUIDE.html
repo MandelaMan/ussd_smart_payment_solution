@@ -1082,7 +1082,7 @@ pm2 startup              # follow printed instructions</code></pre>
         </ul>
       </li>
       <li>After deployment, admin can register C2B URLs via <code>POST /api/payment/register</code> (admin role).</li>
-      <li>Switch <code>TOKEN_URL</code>, <code>STK_PUSH_ENDPOINT</code>, and credentials from sandbox to production URLs.</li>
+      <li>Switch <code>TOKEN_URL</code>, <code>STK_PUSH_ENDPOINT</code>, C2B, B2C, and the other Daraja product URLs from sandbox to <code>https://api.safaricom.co.ke</code>, and use the production credentials. Set <code>MPESA_ENV=production</code> so missing URLs resolve to the live hosts instead of sandbox.</li>
     </ol>
 
     <h3>12.3 TISP WebISPService</h3>

@@ -9,6 +9,7 @@ const morgan = require("morgan");
 const cookieParser = require("cookie-parser");
 
 const { loadEnv, validateProductionSecrets } = require("./api/config/env");
+const { validateMpesaUrls } = require("./api/utils/mpesaUrls");
 const { getPool } = require("./api/config/db");
 const { connectRedis, pingRedis } = require("./api/config/redis");
 const notFound = require("./api/middleware/notFound");
@@ -19,6 +20,7 @@ const { syncLog } = require("./api/lib/structuredLogger");
 
 const env = loadEnv();
 validateProductionSecrets(env);
+validateMpesaUrls();
 const app = express();
 
 if (env.NODE_ENV === "production") {

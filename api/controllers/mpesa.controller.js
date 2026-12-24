@@ -31,6 +31,7 @@ const {
 const { planInvoicePayment } = require("../utils/mpesaPaymentPlan");
 const { recordMpesaDepositPayment } = require("../utils/mpesaZohoDepositFlow");
 const { isValidPaybillAccountRef, normalizePaybillAccountRef } = require("../utils/customerNumber");
+const { getMpesaUrls } = require("../utils/mpesaUrls");
 
 // 👇 ADD: import Zoho helpers (adjust path if needed)
 const {
@@ -51,24 +52,12 @@ const { normalizeSubscriptionStatus } = require("../utils/subscriptionStatus");
 /* ================================================================== */
 /*                         ENV & CONSTANTS                            */
 /* ================================================================== */
-const NODE_ENV = process.env.NODE_ENV || "development";
 const TZ = "Africa/Nairobi";
 
-/** Daraja (env-driven, defaults to sandbox) */
-const TOKEN_URL =
-  process.env.TOKEN_URL ||
-  "https://sandbox.safaricom.co.ke/oauth/v1/generate?grant_type=client_credentials";
-const STK_PUSH_ENDPOINT =
-  process.env.STK_PUSH_ENDPOINT ||
-  "https://sandbox.safaricom.co.ke/mpesa/stkpush/v1/processrequest";
-
-/** C2B (register/simulate available only on sandbox) */
-const C2B_REGISTER_URL =
-  process.env.MPESA_C2B_REGISTER_URL ||
-  "https://sandbox.safaricom.co.ke/mpesa/c2b/v1/registerurl";
-const C2B_SIMULATE_URL =
-  process.env.MPESA_C2B_SIMULATE_URL ||
-  "https://sandbox.safaricom.co.ke/mpesa/c2b/v1/simulate";
+/** Daraja URLs resolve from env, then live vs sandbox defaults. */
+function darajaUrls() {
+  return getMpesaUrls();
+}
 
 /** Shortcode & callback URLs */
 const MPESA_SHORTCODE = process.env.MPESA_SHORTCODE;
@@ -77,9 +66,6 @@ const MPESA_CONFIRMATION_URL = process.env.MPESA_CONFIRMATION_URL;
 const MPESA_VALIDATION_URL = process.env.MPESA_VALIDATION_URL;
 
 /** ISP endpoints — URL resolved in ../utils/tispUrls (HTTP only) */
-const B2C_ENDPOINT =
-  process.env.MPESA_B2C_ENDPOINT ||
-  "https://sandbox.safaricom.co.ke/mpesa/b2c/v1/paymentrequest";
 const B2C_COMMAND_ID = process.env.MPESA_B2C_COMMAND_ID || "BusinessPayment";
 const B2C_PARTY_A = process.env.MPESA_B2C_PARTY_A || MPESA_SHORTCODE;
 const B2C_TIMEOUT_URL =
@@ -393,7 +379,7 @@ const getAccessToken = async () => {
   const auth = Buffer.from(`${consumer_key}:${secret_key}`).toString("base64");
   const config = { headers: { Authorization: `Basic ${auth}` } };
 
-  const { data } = await axios.get(TOKEN_URL, config);
+  const { data } = await axios.get(darajaUrls().token, config);
   return data.access_token;
 };
 
@@ -602,7 +588,7 @@ async function sendB2CPayout({ phone, amount, remarks }) {
     Occasion: B2C_OCCASION,
   };
 
-  const { data, status } = await axios.post(B2C_ENDPOINT, payload, {
+  const { data, status } = await axios.post(darajaUrls().b2c, payload, {
     headers: { Authorization: `Bearer ${token}` },
     timeout: 20_000,
     validateStatus: () => true,
@@ -1631,7 +1617,7 @@ const initiateSTKPush = async (accountNumber, phone, amount, options = {}) => {
       TransactionDesc: "Subscription",
     };
 
-    const { data } = await axios.post(STK_PUSH_ENDPOINT, payload, config);
+    const { data } = await axios.post(darajaUrls().stkPush, payload, config);
 
     // Pre-log a PENDING record keyed by CheckoutRequestID
     try {
@@ -1952,7 +1938,7 @@ const registerC2BUrls = async (req, res) => {
         "https://app.sulsolutions.biz/api/payment/validation",
     };
 
-    const { data } = await axios.post(C2B_REGISTER_URL, payload, config);
+    const { data } = await axios.post(darajaUrls().c2bRegister, payload, config);
     res.json({ ok: true, data, sent: payload });
   } catch (err) {
     console.error("registerC2BUrls error:", err?.response?.data || err.message);
@@ -1964,6 +1950,13 @@ const registerC2BUrls = async (req, res) => {
 
 const simulateC2B = async (req, res) => {
   try {
+    const urls = darajaUrls();
+    if (urls.environment === "production" || !urls.c2bSimulate) {
+      return res.status(400).json({
+        ok: false,
+        error: "C2B simulation is available only on the Safaricom sandbox",
+      });
+    }
     const {
       amount = 1,
       billRef = "ET-TEST",
@@ -1980,7 +1973,7 @@ const simulateC2B = async (req, res) => {
       BillRefNumber: billRef, // becomes your customerAccount
     };
 
-    const { data } = await axios.post(C2B_SIMULATE_URL, payload, config);
+    const { data } = await axios.post(urls.c2bSimulate, payload, config);
 
     res.json({ ok: true, data, sent: payload });
   } catch (err) {
