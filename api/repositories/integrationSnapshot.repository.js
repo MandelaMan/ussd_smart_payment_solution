@@ -547,6 +547,36 @@ async function saveZohoBillingSnapshot(customerId, {
 }
 
 /**
+ * Column order and bind values for the local invoice row after a Zoho payment.
+ * status and balance_due must stay aligned: swapping them writes "paid" into
+ * the decimal balance column and the snapshot update fails.
+ */
+function invoicePaymentSnapshotUpdate(remainingBalance) {
+  const balance =
+    remainingBalance != null && remainingBalance !== ""
+      ? Number(remainingBalance)
+      : null;
+  const hasBalance = balance != null && Number.isFinite(balance);
+  const status = !hasBalance
+    ? null
+    : balance <= 0
+      ? "paid"
+      : "partially_paid";
+  const sets = [];
+  const params = [];
+  if (status) {
+    sets.push("status = ?");
+    params.push(status);
+  }
+  if (hasBalance) {
+    sets.push("balance_due = ?");
+    params.push(balance);
+  }
+  sets.push("synced_at = NOW()");
+  return { sets, params };
+}
+
+/**
  * Update stored invoice/payment rows after a Zoho payment (no API fetch).
  */
 async function recordZohoPaymentSnapshot(customerId, {
@@ -561,29 +591,11 @@ async function recordZohoPaymentSnapshot(customerId, {
   if (!customerId) return;
 
   if (invoiceId) {
-    const balance =
-      remainingBalance != null ? Number(remainingBalance) : null;
-    const status =
-      balance != null && balance <= 0
-        ? "paid"
-        : balance != null
-          ? "partially_paid"
-          : null;
-    const sets = ["synced_at = NOW()"];
-    const params = [];
-    if (balance != null) {
-      sets.unshift("balance_due = ?");
-      params.push(balance);
-    }
-    if (status) {
-      sets.unshift("status = ?");
-      params.push(status);
-    }
-    params.push(customerId, String(invoiceId));
+    const update = invoicePaymentSnapshotUpdate(remainingBalance);
     await query(
-      `UPDATE zoho_customer_invoices SET ${sets.join(", ")}
+      `UPDATE zoho_customer_invoices SET ${update.sets.join(", ")}
        WHERE customer_id = ? AND invoice_id = ?`,
-      params
+      [...update.params, customerId, String(invoiceId)]
     );
   }
 
@@ -654,6 +666,7 @@ module.exports = {
   loadCustomerBillingSnapshot,
   saveZohoBillingSnapshot,
   recordZohoPaymentSnapshot,
+  invoicePaymentSnapshotUpdate,
   recordZohoPaymentByCustomerNumber,
   mapStoredInvoice,
   extractZohoAppliedInvoiceNumbers,

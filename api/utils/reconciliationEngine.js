@@ -120,8 +120,9 @@ function isUnknownService(subscriptionStatus) {
 
 function daysSince(dateStr) {
   if (!dateStr) return null;
-  const d = new Date(dateStr);
-  if (Number.isNaN(d.getTime())) return null;
+  const { parseMpesaTransactionDate } = require("./mpesaTransactionDate");
+  const d = parseMpesaTransactionDate(dateStr);
+  if (!d) return null;
   return Math.floor((Date.now() - d.getTime()) / (24 * 60 * 60 * 1000));
 }
 

@@ -1,4 +1,5 @@
 const customerRepo = require("../../repositories/customer.repository");
+const { mpesaPaidAt } = require("../../utils/mpesaTransactionDate");
 
 /**
  * Payment data service — primarily local MySQL with optional Zoho enrichment.
@@ -12,7 +13,7 @@ async function loadUnmatchedMpesa() {
     phone: row.phone || null,
     accountReference: row.account_reference || null,
     channel: row.channel || null,
-    paidAt: row.transaction_date || row.created_at,
+    paidAt: mpesaPaidAt(row.transaction_date, row.created_at),
     suggestedCustomerNumber: row.account_reference || null,
   }));
 }

@@ -16,9 +16,8 @@ function roundMoney(value) {
 
 function parseDate(value) {
   if (!value) return null;
-  const d = new Date(value);
-  if (Number.isNaN(d.getTime())) return null;
-  return d;
+  const { parseMpesaTransactionDate } = require("./mpesaTransactionDate");
+  return parseMpesaTransactionDate(value);
 }
 
 function invoiceDate(inv) {

@@ -1,4 +1,5 @@
 const { query } = require("../config/db");
+const { mpesaPaidAt } = require("../utils/mpesaTransactionDate");
 const {
   getTISPCustomer,
   postSetClientDetails,
@@ -10477,7 +10478,7 @@ async function getCustomerPayments(req, res, next) {
       channel: row.channel || null,
       status: row.status,
       invoiceNumber: null,
-      paidAt: row.transaction_date || row.created_at,
+      paidAt: mpesaPaidAt(row.transaction_date, row.created_at),
     }));
 
     const mpesaByRef = new Map();

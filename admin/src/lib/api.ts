@@ -5661,6 +5661,14 @@ function parseApiDateTime(value: string | Date): Date | null {
   }
   const s = String(value).trim();
   if (!s) return null;
+  // Safaricom TransTime: YYYYMMDDHHmmss in Africa/Nairobi.
+  const mpesaTime = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})$/.exec(s);
+  if (mpesaTime) {
+    const parsed = new Date(
+      `${mpesaTime[1]}-${mpesaTime[2]}-${mpesaTime[3]}T${mpesaTime[4]}:${mpesaTime[5]}:${mpesaTime[6]}+03:00`
+    );
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+  }
   // mysql2 timezone "Z": naive DATETIME/TIMESTAMP strings are UTC.
   const naive = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(\.\d+)?$/.exec(s);
   if (naive) {

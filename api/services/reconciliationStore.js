@@ -1,4 +1,5 @@
 const { query } = require("../config/db");
+const { mpesaPaidAt } = require("../utils/mpesaTransactionDate");
 const customerStore = require("./customerModuleStore");
 const { isLiveDashboardAccount } = require("../utils/customerNumber");
 const { logActivity } = require("./activityLogStore");
@@ -574,7 +575,7 @@ async function buildCustomerRecord(customer, options = {}) {
       phone: row.phone || null,
       channel: row.channel || null,
       status: row.status,
-      paidAt: row.transaction_date || row.created_at,
+      paidAt: mpesaPaidAt(row.transaction_date, row.created_at),
       matchedToZoho: Boolean(matchedToZoho),
     };
   });
@@ -840,7 +841,7 @@ async function loadUnmatchedMpesa() {
       phone: row.phone || null,
       accountReference: accountRef,
       channel: row.channel || null,
-      paidAt: row.transaction_date || row.created_at,
+      paidAt: mpesaPaidAt(row.transaction_date, row.created_at),
       suggestedCustomerNumber: customer?.customerNumber || accountRef,
       customerId: customer?.id ?? null,
       customerName: customer
@@ -885,7 +886,7 @@ async function getUnmatchedMpesaDetail(paymentId) {
     phone: row.phone || null,
     accountReference: row.account_reference || null,
     channel: row.channel || null,
-    paidAt: row.transaction_date || row.created_at,
+    paidAt: mpesaPaidAt(row.transaction_date, row.created_at),
   };
 
   const accountRef = row.account_reference || null;
