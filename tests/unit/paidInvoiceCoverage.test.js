@@ -53,6 +53,24 @@ describe("paid invoice coverage", () => {
     assert.equal(plan.invoiceNumber, "INV-Y");
   });
 
+  it("extends a monthly customer who paid while the current due date is still ahead", () => {
+    const plan = planPaidInvoiceCoverage({
+      accountStatus: "active",
+      subscriptionStatus: "Active",
+      tispDueDate: "2026-12-30",
+      packagePrice: 5900,
+      paymentFrequency: "monthly",
+      currentInvoiceSettled: true,
+      settlements: [paid(5900, "2026-12-28", "ENKINV001400", "PAY-DEC", "ULSEN7B61D")],
+      today: "2026-12-28",
+    });
+    assert.equal(plan.action, "extend");
+    assert.equal(plan.frequency, "monthly");
+    assert.equal(plan.dueDate, "2027-01-28");
+    assert.equal(plan.wasDisconnected, false);
+    assert.equal(plan.invoiceNumber, "ENKINV001400");
+  });
+
   it("extends a monthly customer who paid the yearly catalog price", () => {
     const match = matchPaidPeriod({
       paidAmount: 30000,

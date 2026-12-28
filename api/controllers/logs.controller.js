@@ -93,6 +93,8 @@ async function retryLog(req, res, next) {
         referenceId: log.referenceId,
         parentLogId: log.id,
       });
+      const { extendPaidCoverageAfterPayment } = require("../services/overdueTispEnforcement");
+      await extendPaidCoverageAfterPayment(log.customerNumber);
       try {
         const { applyPendingPauseCreditForAccountSafe } = require("../services/pauseCreditService");
         await applyPendingPauseCreditForAccountSafe(log.customerNumber);

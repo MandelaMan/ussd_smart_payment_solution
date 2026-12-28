@@ -70,19 +70,6 @@ async function zohoWebhook(req, res, next) {
       let reconciliation = null;
       if (customerRef && !result.completed) {
         try {
-          reconciliation = await handleSubscriptionPaymentReceived({
-            customerNumber: customerRef,
-            amount,
-            paymentDate,
-            referenceId: `ZOHO-${invoice.invoice_id}`,
-            source: "Zoho Books",
-          });
-        } catch (e) {
-          console.error("Zoho webhook payment reconciliation failed:", e.message);
-          reconciliation = { ok: false, error: e.message };
-        }
-
-        try {
           await integrationSnapshot.recordZohoPaymentByCustomerNumber(customerRef, {
             invoiceId: invoice.invoice_id,
             invoiceNumber: invoice.invoice_number,
@@ -94,6 +81,19 @@ async function zohoWebhook(req, res, next) {
           });
         } catch (e) {
           console.warn("Zoho webhook snapshot update failed:", e.message);
+        }
+
+        try {
+          reconciliation = await handleSubscriptionPaymentReceived({
+            customerNumber: customerRef,
+            amount,
+            paymentDate,
+            referenceId: `ZOHO-${invoice.invoice_id}`,
+            source: "Zoho Books",
+          });
+        } catch (e) {
+          console.error("Zoho webhook payment reconciliation failed:", e.message);
+          reconciliation = { ok: false, error: e.message };
         }
       }
 

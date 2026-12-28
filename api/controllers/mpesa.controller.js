@@ -1079,6 +1079,7 @@ async function applyZohoPaymentForMpesa({
         paymentId: payment.payment_id,
         amount: paymentAmount,
         referenceId: transactionId,
+        paidAt: moment().tz(TZ).format("YYYY-MM-DD"),
         remainingBalance: first.remaining_balance ?? 0,
       });
       const { invalidateCustomerZoho } = require("../utils/zohoInvoiceCache");
@@ -1197,6 +1198,7 @@ async function createAndMarkInvoicePaidForMpesa({
         paymentId: payment.payment_id,
         amount: plan.payment_amount,
         referenceId: transactionId,
+        paidAt: moment().tz(TZ).format("YYYY-MM-DD"),
         remainingBalance: plan.remaining_balance ?? 0,
       });
       const { invalidateCustomerZoho } = require("../utils/zohoInvoiceCache");
@@ -1304,6 +1306,11 @@ async function processUnallocatedMpesaPayment(row, meta = {}) {
     tispPosted = true;
   } catch (e) {
     tispError = e.message || "TISP post failed";
+  }
+
+  if (tispPosted) {
+    const { extendPaidCoverageAfterPayment } = require("../services/overdueTispEnforcement");
+    await extendPaidCoverageAfterPayment(accountRef);
   }
 
   await recordLastPaymentForAccount(accountRef, row.transaction_date || row.created_at);
@@ -1535,6 +1542,12 @@ const mpesaConfirmation = async (req, res) => {
         });
       } catch (e) {
         console.error("C2B snapshot upsert failed", e);
+      }
+      try {
+        const { extendPaidCoverageAfterPayment } = require("../services/overdueTispEnforcement");
+        await extendPaidCoverageAfterPayment(accountRef);
+      } catch (e) {
+        console.warn("C2B paid due-date extend skipped:", e.message);
       }
       try {
         const { applyPendingPauseCreditForAccountSafe } = require("../services/pauseCreditService");
@@ -1887,6 +1900,12 @@ const mpesaCallback = async (req, res) => {
           ispPayload,
           source: "STK",
         });
+        try {
+          const { extendPaidCoverageAfterPayment } = require("../services/overdueTispEnforcement");
+          await extendPaidCoverageAfterPayment(accountRef);
+        } catch (e) {
+          console.warn("STK paid due-date extend skipped:", e.message);
+        }
         try {
           const { applyPendingPauseCreditForAccountSafe } = require("../services/pauseCreditService");
           await applyPendingPauseCreditForAccountSafe(accountRef, {

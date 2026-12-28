@@ -155,6 +155,11 @@ async function handleSubscriptionPaymentReceived({
     tispOk = true;
   }
 
+  if (tispOk && !skipTispForDstvOnly) {
+    const { extendPaidCoverageAfterPayment } = require("./overdueTispEnforcement");
+    await extendPaidCoverageAfterPayment(canonicalRef);
+  }
+
   if (customerRow?.id && (tispOk || skipTispForDstvOnly)) {
     try {
       const { applyPendingPauseCreditSafe } = require("./pauseCreditService");

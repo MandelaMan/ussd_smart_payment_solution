@@ -135,7 +135,10 @@ const OPEN_INVOICE_SQL = `
  * must not block correcting TISP after a quarterly or yearly payment. Anyone
  * still overdue stays on the disconnect path. B2B houses are left out.
  */
-async function listPaidInvoiceCustomers(today) {
+async function listPaidInvoiceCustomers(today, customerId = null) {
+  const onlyId = Number(customerId);
+  const idFilter = Number.isFinite(onlyId) && onlyId > 0 ? "AND c.id = ?" : "";
+  const idParams = idFilter ? [onlyId] : [];
   const customers = await query(
     `SELECT c.id,
             c.customer_number,
@@ -185,8 +188,9 @@ async function listPaidInvoiceCustomers(today) {
              AND paid.amount > 0
              AND paid.payment_date >= DATE_SUB(?, INTERVAL ${PAID_LOOKBACK_DAYS} DAY)
          )
-       )`,
-    [SETTLED_BALANCE, today, SETTLED_BALANCE, today, today]
+       )
+       ${idFilter}`,
+    [SETTLED_BALANCE, today, SETTLED_BALANCE, today, today, ...idParams]
   );
   if (!customers.length) return [];
 
@@ -956,6 +960,151 @@ async function alignCustomerFromLiveBilling({
   return alignOneCustomer(row, today);
 }
 
+function paidCoveragePlanForRow(row, { today, tispDueDate, hasOverdueUnpaid }) {
+  const { extraTvAmount, resolveDstvOneTimeFee } = require("../utils/zohoInvoiceLineItems");
+  return planPaidInvoiceCoverage({
+    customerType: row.customer_type,
+    accountStatus: row.account_status,
+    subscriptionStatus: row.subscription_status,
+    tispDueDate: tispDueDate || row.tisp_due_date,
+    packagePrice: row.package_price,
+    paymentFrequency: row.payment_frequency,
+    customPeriodDays: row.custom_period_days,
+    catalogPrices: row.catalogPrices,
+    extraTv: extraTvAmount({
+      tv_count: row.tv_count,
+      tvCount: row.tv_count,
+      category_code: row.category_code,
+      has_dstv: row.has_dstv,
+      hasDstv: row.has_dstv,
+    }),
+    decoder: Number(row.decoder_fee_required) ? resolveDstvOneTimeFee(row) : 0,
+    currentInvoiceSettled: currentInvoiceIsSettled(row.invoices),
+    hasOverdueUnpaid: hasOverdueUnpaid === true,
+    settlements: settlementsFromBilling({
+      invoices: row.invoices,
+      payments: row.payments,
+    }),
+    today,
+  });
+}
+
+/**
+ * After a payment, move TISP to the end of the period that payment bought.
+ * SetISPPayment leaves the old expiry in place when the customer pays before
+ * that date, so this has to run for every customer, not only expired accounts.
+ */
+async function extendPaidCoverageForCustomerNumber(customerNumber, { today } = {}) {
+  const day = toCalendarDate(today) || todayInTimeZone();
+  const customerStore = require("./customerModuleStore");
+  const raw = String(customerNumber || "").trim();
+  if (!raw) return { ok: true, skipped: true, reason: "missing_customer" };
+
+  let customer = await customerStore.findCustomerByNumber(raw.toUpperCase());
+  if (!customer?.id) {
+    customer = await customerStore.resolveCustomerByPaybillRef(raw);
+  }
+  if (!customer?.id) {
+    return { ok: true, skipped: true, reason: "customer_not_found" };
+  }
+
+  if (await customerStillHasOverdueUnpaid(customer.id, day)) {
+    return {
+      ok: true,
+      skipped: true,
+      reason: "overdue_unpaid",
+      customerNumber: customer.customerNumber || raw,
+    };
+  }
+
+  const rows = await listPaidInvoiceCustomers(day, customer.id);
+  const row = rows[0];
+  if (!row) {
+    return {
+      ok: true,
+      skipped: true,
+      reason: "not_eligible",
+      customerNumber: customer.customerNumber || raw,
+    };
+  }
+
+  let tispDueDate = row.tisp_due_date;
+  try {
+    const liveDue = await readLiveTispDueDate(row.customer_number);
+    if (liveDue) tispDueDate = liveDue;
+  } catch (err) {
+    console.warn(
+      `Live TISP due date unavailable for ${row.customer_number}:`,
+      err.message
+    );
+  }
+
+  const plan = paidCoveragePlanForRow(row, {
+    today: day,
+    tispDueDate,
+    hasOverdueUnpaid: false,
+  });
+  if (plan.action !== "extend") {
+    return {
+      ok: true,
+      skipped: true,
+      reason: plan.reason || "no_extend",
+      customerNumber: row.customer_number,
+      dueDate: plan.dueDate || tispDueDate || null,
+    };
+  }
+
+  return extendOneCustomer(row, plan);
+}
+
+async function extendPaidCoverageAfterPayment(customerNumber) {
+  try {
+    const result = await extendPaidCoverageForCustomerNumber(customerNumber);
+    if (result?.ok && !result?.skipped) {
+      console.log("TISP due date extended after payment:", {
+        customerNumber,
+        dueDate: result.dueDate,
+        invoiceNumber: result.invoiceNumber || null,
+      });
+    }
+    return result;
+  } catch (err) {
+    console.warn(
+      "TISP due date extend after payment failed:",
+      customerNumber,
+      err.message
+    );
+    return { ok: false, skipped: false, error: err.message };
+  }
+}
+
+/** Extend every active customer whose paid invoice covers more than the live TISP date. */
+async function extendPaidCoverageForAllCustomers({ today } = {}) {
+  const day = toCalendarDate(today) || todayInTimeZone();
+  const jobSettings = await require("./jobSettingsStore").getOverdueTispJobSettings();
+  const paidCustomers = await listPaidInvoiceCustomers(day);
+  const results = await mapWithConcurrency(
+    paidCustomers,
+    jobSettings.concurrency,
+    (row) =>
+      extendPaidCoverageForCustomerNumber(row.customer_number, { today: day }).catch(
+        (err) => ({
+          ok: false,
+          skipped: false,
+          customerNumber: row.customer_number,
+          error: err.message || "Paid coverage extend failed",
+        })
+      )
+  );
+  return {
+    checked: results.length,
+    extended: results.filter((row) => row.ok && !row.skipped).length,
+    skipped: results.filter((row) => row.ok && row.skipped).length,
+    failed: results.filter((row) => !row.ok).length,
+    results,
+  };
+}
+
 module.exports = {
   listOverdueInvoiceCustomers,
   listPaidInvoiceCustomers,
@@ -963,5 +1112,8 @@ module.exports = {
   alignCustomerFromLiveBilling,
   needsLocalSuspendForOverdueSkip,
   extendOneCustomer,
+  extendPaidCoverageForCustomerNumber,
+  extendPaidCoverageAfterPayment,
+  extendPaidCoverageForAllCustomers,
   enforceOverdueInvoicesOnTisp,
 };
