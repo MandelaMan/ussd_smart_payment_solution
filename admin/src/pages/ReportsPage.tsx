@@ -102,6 +102,7 @@ type ReportFilterValues = {
   monthTo: string;
   periodMode: "range" | "month";
   b2b: "include" | "exclude";
+  search: string;
 };
 
 type PreviewState = {
@@ -155,6 +156,7 @@ function createDefaultFilters(): ReportFilterValues {
     monthTo: "12",
     periodMode: "range",
     b2b: "include",
+    search: "",
   };
 }
 
@@ -263,7 +265,8 @@ function reportNeedsFilters(report: ReportDefinition) {
       report.monthFilter ||
       report.yearFilter ||
       report.monthRangeFilter ||
-      report.periodChoice
+      report.periodChoice ||
+      report.searchFilter
   );
 }
 
@@ -292,6 +295,9 @@ function buildFilterParams(report: ReportDefinition, values: ReportFilterValues)
     params.monthFrom = values.monthFrom;
     params.monthTo = values.monthTo;
   }
+  if (report.searchFilter && values.search.trim()) {
+    params.search = values.search.trim();
+  }
   return params;
 }
 
@@ -318,6 +324,19 @@ function ReportFiltersForm({
   return (
     <Stack gap={2}>
       <Flex gap={3} flexWrap="wrap" align="flex-end">
+        {report.searchFilter ? (
+          <Box flex="1" minW="220px">
+            <Text fontSize="xs" color="fg.muted" mb={1}>
+              {report.searchLabel || "Apartment or customer number"}
+            </Text>
+            <Input
+              size="sm"
+              value={filters.search}
+              placeholder={report.searchPlaceholder || "Apartment or customer number"}
+              onChange={(e) => onChange({ search: e.target.value })}
+            />
+          </Box>
+        ) : null}
         {report.b2bChoice ? (
           <Box minW="160px" maxW="220px">
             <Text fontSize="xs" color="fg.muted" mb={1}>
@@ -478,6 +497,12 @@ function ReportFiltersForm({
           </>
         ) : null}
       </Flex>
+
+      {report.searchFilter ? (
+        <Text fontSize="xs" color="fg.muted">
+          Apartment or customer number. Leave blank for all cycles.
+        </Text>
+      ) : null}
 
       {report.b2bChoice ? (
         <Text fontSize="xs" color="fg.muted">
@@ -1105,6 +1130,7 @@ export function ReportLibrary({ moduleKey, embedded = false }: ReportLibraryProp
         activeFilters.monthTo,
         activeFilters.periodMode,
         activeFilters.b2b,
+        activeFilters.search,
         columnsQuery,
       ].join("|")
     : "";

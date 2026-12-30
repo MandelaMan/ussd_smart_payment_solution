@@ -29,8 +29,8 @@ Admin customer actions from the customers list menu (`CustomerActionMenu`), and 
 | Action | Local DB | TISP | Zoho | OLT |
 |--------|----------|------|------|-----|
 | Edit customer details | Update contact / IP / PPPoE; optional admin package correction; apartment move delegates to switch | Update (or migrate if number changed) | C2B: update contact (+ optional invoices/recurring flags). B2B: skip | No |
-| Upgrade package | Immediate: product (+ frequency if changed). Pending: `pending_upgrades` only until paid | Immediate / on payment complete: UPDATE package | Top-up invoice (C2B/agency). C2B recurring refreshed on apply/complete. B2B personal skip | No |
-| Downgrade package | Product (+ frequency if changed); cancels any pending upgrade | UPDATE package | Credit note when unused value &gt; 0; C2B recurring refresh | No |
+| Upgrade package | Immediate: product (+ frequency if changed). Pending: `pending_upgrades` only until paid | Immediate / on payment complete: UPDATE package | Rewrite the current unpaid invoice to the new amount; otherwise top-up invoice or STK. C2B recurring refreshed on apply/complete. B2B personal skip | No |
+| Downgrade package | Product (+ frequency if changed); cancels any pending upgrade | UPDATE package | Rewrite the current unpaid invoice to the new amount; credit note when unused paid value &gt; 0; C2B recurring refresh | No |
 | Update frequency | Swap to matching Mbps product + frequency + price | UPDATE | C2B recurring refresh. B2B skip | No |
 | Move apartment | New apartment, customer number, IP/PPPoE, history rows | Migrate old → new account number | C2B: renumber contact/recurring. B2B skip | Clear ONU index/SN (building OLT link kept) |
 | Convert C2B↔B2B | Type, agency, customer number, PPPoE if it tracked the number | Migrate old → new account number (preserve due date) | C2B→B2B: stop personal recurring, inactive contact, agency signup invoice + recurring. B2B→C2B: detach agency snapshot, refresh agency recurring without this house, create personal contact + recurring + new invoice | No |
@@ -60,28 +60,28 @@ Admin customer actions from the customers list menu (`CustomerActionMenu`), and 
 
 ## 2. Upgrade package
 
-**Purpose:** Move to a higher-priced package; collect prorated top-up when days remain on the current period.
+**Purpose:** Move to a higher-priced package. If an unpaid invoice already exists, rewrite it to the upgraded amount. Otherwise collect a prorated top-up when days remain on the current period.
 
 **Outcomes**
 
 - **Local:** Quote uses **current** billing frequency first. New frequency is applied only on immediate apply or when pending payment completes (stored on the quote). Pending path creates `pending_upgrades` + `upgrade_payment_status`.
 - **TISP:** Package UPDATE when upgrade applies (immediate or after payment). Not updated while payment is pending.
-- **Zoho:** Top-up invoice on C2B contact or B2B agency (reference = customer number). C2B recurring line items refreshed when the package actually applies. Pending cancel does **not** void the Zoho invoice (manual follow-up if needed).
+- **Zoho:** Current unpaid invoice updated to the new package amount. If there is no unpaid invoice, top-up invoice on C2B contact or B2B agency (reference = customer number). C2B recurring line items refreshed when the package actually applies. Pending cancel does **not** void the Zoho invoice (manual follow-up if needed).
 - **OLT:** No change.
 
-**Payment methods:** Zoho invoice or M-Pesa STK. Completion hooks: invoice paid / STK success → `completePendingUpgrade`.
+**Payment methods:** When no unpaid invoice exists: Zoho invoice or M-Pesa STK. Completion hooks: invoice paid / STK success → `completePendingUpgrade`.
 
 ---
 
 ## 3. Downgrade package
 
-**Purpose:** Move to a lower-priced package; issue prorated Zoho credit when unused value remains.
+**Purpose:** Move to a lower-priced package. If an unpaid invoice already exists, rewrite it to the downgraded amount. Issue prorated Zoho credit when unused paid value remains.
 
 **Outcomes**
 
 - **Local:** Cancels any active pending upgrade, applies frequency (if requested), then product change.
 - **TISP:** Package UPDATE.
-- **Zoho:** Credit note when `creditAmount > 0` (soft-fail if Zoho errors — local package still changes). C2B recurring refresh.
+- **Zoho:** Current unpaid invoice updated to the new package amount (soft-fail if Zoho errors — local package still changes). Credit note when `creditAmount > 0` and no unpaid invoice was rewritten. C2B recurring refresh.
 - **OLT:** No change.
 
 ---
@@ -233,6 +233,7 @@ Process-flow decision rules are covered by `yarn test` (`tests/unit`, `tests/flo
 |------|----------|
 | Customer numbering / cancel archive / C2B↔B2B | `tests/unit/customerNumber.test.js`, `tests/flows/customerProcesses.test.js` |
 | Upgrade / downgrade quotes | `tests/unit/upgradeDowngradeFlow.test.js` |
+| Package-change unpaid invoice rewrite | `tests/unit/downgradeInvoiceUpdate.test.js` |
 | M-Pesa matching + payment plan + C2B validation | `tests/unit/mpesaPaymentFlow.test.js`, `tests/flows/mpesaValidation.test.js` |
 | Billing periods + B2B agency rules | `tests/unit/billingB2bFlow.test.js` |
 | Reconciliation scenarios | `tests/unit/reconciliationFlow.test.js` |

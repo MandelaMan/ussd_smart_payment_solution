@@ -4848,6 +4848,31 @@ async function buildUpgradeQuote(customerId, productId, billingOverrides = {}) {
     }
   }
 
+  // An unpaid current invoice is rewritten to the new package amount, so the
+  // upgrade does not also collect a separate top-up.
+  try {
+    const {
+      lookupCurrentOpenInvoice,
+    } = require("../services/downgradeInvoiceUpdate");
+    const { invoiceNumberOf, invoiceTotalOf } = require("../utils/downgradeInvoiceUpdate");
+    const openInvoice = await lookupCurrentOpenInvoice(customerRow);
+    if (openInvoice) {
+      quote.invoiceRewrite = true;
+      quote.currentInvoiceNumber = invoiceNumberOf(openInvoice) || null;
+      quote.currentInvoiceTotal = invoiceTotalOf(openInvoice);
+      quote.paymentRequired = false;
+      quote.recommendedPaymentMethod = "none";
+      quote.explanation = quote.currentInvoiceNumber
+        ? `Unpaid invoice ${quote.currentInvoiceNumber} will be updated to the new package amount.`
+        : "The current unpaid invoice will be updated to the new package amount.";
+    }
+  } catch (e) {
+    console.warn(
+      "upgrade quote open-invoice lookup failed:",
+      e.message || e
+    );
+  }
+
   return {
     quote: {
       ...quote,
@@ -5218,6 +5243,7 @@ async function applyQuotedPackageUpgrade({
   newProduct,
   createdBy = null,
   payment = null,
+  invoiceUpdate = null,
 }) {
   if (paymentFrequency) {
     await store.updateCustomerBillingCycle(
@@ -5256,22 +5282,30 @@ async function applyQuotedPackageUpgrade({
 
   const customer = await store.getCustomerById(customerId);
   const invoiceSuffix =
-    payment?.method === "invoice" && payment?.invoiceNumber
-      ? ` · invoice ${payment.invoiceNumber}`
-      : payment?.method === "invoice" && payment?.invoiceId
-        ? ` · invoice created`
-        : "";
+    invoiceUpdate?.updated && invoiceUpdate.invoiceNumber
+      ? ` · invoice ${invoiceUpdate.invoiceNumber} updated to ${formatCurrency(invoiceUpdate.total)}`
+      : payment?.method === "invoice" && payment?.invoiceNumber
+        ? ` · invoice ${payment.invoiceNumber}`
+        : payment?.method === "invoice" && payment?.invoiceId
+          ? ` · invoice created`
+          : "";
 
   try {
     await logActivity({
       eventType: "customer_upgraded",
       title: "Upgrade package",
       message: `${customer?.customerNumber}: ${current.product_mbps} → ${newProduct.mbps} Mbps${invoiceSuffix}`,
-      source: payment?.method === "invoice" ? "zoho" : "tisp",
+      source:
+        invoiceUpdate?.updated || payment?.method === "invoice" ? "zoho" : "tisp",
       status: tispError || (zoho && zoho.ok === false) ? "failed" : "success",
       customerRef: customer?.customerNumber,
-      amount: payment?.total != null ? Number(payment.total) : undefined,
-      referenceId: payment?.invoiceId || null,
+      amount:
+        invoiceUpdate?.total != null
+          ? Number(invoiceUpdate.total)
+          : payment?.total != null
+            ? Number(payment.total)
+            : undefined,
+      referenceId: invoiceUpdate?.invoiceId || payment?.invoiceId || null,
       metadata: {
         changes: [
           {
@@ -5310,6 +5344,7 @@ async function applyQuotedPackageUpgrade({
     tisp: tispError ? { ok: false, error: tispError } : { ok: true },
     zoho,
     iptv,
+    invoiceUpdate,
   };
 }
 
@@ -5351,8 +5386,28 @@ async function upgradePackage(req, res, next) {
 
     const { quote, current, newProduct, customerRow } = built;
     let payment = null;
+    let invoiceUpdate = null;
+    let invoiceUpdateError = null;
+    let rewriteOpenInvoice = quote.invoiceRewrite === true;
 
-    if (quote.paymentRequired) {
+    if (!rewriteOpenInvoice) {
+      try {
+        const {
+          lookupCurrentOpenInvoice,
+        } = require("../services/downgradeInvoiceUpdate");
+        rewriteOpenInvoice = Boolean(await lookupCurrentOpenInvoice(customerRow));
+      } catch (e) {
+        console.warn(
+          "upgrade open-invoice lookup failed:",
+          e.message || e
+        );
+      }
+    }
+
+    if (rewriteOpenInvoice) {
+      quote.paymentRequired = false;
+      quote.invoiceRewrite = true;
+    } else if (quote.paymentRequired) {
       const method = paymentMethod || quote.recommendedPaymentMethod;
       if (method !== "invoice" && method !== "stk") {
         return res.status(400).json({
@@ -5471,6 +5526,50 @@ async function upgradePackage(req, res, next) {
       payment,
     });
 
+    if (rewriteOpenInvoice) {
+      try {
+        const {
+          updateCurrentInvoiceForPackageChange,
+        } = require("../services/downgradeInvoiceUpdate");
+        invoiceUpdate = await updateCurrentInvoiceForPackageChange(
+          applied.customer,
+          { includeOneTimeDstvFee: quote.addingDstv === true }
+        );
+        if (invoiceUpdate?.updated) {
+          payment = {
+            method: "invoice",
+            invoiceId: invoiceUpdate.invoiceId,
+            invoiceNumber: invoiceUpdate.invoiceNumber,
+            total: invoiceUpdate.total,
+            rewritten: true,
+          };
+          try {
+            await logActivity({
+              eventType: "zoho_invoice_updated",
+              title: "Upgrade invoice updated",
+              message: `${customerRow.customerNumber}: invoice ${
+                invoiceUpdate.invoiceNumber || invoiceUpdate.invoiceId
+              } updated from ${formatCurrency(invoiceUpdate.previousTotal)} to ${formatCurrency(invoiceUpdate.total)}`,
+              source: "zoho",
+              status: "success",
+              customerRef: customerRow.customerNumber,
+              amount: invoiceUpdate.total,
+              referenceId: invoiceUpdate.invoiceId,
+            });
+          } catch (logErr) {
+            console.error("activity log (upgrade invoice) failed:", logErr.message);
+          }
+        }
+      } catch (e) {
+        invoiceUpdateError = e.message || "Failed to update the current invoice";
+        console.error(
+          "upgrade invoice update failed:",
+          e.message,
+          e.zoho || ""
+        );
+      }
+    }
+
     return res.json({
       ok: true,
       pending: false,
@@ -5478,6 +5577,8 @@ async function upgradePackage(req, res, next) {
       product: applied.product,
       quote,
       payment,
+      invoiceUpdate: invoiceUpdate || undefined,
+      invoiceUpdateError: invoiceUpdateError || undefined,
       tisp: applied.tisp,
       zoho: applied.zoho,
       iptv: applied.iptv,
@@ -5538,11 +5639,32 @@ async function downgradePackage(req, res, next) {
       "downgrade"
     );
 
-    // Credit note for unused period value, then sync recurring (same pattern as
-    // upgrade: settlement document + immediate package/recurring update).
+    // If an unpaid invoice already exists, rewrite it to the downgraded amount.
+    // Credit notes stay for paid periods with unused value.
+    const updatedCustomerRow = await store.getCustomerById(customerId);
+    let invoiceUpdate = null;
+    let invoiceUpdateError = null;
+    try {
+      const { updateCurrentInvoiceForDowngrade } = require("../services/downgradeInvoiceUpdate");
+      invoiceUpdate = await updateCurrentInvoiceForDowngrade(
+        updatedCustomerRow || customerRow
+      );
+    } catch (e) {
+      invoiceUpdateError = e.message || "Failed to update the current invoice";
+      console.error(
+        "downgrade invoice update failed:",
+        e.message,
+        e.zoho || ""
+      );
+    }
+
     let creditNote = null;
     let creditNoteError = null;
-    if ((quote.creditAmount || 0) > 0) {
+    const invoiceSettledByRewrite =
+      invoiceUpdate?.updated === true ||
+      invoiceUpdate?.reason === "already_package_amount" ||
+      invoiceUpdate?.reason === "already_downgraded_amount";
+    if (!invoiceSettledByRewrite && (quote.creditAmount || 0) > 0) {
       try {
         creditNote = await createDowngradeCreditNote(customerRow, quote);
       } catch (e) {
@@ -5580,22 +5702,33 @@ async function downgradePackage(req, res, next) {
         eventType: "customer_downgraded",
         title: "Downgrade package",
         message: `${customer?.customerNumber}: ${current.product_mbps} → ${newProduct.mbps} Mbps${
-          creditNote?.creditNoteNumber
-            ? ` · credit note ${creditNote.creditNoteNumber} (${formatCurrency(quote.creditAmount)})`
-            : (quote.creditAmount || 0) > 0
-              ? ` · credit ${formatCurrency(quote.creditAmount)}${
-                  creditNoteError ? ` (Zoho failed: ${creditNoteError})` : ""
-                }`
-              : ""
+          invoiceUpdate?.updated && invoiceUpdate.invoiceNumber
+            ? ` · invoice ${invoiceUpdate.invoiceNumber} updated to ${formatCurrency(invoiceUpdate.total)}`
+            : invoiceUpdateError
+              ? ` · invoice update failed: ${invoiceUpdateError}`
+              : creditNote?.creditNoteNumber
+                ? ` · credit note ${creditNote.creditNoteNumber} (${formatCurrency(quote.creditAmount)})`
+                : (quote.creditAmount || 0) > 0
+                  ? ` · credit ${formatCurrency(quote.creditAmount)}${
+                      creditNoteError ? ` (Zoho failed: ${creditNoteError})` : ""
+                    }`
+                  : ""
         }`,
-        source: creditNote ? "zoho" : "tisp",
+        source: invoiceUpdate?.updated || creditNote ? "zoho" : "tisp",
         status:
-          tispError || creditNoteError || (zoho && zoho.ok === false)
+          tispError ||
+          creditNoteError ||
+          invoiceUpdateError ||
+          (zoho && zoho.ok === false)
             ? "failed"
             : "success",
         customerRef: customer?.customerNumber,
-        amount: (quote.creditAmount || 0) > 0 ? quote.creditAmount : undefined,
-        referenceId: creditNote?.creditNoteId || null,
+        amount: invoiceUpdate?.updated
+          ? invoiceUpdate.total
+          : (quote.creditAmount || 0) > 0
+            ? quote.creditAmount
+            : undefined,
+        referenceId: invoiceUpdate?.invoiceId || creditNote?.creditNoteId || null,
         metadata: {
           changes: [
             {
@@ -5609,6 +5742,25 @@ async function downgradePackage(req, res, next) {
       });
     } catch (logErr) {
       console.error("activity log (downgrade) failed:", logErr.message);
+    }
+
+    if (invoiceUpdate?.updated) {
+      try {
+        await logActivity({
+          eventType: "zoho_invoice_updated",
+          title: "Downgrade invoice updated",
+          message: `${customer?.customerNumber}: invoice ${
+            invoiceUpdate.invoiceNumber || invoiceUpdate.invoiceId
+          } updated from ${formatCurrency(invoiceUpdate.previousTotal)} to ${formatCurrency(invoiceUpdate.total)}`,
+          source: "zoho",
+          status: "success",
+          customerRef: customer?.customerNumber,
+          amount: invoiceUpdate.total,
+          referenceId: invoiceUpdate.invoiceId,
+        });
+      } catch (logErr) {
+        console.error("activity log (downgrade invoice) failed:", logErr.message);
+      }
     }
 
     if (creditNote?.creditNoteId) {
@@ -5650,6 +5802,8 @@ async function downgradePackage(req, res, next) {
       customer,
       product,
       quote,
+      invoiceUpdate: invoiceUpdate || undefined,
+      invoiceUpdateError: invoiceUpdateError || undefined,
       creditNote,
       creditNoteError: creditNoteError || undefined,
       tisp: tispError ? { ok: false, error: tispError } : { ok: true },
@@ -10556,6 +10710,27 @@ async function getCustomerPayments(req, res, next) {
   }
 }
 
+async function getCustomerConnectionLogs(req, res, next) {
+  try {
+    const id = Number(req.params.id);
+    const customer = await store.getCustomerById(id);
+    if (!customer) {
+      return res.status(404).json({ error: "Customer not found" });
+    }
+    if (hideCustomerOutsidePartnerScope(req, customer)) {
+      return res.status(404).json({ error: "Customer not found" });
+    }
+    const { listCustomerConnectionLogs } = require("../services/connectionLogStore");
+    const logs = await listCustomerConnectionLogs(id);
+    if (!logs) {
+      return res.status(404).json({ error: "Customer not found" });
+    }
+    return res.json(logs);
+  } catch (err) {
+    return next(err);
+  }
+}
+
 async function getCustomerInvoices(req, res, next) {
   try {
     let customer = await store.getCustomerById(Number(req.params.id));
@@ -11298,6 +11473,7 @@ module.exports = {
   getCustomerTransactions,
   getCustomerInvoices,
   getCustomerPayments,
+  getCustomerConnectionLogs,
   refreshCustomerStatus,
   refreshCustomersBatch,
   retryBillingOnboarding,

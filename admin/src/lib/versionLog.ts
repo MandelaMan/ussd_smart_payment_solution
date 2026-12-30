@@ -8,6 +8,16 @@ export type VersionEntry = {
 /** Product versioning log — feature releases only (newest first). */
 export const VERSION_LOG: VersionEntry[] = [
   {
+    version: "1.35.0",
+    date: "2026-12-30",
+    title: "Disconnect and reconnect logs",
+    features: [
+      "Customer records have a Logs tab that shows when service was disconnected and when it was restored.",
+      "Each cycle records the unpaid invoice, any payment that followed, and whether the customer was cut for non-payment and reconnected after paying.",
+      "The Disconnect and Reconnect Logs report looks up a customer by apartment or number and lists the same history.",
+    ],
+  },
+  {
     version: "1.34.0",
     date: "2026-12-23",
     title: "Media library and email preview",

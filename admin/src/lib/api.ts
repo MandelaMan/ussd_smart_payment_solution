@@ -947,6 +947,9 @@ export type UpgradeQuote = {
   recommendedPaymentMethod: UpgradePaymentMethod | "none";
   explanation: string;
   paymentRequired: boolean;
+  invoiceRewrite?: boolean;
+  currentInvoiceNumber?: string | null;
+  currentInvoiceTotal?: number;
   customerNumber: string;
   currentMbps: number;
   newMbps: number;
@@ -993,6 +996,49 @@ export type CustomerPayment = {
   status: string;
   invoiceNumber: string | null;
   paidAt: string;
+};
+
+export type CustomerConnectionLogPayment = {
+  paidAt: string | null;
+  amount: number | null;
+  reference: string | null;
+  invoiceNumber: string | null;
+  source: string | null;
+};
+
+export type CustomerConnectionCycle = {
+  disconnectedAt: string | null;
+  disconnectReason: "non_payment" | "staff" | "other" | null;
+  disconnectNotes: string | null;
+  invoiceNumber: string | null;
+  payment: CustomerConnectionLogPayment | null;
+  reconnectedAt: string | null;
+  reconnectNotes: string | null;
+  stillDisconnected: boolean;
+  reconnectInferred?: boolean;
+  finding: string;
+  confirmedNonPaymentThenPayment: boolean;
+};
+
+export type CustomerConnectionLogs = {
+  customer: {
+    id: number;
+    customerNumber: string | null;
+    apartmentNumber: string | null;
+    name: string;
+    building: string | null;
+    status: string | null;
+    subscriptionStatus: string | null;
+  };
+  cycles: CustomerConnectionCycle[];
+  events: Array<{
+    kind: "disconnect" | "reconnect";
+    at: string | null;
+    notes: string | null;
+    title: string | null;
+    source: string | null;
+    invoiceNumber: string | null;
+  }>;
 };
 
 export type ZohoInvoice = {
@@ -1996,6 +2042,10 @@ export type ReportDefinition = {
   monthRangeFilter?: boolean;
   /** false = catalogued but runner not ready */
   available?: boolean;
+  /** Viewer can look up a customer by apartment or number. */
+  searchFilter?: boolean;
+  searchLabel?: string;
+  searchPlaceholder?: string;
   /** Present when the viewer can add or remove columns. */
   columns?: ReportColumnOption[];
 };
@@ -4258,6 +4308,9 @@ export const api = {
     );
   },
 
+  getCustomerConnectionLogs: (id: number) =>
+    request<CustomerConnectionLogs>(`/admin/customers/${id}/connection-logs`),
+
   getCustomerTransactions: (id: number, params: Record<string, string> = {}) => {
     const qs = new URLSearchParams(params).toString();
     return request<Paginated<UnifiedTransaction>>(
@@ -4775,7 +4828,19 @@ export const api = {
         checkoutRequestId?: string | null;
         amount?: number;
         phone?: string;
+        rewritten?: boolean;
+        total?: number;
       };
+      invoiceUpdate?: {
+        updated?: boolean;
+        skipped?: boolean;
+        reason?: string;
+        invoiceId?: string | null;
+        invoiceNumber?: string | null;
+        previousTotal?: number;
+        total?: number;
+      } | null;
+      invoiceUpdateError?: string;
       tisp?: { ok: boolean; error?: string };
     }>(`/admin/customers/${id}/upgrade`, {
       method: "POST",
@@ -4812,6 +4877,16 @@ export const api = {
         total: number;
       } | null;
       creditNoteError?: string;
+      invoiceUpdate?: {
+        updated?: boolean;
+        skipped?: boolean;
+        reason?: string;
+        invoiceId?: string | null;
+        invoiceNumber?: string | null;
+        previousTotal?: number;
+        total?: number;
+      } | null;
+      invoiceUpdateError?: string;
       tisp?: { ok: boolean; error?: string };
     }>(`/admin/customers/${id}/downgrade`, {
       method: "POST",

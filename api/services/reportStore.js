@@ -578,12 +578,17 @@ const REPORT_DEFINITIONS = [
   },
   {
     id: "reconnection-report",
-    title: "Reconnection Report",
-    description: "Requires reconnect lifecycle events — catalogued for Phase 1.",
+    title: "Disconnect and Reconnect Logs",
+    description:
+      "Disconnect and reconnect history by apartment or customer number.",
     category: "Customer",
     family: "Customer",
+    modules: ["customers"],
     dateFilter: true,
-    available: false,
+    defaultDateSpan: "all",
+    searchFilter: true,
+    searchLabel: "Apartment or customer number",
+    searchPlaceholder: "e.g. C201 or ET-C201",
   },
   {
     id: "customer-lifetime-value",
@@ -2096,6 +2101,11 @@ async function customerLifecycle(from, to) {
     headers,
     rows: rows.map((r) => formatRow(r, headers)),
   };
+}
+
+async function reconnectionReport(from, to, { search } = {}) {
+  const { buildConnectionLogReport } = require("./connectionLogStore");
+  return buildConnectionLogReport({ from, to, search });
 }
 
 async function apiErrors(from, to) {
@@ -6015,6 +6025,7 @@ const RUNNERS = {
   "high-risk-customers": highRiskCustomersReport,
   "consecutive-failed-payments": highRiskCustomersReport,
   "customer-lifetime-value": customerLifetimeValueReport,
+  "reconnection-report": reconnectionReport,
   "leads-pipeline-summary": leadsPipelineSummary,
   "leads-by-source": leadsBySource,
   "communication-volume": communicationVolume,
@@ -6093,6 +6104,7 @@ const REPORT_REQUIRED_COLUMNS = {
   "high-risk-customers": ["customer_number", "failed_count", "last_failed_at"],
   "consecutive-failed-payments": ["customer_number", "failed_count", "last_failed_at"],
   "customer-lifetime-value": ["metric", "value"],
+  "reconnection-report": ["customer_number", "disconnected_at", "finding"],
   "building-pipeline-roster": ["name", "stage", "contact_name"],
 };
 
@@ -6223,6 +6235,7 @@ async function runReport(
     omitContact = false,
     dstvPartnerAmount = null,
     b2b,
+    search,
   } = {}
 ) {
   const safeColumns = omitContact ? scrubPartnerColumnsParam(columns) : columns;
@@ -6240,6 +6253,7 @@ async function runReport(
       omitContact,
       dstvPartnerAmount,
       b2b,
+      search,
     })
   );
   const def = getReportDefinition(reportId);
@@ -6308,6 +6322,7 @@ async function runReportInner(
     omitContact = false,
     dstvPartnerAmount = null,
     b2b,
+    search,
   } = {}
 ) {
   const includeB2b = includeB2bFromParam(b2b);
@@ -6349,9 +6364,11 @@ async function runReportInner(
 
   if (def.dateFilter) {
     const range = resolveDateRange(from, to);
-    const result = def.b2bChoice
-      ? await runner(range.from, range.to, { includeB2b })
-      : await runner(range.from, range.to);
+    const result = def.searchFilter
+      ? await runner(range.from, range.to, { search, includeB2b })
+      : def.b2bChoice
+        ? await runner(range.from, range.to, { includeB2b })
+        : await runner(range.from, range.to);
     return { ...result, period: range };
   }
 

@@ -584,14 +584,14 @@
       <p class="meta-row"><b>When:</b> Customer wants a higher-priced plan now, optionally with a new frequency.</p>
       <ol>
         <li>⋮ → <b>Upgrade package</b>.</li>
-        <li>Pick the new plan (and frequency if they asked). Read the quote: remaining days on the current period and the top-up amount.</li>
-        <li>Pay by <b>Zoho invoice</b> or <b>M-Pesa STK</b>. If they already paid enough, the upgrade can apply immediately.</li>
+        <li>Pick the new plan (and frequency if they asked). Read the quote: remaining days, and whether an unpaid invoice will be updated or a top-up is due.</li>
+        <li>If a top-up is due, pay by <b>Zoho invoice</b> or <b>M-Pesa STK</b>. If an unpaid invoice already exists, confirm the rewrite instead.</li>
         <li>If STK: confirm the phone. Package changes when payment is confirmed — not when the push is sent.</li>
         <li>A pending upgrade can be cancelled from the same dialog if they abandon payment.</li>
       </ol>
-      <div class="how"><b>How it works.</b> Quote uses the current frequency first. TISP package updates only when the upgrade actually applies. Zoho raises a top-up invoice (C2B contact or B2B agency). C2B recurring lines refresh on apply. OLT does not change. Cancelling a pending upgrade does not void an already-created Zoho invoice — follow up manually if needed.</div>
+      <div class="how"><b>How it works.</b> Quote uses the current frequency first. If an unpaid invoice already exists, Zoho rewrites that invoice to the upgraded amount and no separate top-up is raised. Otherwise TISP updates when the upgrade applies, and Zoho raises a top-up invoice or STK (C2B contact or B2B agency). C2B recurring lines refresh on apply. OLT does not change. Cancelling a pending upgrade does not void an already-created Zoho invoice — follow up manually if needed.</div>
       <div class="grid2">
-        <div class="box out"><b>Outcome</b>Immediate: new package on BIX + TISP, top-up invoice. Pending: old package stays until money lands.</div>
+        <div class="box out"><b>Outcome</b>Immediate: new package on BIX + TISP. Unpaid invoice updated, or a top-up collected. Pending: old package stays until money lands.</div>
         <div class="box do"><b>Do</b>Read the quote aloud. Confirm STK phone. Wait for payment before promising speed.</div>
         <div class="box dont"><b>Don’t</b>Upgrade and downgrade in the same breath. Don’t tell them they are on the new plan while status is pending.</div>
       </div>
@@ -605,9 +605,9 @@
       <ol>
         <li>⋮ → <b>Downgrade package</b> → pick the lower plan → confirm the credit (if unused value remains).</li>
       </ol>
-      <div class="how"><b>How it works.</b> Local package changes immediately. TISP package updates. Zoho credit note when credit &gt; 0 (if Zoho errors, the local change still stands — chase finance). C2B recurring refreshes.</div>
+      <div class="how"><b>How it works.</b> Local package changes immediately. TISP package updates. If an unpaid invoice already exists, Zoho rewrites that invoice to the downgraded amount. A credit note is raised only when unused paid value remains and no unpaid invoice was rewritten (if Zoho errors, the local change still stands — chase finance). C2B recurring refreshes.</div>
       <div class="grid2">
-        <div class="box out"><b>Outcome</b>Lower package live. Possible Zoho credit. Pending upgrade gone.</div>
+        <div class="box out"><b>Outcome</b>Lower package live. Current unpaid invoice at the new amount. Possible Zoho credit. Pending upgrade gone.</div>
         <div class="box do"><b>Do</b>Explain that unused days may become a credit, not cash in hand.</div>
         <div class="box dont"><b>Don’t</b>Promise a cash refund from a downgrade. Refunds are a separate, dangerous permission.</div>
       </div>
@@ -1319,8 +1319,8 @@
     <tbody>
       <tr><td>Create customer</td><td>New row</td><td>Insert or update</td><td>New contact + invoice (C2B) / agency house (B2B)</td><td>No (link later)</td></tr>
       <tr><td>Edit details</td><td>Update</td><td>Update / migrate if number changed</td><td>C2B yes, B2B skip</td><td>No</td></tr>
-      <tr><td>Upgrade</td><td>Now or pending</td><td>When applied</td><td>Top-up invoice</td><td>No</td></tr>
-      <tr><td>Downgrade</td><td>Now</td><td>Update</td><td>Credit note if unused value</td><td>No</td></tr>
+      <tr><td>Upgrade</td><td>Now or pending</td><td>When applied</td><td>Unpaid invoice rewritten, otherwise top-up</td><td>No</td></tr>
+      <tr><td>Downgrade</td><td>Now</td><td>Update</td><td>Unpaid invoice rewritten; credit note if unused paid value</td><td>No</td></tr>
       <tr><td>Move unit</td><td>New number</td><td>Migrate</td><td>C2B rename</td><td>Clear ONU</td></tr>
       <tr><td>Convert type</td><td>New number</td><td>Migrate, keep due</td><td>Personal ↔ agency</td><td>No</td></tr>
       <tr><td>Pause</td><td>Paused + credit</td><td>Due = today</td><td>Defer recurring</td><td>Off</td></tr>

@@ -70,6 +70,7 @@ const {
   getCustomerTransactions,
   getCustomerInvoices,
   getCustomerPayments,
+  getCustomerConnectionLogs,
   refreshCustomerStatus,
   refreshCustomersBatch,
   retryBillingOnboarding,
@@ -771,6 +772,7 @@ router.post(
   promptCustomerInvoiceStk
 );
 router.get("/customers/:id/payments", requirePermission("customers.financials"), getCustomerPayments);
+router.get("/customers/:id/connection-logs", requirePermission("customers.view"), getCustomerConnectionLogs);
 router.post("/customers/:id/refresh", requirePermission("customers.edit"), refreshCustomerStatus);
 router.post(
   "/customers/:id/retry-billing-onboarding",

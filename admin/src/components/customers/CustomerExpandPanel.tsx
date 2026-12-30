@@ -40,6 +40,8 @@ import {
   formatDateOnly,
   type Customer,
   type CustomerNoteItem,
+  type CustomerConnectionCycle,
+  type CustomerConnectionLogs,
   type CustomerPayment,
   type CustomerZohoStatus,
   type ZohoInvoice,
@@ -122,6 +124,7 @@ const ALL_TABS = [
   { id: "notes", label: "Notes" },
   { id: "invoices", label: "Invoices" },
   { id: "payments", label: "Payments" },
+  { id: "logs", label: "Logs" },
 ] as const;
 
 type TabId = (typeof ALL_TABS)[number]["id"];
@@ -1463,6 +1466,7 @@ export function CustomerExpandPanel({
   const panelRef = useRef<HTMLDivElement>(null);
   const hasRevealedRef = useRef(false);
   const paymentsLoadedRef = useRef(false);
+  const logsLoadedRef = useRef(false);
   /** Bumps on refresh so in-flight mount fetches cannot overwrite fresh data. */
   const dataGenRef = useRef(0);
   const [loading, setLoading] = useState(true);
@@ -1497,6 +1501,9 @@ export function CustomerExpandPanel({
   const [payments, setPayments] = useState<CustomerPayment[]>([]);
   const [paymentsLoading, setPaymentsLoading] = useState(false);
   const [paymentsError, setPaymentsError] = useState("");
+  const [connectionLogs, setConnectionLogs] = useState<CustomerConnectionLogs | null>(null);
+  const [logsLoading, setLogsLoading] = useState(false);
+  const [logsError, setLogsError] = useState("");
   const [oltStatus, setOltStatus] = useState<CustomerOltStatus | null>(null);
   const [oltLoading, setOltLoading] = useState(false);
   const oltLoadedRef = useRef(false);
@@ -1561,6 +1568,10 @@ export function CustomerExpandPanel({
     setPaymentsError("");
     setPaymentsLoading(false);
     paymentsLoadedRef.current = false;
+    setConnectionLogs(null);
+    setLogsError("");
+    setLogsLoading(false);
+    logsLoadedRef.current = false;
     setOltStatus(null);
     setOltLoading(false);
     oltLoadedRef.current = false;
@@ -1701,10 +1712,30 @@ export function CustomerExpandPanel({
     }
   }, [customerId]);
 
+  const loadConnectionLogs = useCallback(async () => {
+    setLogsLoading(true);
+    setLogsError("");
+    try {
+      const res = await api.getCustomerConnectionLogs(customerId);
+      setConnectionLogs(res);
+      logsLoadedRef.current = true;
+    } catch (e) {
+      setConnectionLogs(null);
+      setLogsError(e instanceof Error ? e.message : "Failed to load connection logs");
+    } finally {
+      setLogsLoading(false);
+    }
+  }, [customerId]);
+
   useEffect(() => {
     if (!customer || activeTab !== "payments" || paymentsLoadedRef.current) return;
     void loadPayments();
   }, [customer, activeTab, loadPayments]);
+
+  useEffect(() => {
+    if (!customer || activeTab !== "logs" || logsLoadedRef.current) return;
+    void loadConnectionLogs();
+  }, [customer, activeTab, loadConnectionLogs]);
 
   useEffect(() => {
     if (!customer || activeTab !== "connection" || oltLoadedRef.current) return;
@@ -1851,8 +1882,12 @@ export function CustomerExpandPanel({
       if (dataGenRef.current !== gen) return;
 
       paymentsLoadedRef.current = false;
+      logsLoadedRef.current = false;
       if (activeTab === "payments") {
         await loadPayments();
+      }
+      if (activeTab === "logs") {
+        await loadConnectionLogs();
       }
 
       const tispStatus = normalizeSubscriptionStatus(res.customer.subscriptionStatus);
@@ -3337,6 +3372,15 @@ export function CustomerExpandPanel({
             )}
           </Box>
         </Box>
+
+        <Box hidden={activeTab !== "logs"} minH="180px">
+          <ConnectionLogsPanel
+            logs={connectionLogs}
+            loading={logsLoading}
+            error={logsError}
+            hideFinancials={hideFinancials}
+          />
+        </Box>
       </Box>
       </Box>
     </Box>
@@ -3615,6 +3659,175 @@ function EmptyState({ children }: { children: ReactNode }) {
     <Text fontSize="sm" color="fg.subtle" py={6} textAlign="center">
       {children}
     </Text>
+  );
+}
+
+function disconnectReasonLabel(reason: CustomerConnectionCycle["disconnectReason"]) {
+  if (reason === "non_payment") return "Non-payment";
+  if (reason === "staff") return "Staff disconnect";
+  if (reason === "other") return "Other";
+  return "—";
+}
+
+function ConnectionLogsPanel({
+  logs,
+  loading,
+  error,
+  hideFinancials,
+}: {
+  logs: CustomerConnectionLogs | null;
+  loading: boolean;
+  error: string;
+  hideFinancials: boolean;
+}) {
+  if (loading) {
+    return <DataTableLoadingSkeleton columns={6} rows={4} fill={false} showHeader={false} />;
+  }
+  if (error) {
+    return <EmptyState>{error}</EmptyState>;
+  }
+  const cycles = logs?.cycles || [];
+  if (!cycles.length) {
+    return (
+      <EmptyState>
+        No disconnect or reconnect logs.
+      </EmptyState>
+    );
+  }
+
+  return (
+    <Stack gap={3}>
+      <Stack
+        gap={0}
+        divideY="1px"
+        divideColor="gray.100"
+        border="1px solid"
+        borderColor="border.muted"
+        borderRadius="md"
+        overflow="hidden"
+        display={{ base: "flex", lg: "none" }}
+        w="full"
+      >
+        {cycles.map((cycle, index) => (
+          <Box key={`${cycle.disconnectedAt || "none"}-${cycle.reconnectedAt || "open"}-${index}`} px={2.5} py={2.5}>
+            <Flex justify="space-between" gap={2} align="flex-start">
+              <Badge
+                colorPalette={cycle.confirmedNonPaymentThenPayment ? "green" : cycle.stillDisconnected ? "red" : "gray"}
+                variant="subtle"
+                fontSize="2xs"
+              >
+                {cycle.confirmedNonPaymentThenPayment
+                  ? "Paid restore"
+                  : cycle.stillDisconnected
+                    ? "Still disconnected"
+                    : cycle.reconnectInferred
+                      ? "Connected now"
+                      : "Logged"}
+              </Badge>
+              <Text fontSize="2xs" color="fg.muted">
+                {disconnectReasonLabel(cycle.disconnectReason)}
+              </Text>
+            </Flex>
+            <Text fontSize="xs" mt={1.5}>
+              Disconnected {cycle.disconnectedAt ? formatDate(cycle.disconnectedAt) : "—"}
+            </Text>
+            <Text fontSize="xs" color="fg.muted">
+              Payment{" "}
+              {cycle.payment?.paidAt
+                ? `${formatDate(cycle.payment.paidAt)}${
+                    cycle.payment.reference ? ` · ${cycle.payment.reference}` : ""
+                  }${
+                    !hideFinancials && cycle.payment.amount != null
+                      ? ` · ${formatCurrency(cycle.payment.amount)}`
+                      : ""
+                  }`
+                : "none"}
+            </Text>
+            <Text fontSize="xs" color="fg.muted">
+              Reconnected{" "}
+              {cycle.reconnectedAt
+                ? formatDate(cycle.reconnectedAt)
+                : cycle.reconnectInferred
+                  ? "time not recorded"
+                  : "not yet"}
+            </Text>
+          </Box>
+        ))}
+      </Stack>
+      <Box display={{ base: "none", lg: "block" }}>
+        <DataTable>
+          <Table.Header>
+            <Table.Row>
+              <DataTableColumnHeader>Disconnected</DataTableColumnHeader>
+              <DataTableColumnHeader>Reason</DataTableColumnHeader>
+              <DataTableColumnHeader>Invoice</DataTableColumnHeader>
+              <DataTableColumnHeader>Payment</DataTableColumnHeader>
+              <DataTableColumnHeader>Reconnected</DataTableColumnHeader>
+              <DataTableColumnHeader>Finding</DataTableColumnHeader>
+            </Table.Row>
+          </Table.Header>
+          <Table.Body>
+            {cycles.map((cycle, index) => (
+              <Table.Row
+                key={`${cycle.disconnectedAt || "none"}-${cycle.reconnectedAt || "open"}-${index}`}
+                _hover={{ bg: "bg.subtle" }}
+              >
+                <Table.Cell {...dataTableCellProps} color="fg.muted">
+                  {cycle.disconnectedAt ? formatDate(cycle.disconnectedAt) : "—"}
+                </Table.Cell>
+                <Table.Cell {...dataTableCellProps}>
+                  {disconnectReasonLabel(cycle.disconnectReason)}
+                </Table.Cell>
+                <Table.Cell
+                  {...dataTableCellProps}
+                  fontFamily={cycle.invoiceNumber ? "mono" : undefined}
+                  color={cycle.invoiceNumber ? "brand.700" : "fg.muted"}
+                >
+                  {cycle.invoiceNumber || "—"}
+                </Table.Cell>
+                <Table.Cell {...dataTableCellProps}>
+                  {cycle.payment?.paidAt ? (
+                    <Stack gap={0}>
+                      <Text fontSize="xs">{formatDate(cycle.payment.paidAt)}</Text>
+                      <Text fontSize="2xs" color="fg.muted" fontFamily="mono">
+                        {[
+                          cycle.payment.reference,
+                          !hideFinancials && cycle.payment.amount != null
+                            ? formatCurrency(cycle.payment.amount)
+                            : null,
+                        ]
+                          .filter(Boolean)
+                          .join(" · ") || "Payment recorded"}
+                      </Text>
+                    </Stack>
+                  ) : (
+                    <Text fontSize="xs" color="fg.muted">
+                      None
+                    </Text>
+                  )}
+                </Table.Cell>
+                <Table.Cell {...dataTableCellProps} color="fg.muted">
+                  {cycle.reconnectedAt
+                    ? formatDate(cycle.reconnectedAt)
+                    : cycle.reconnectInferred
+                      ? "Time not recorded"
+                      : "Still disconnected"}
+                </Table.Cell>
+                <Table.Cell
+                  {...dataTableCellProps}
+                  whiteSpace="normal"
+                  overflow="visible"
+                  textOverflow="unset"
+                  minW="280px"
+                >
+                  <Text fontSize="xs">{cycle.finding}</Text>
+                </Table.Cell>
+              </Table.Row>
+            ))}
+          </Table.Body>
+        </DataTable>
+      </Box>
+    </Stack>
   );
 }
 

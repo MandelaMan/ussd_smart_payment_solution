@@ -451,6 +451,17 @@ async function extendOneCustomer(row, plan) {
 
   const integrationSnapshot = require("../repositories/integrationSnapshot.repository");
   await customerStore.updateCustomerSubscriptionStatus(ctx.id, "Active");
+  if (plan.wasDisconnected) {
+    const reconnectNote = [
+      "Reconnected after payment",
+      plan.invoiceNumber ? `invoice ${plan.invoiceNumber}` : null,
+      plan.payments?.length ? `payment ${formatPaymentList(plan.payments)}` : null,
+      plan.dueDate ? `due ${plan.dueDate}` : null,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    await customerStore.recordCustomerReconnect(ctx.id, reconnectNote);
+  }
   await integrationSnapshot.upsertTispSnapshot(ctx.id, {
     status: "Active",
     DueDate: plan.dueDate,

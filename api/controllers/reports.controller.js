@@ -125,6 +125,7 @@ function parseReportParams(query = {}, access = {}, extra = {}) {
     paymentStatus: query.paymentStatus,
     customerScope: access.customerScope || "all",
     b2b: query.b2b,
+    search: query.search,
     columns: omitContact ? scrubPartnerColumnsParam(query.columns) : query.columns,
     // DSTV partners get the flat partner rate column even without customers.pricing.
     allowPricing: extra.allowPricing !== false || dstvPartnerAmount != null,

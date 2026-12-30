@@ -64,13 +64,12 @@ export function TabStrip({ tabs, active, onChange, fitContent = false }: Props) 
         display={{ base: "none", md: "block" }}
         px={{ md: fitContent ? 4 : 2, lg: fitContent ? 5 : 3 }}
         pt={fitContent ? 1 : 0}
-        overflow="hidden"
+        overflowX="auto"
       >
         <Flex
           gap={fitContent ? 1 : 0}
           w={fitContent ? "auto" : "full"}
           minW={0}
-          overflow="hidden"
         >
           {tabs.map((tab) => {
             const isActive = tab.id === active;

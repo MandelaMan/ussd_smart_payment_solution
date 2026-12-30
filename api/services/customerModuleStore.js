@@ -3453,6 +3453,7 @@ async function cancelCustomer(customerId, payload = {}) {
 }
 
 let reinstateSchemaPromise = null;
+let reconnectSchemaPromise = null;
 
 async function appendEnumValue(table, column, value) {
   const rows = await query(
@@ -3480,6 +3481,37 @@ function ensureReinstateSchema() {
     });
   }
   return reinstateSchemaPromise;
+}
+
+function ensureReconnectSchema() {
+  if (!reconnectSchemaPromise) {
+    reconnectSchemaPromise = appendEnumValue(
+      "customer_events",
+      "event_type",
+      "reconnect"
+    ).catch((err) => {
+      reconnectSchemaPromise = null;
+      throw err;
+    });
+  }
+  return reconnectSchemaPromise;
+}
+
+/**
+ * Record that a previously disconnected customer was put back on service.
+ * Status is updated by the caller; this only writes the history row.
+ */
+async function recordCustomerReconnect(customerId, notes) {
+  try {
+    await ensureReconnectSchema();
+    await query(
+      `INSERT INTO customer_events (customer_id, event_type, notes)
+       VALUES (?, 'reconnect', ?)`,
+      [customerId, notes || "Reconnected after payment"]
+    );
+  } catch (err) {
+    console.warn("reconnect event insert skipped:", err.message);
+  }
 }
 
 function parseReinstateDueDate(value) {
@@ -6067,6 +6099,7 @@ module.exports = {
   cancelCustomer,
   reinstateCustomer,
   disconnectCustomer,
+  recordCustomerReconnect,
   pauseCustomer,
   resumeCustomer,
   listExpiredDatedPauses,

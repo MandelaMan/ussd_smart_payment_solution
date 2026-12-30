@@ -99,17 +99,22 @@ function PackageChangeSettlement({
   const remainingCredit = quote.remainingCredit ?? 0;
   const creditAmount = quote.creditAmount ?? 0;
   const needsPayment = quote.paymentRequired;
+  const invoiceRewrite = quote.invoiceRewrite === true;
   const showCreditLine = remainingCredit > 0;
-  const resultLabel = needsPayment
-    ? "Amount due"
-    : creditAmount > 0
-      ? "Credit"
-      : "Amount due";
-  const resultValue = needsPayment
-    ? formatCurrency(quote.topUpAmount)
-    : creditAmount > 0
-      ? formatCurrency(creditAmount)
-      : formatCurrency(0);
+  const resultLabel = invoiceRewrite
+    ? "Invoice update"
+    : needsPayment
+      ? "Amount due"
+      : creditAmount > 0
+        ? "Credit"
+        : "Amount due";
+  const resultValue = invoiceRewrite
+    ? formatCurrency(quote.newPrice)
+    : needsPayment
+      ? formatCurrency(quote.topUpAmount)
+      : creditAmount > 0
+        ? formatCurrency(creditAmount)
+        : formatCurrency(0);
 
   return (
     <Box
@@ -206,7 +211,13 @@ function PackageChangeSettlement({
           </Box>
         </Stack>
 
-        {quote.dueDate ? (
+        {invoiceRewrite ? (
+          <Text fontSize="2xs" color="fg.muted" mt={2}>
+            {quote.currentInvoiceNumber
+              ? `Unpaid invoice ${quote.currentInvoiceNumber} will be updated to the new package amount.`
+              : "The current unpaid invoice will be updated to the new package amount."}
+          </Text>
+        ) : quote.dueDate ? (
           <Text fontSize="2xs" color="fg.muted" mt={2}>
             Current period ends {formatDate(quote.dueDate)}
             {quote.daysUntilDue != null ? ` · ${quote.daysUntilDue}d remaining` : ""}
@@ -362,10 +373,14 @@ export function PackageChangeForm({
   if (upgradeQuote) {
     if (isUpgrade) {
       summaryItems.push({
-        label: "Top-up required",
-        value: upgradeQuote.paymentRequired
-          ? formatCurrency(upgradeQuote.topUpAmount)
-          : "None",
+        label: upgradeQuote.invoiceRewrite ? "Invoice update" : "Top-up required",
+        value: upgradeQuote.invoiceRewrite
+          ? upgradeQuote.currentInvoiceNumber
+            ? `${upgradeQuote.currentInvoiceNumber} → ${formatCurrency(upgradeQuote.newPrice)}`
+            : formatCurrency(upgradeQuote.newPrice)
+          : upgradeQuote.paymentRequired
+            ? formatCurrency(upgradeQuote.topUpAmount)
+            : "None",
       });
     } else {
       summaryItems.push({
@@ -602,10 +617,12 @@ export function PackageChangeForm({
                   borderRadius="md"
                 >
                   {isUpgrade
-                    ? "No additional payment required."
+                    ? upgradeQuote.invoiceRewrite
+                      ? "No separate top-up. The unpaid invoice will be updated to the new package amount."
+                      : "No additional payment required."
                     : (upgradeQuote.creditAmount ?? 0) > 0
-                      ? "No payment required — unused period value is credited."
-                      : "No payment required."}
+                      ? "No payment required. An unpaid invoice is updated to the new package amount; unused paid value is credited."
+                      : "No payment required. An unpaid invoice is updated to the new package amount."}
                 </Text>
               )}
             </Stack>

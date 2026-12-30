@@ -1761,13 +1761,31 @@ export function CustomersListPage() {
                 type: "success",
               });
             }
+          } else if (res.invoiceUpdateError) {
+            toaster.create({
+              title: "Package upgraded",
+              description: `Customer package updated, but the current invoice could not be rewritten: ${res.invoiceUpdateError}`,
+              type: "warning",
+              duration: 10000,
+            });
           } else if (res.tisp && !res.tisp.ok) {
             toaster.create({
               title: "Package upgraded",
-              description: res.payment?.invoiceNumber
-                ? `Invoice ${res.payment.invoiceNumber} created. TISP sync failed: ${res.tisp.error}`
-                : `TISP sync failed: ${res.tisp.error}`,
+              description: res.invoiceUpdate?.updated && res.invoiceUpdate.invoiceNumber
+                ? `Invoice ${res.invoiceUpdate.invoiceNumber} updated to ${formatCurrency(res.invoiceUpdate.total ?? 0)}. TISP sync failed: ${res.tisp.error}`
+                : res.payment?.invoiceNumber
+                  ? `Invoice ${res.payment.invoiceNumber} created. TISP sync failed: ${res.tisp.error}`
+                  : `TISP sync failed: ${res.tisp.error}`,
               type: "warning",
+              duration: 10000,
+            });
+          } else if (res.invoiceUpdate?.updated) {
+            toaster.create({
+              title: "Package upgraded",
+              description: res.invoiceUpdate.invoiceNumber
+                ? `Invoice ${res.invoiceUpdate.invoiceNumber} updated to ${formatCurrency(res.invoiceUpdate.total ?? 0)}. Customer package and recurring invoice updated.`
+                : `Current invoice updated to ${formatCurrency(res.invoiceUpdate.total ?? 0)}. Customer package and recurring invoice updated.`,
+              type: "success",
               duration: 10000,
             });
           } else if (res.payment?.method === "invoice") {
@@ -1788,7 +1806,20 @@ export function CustomersListPage() {
             Number(actionProductId),
             billingOptions()
           );
-          if (res.creditNoteError) {
+          const invoiceUpdated =
+            res.invoiceUpdate?.updated && res.invoiceUpdate.invoiceNumber
+              ? `Invoice ${res.invoiceUpdate.invoiceNumber} updated to ${formatCurrency(res.invoiceUpdate.total ?? 0)}.`
+              : res.invoiceUpdate?.updated
+                ? `Current invoice updated to ${formatCurrency(res.invoiceUpdate.total ?? 0)}.`
+                : null;
+          if (res.invoiceUpdateError) {
+            toaster.create({
+              title: "Package downgraded",
+              description: `Customer package updated, but the current invoice could not be rewritten: ${res.invoiceUpdateError}`,
+              type: "warning",
+              duration: 10000,
+            });
+          } else if (res.creditNoteError) {
             toaster.create({
               title: "Package downgraded",
               description: `Customer package and recurring invoice updated, but Zoho credit note failed: ${res.creditNoteError}`,
@@ -1798,10 +1829,19 @@ export function CustomersListPage() {
           } else if (res.tisp && !res.tisp.ok) {
             toaster.create({
               title: "Package downgraded",
-              description: res.creditNote?.creditNoteNumber
-                ? `Credit note ${res.creditNote.creditNoteNumber} raised. TISP sync failed: ${res.tisp.error}`
-                : `TISP sync failed: ${res.tisp.error}`,
+              description: invoiceUpdated
+                ? `${invoiceUpdated} TISP sync failed: ${res.tisp.error}`
+                : res.creditNote?.creditNoteNumber
+                  ? `Credit note ${res.creditNote.creditNoteNumber} raised. TISP sync failed: ${res.tisp.error}`
+                  : `TISP sync failed: ${res.tisp.error}`,
               type: "warning",
+              duration: 10000,
+            });
+          } else if (invoiceUpdated) {
+            toaster.create({
+              title: "Package downgraded",
+              description: `${invoiceUpdated} Customer package and recurring invoice updated.`,
+              type: "success",
               duration: 10000,
             });
           } else if (res.creditNote?.creditNoteNumber) {

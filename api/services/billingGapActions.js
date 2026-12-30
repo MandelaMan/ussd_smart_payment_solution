@@ -177,6 +177,10 @@ async function reconnectService(customer, user) {
   });
 
   await customerStore.updateCustomerSubscriptionStatus(ctx.id, "Active");
+  await customerStore.recordCustomerReconnect(
+    ctx.id,
+    `Reconnected after billing-gap restore. TISP due ${dueDate}`
+  );
   try {
     await customerStore.updateCustomerTispSync(ctx.id, "synced", null);
   } catch {
