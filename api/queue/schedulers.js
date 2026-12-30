@@ -174,7 +174,10 @@ async function registerRepeatableJobs() {
           : { every: schedule.intervalMs },
         removeOnComplete: true,
         removeOnFail: false,
-        ...(schedule.integration === INTEGRATIONS.OVERDUE_TISP ? { attempts: 1 } : {}),
+        ...(schedule.integration === INTEGRATIONS.OVERDUE_TISP ||
+        schedule.integration === INTEGRATIONS.PAID_TISP_RESTORE
+          ? { attempts: 1 }
+          : {}),
       }
     );
 

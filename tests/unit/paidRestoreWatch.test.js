@@ -1,19 +1,17 @@
 const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
-const { billingSnapshotIsStale } = require("../../api/services/overdueTispEnforcement");
+const { defaultJobOptions } = require("../../api/queue/connection");
+const { INTEGRATIONS } = require("../../api/queue/definitions");
+const overdueTisp = require("../../api/services/overdueTispEnforcement");
 
-describe("paid customer billing freshness", () => {
-  it("treats a missing snapshot as stale so Zoho is checked again", () => {
-    assert.equal(billingSnapshotIsStale(null), true);
+describe("paid customer restore", () => {
+  it("reads paid status from the local billing snapshot", () => {
+    assert.equal(typeof overdueTisp.restorePaidSuspendedCustomers, "function");
+    assert.equal(overdueTisp.refreshCustomerBillingFromZoho, undefined);
+    assert.equal(overdueTisp.billingSnapshotIsStale, undefined);
   });
 
-  it("treats a snapshot older than 30 minutes as stale", () => {
-    const now = Date.parse("2026-12-30T09:20:00.000Z");
-    assert.equal(billingSnapshotIsStale("2026-12-30T08:40:00.000Z", now), true);
-  });
-
-  it("keeps a snapshot from the last half hour", () => {
-    const now = Date.parse("2026-12-30T09:20:00.000Z");
-    assert.equal(billingSnapshotIsStale("2026-12-30T09:00:00.000Z", now), false);
+  it("does not replay the restore sweep after a failed customer", () => {
+    assert.equal(defaultJobOptions(INTEGRATIONS.PAID_TISP_RESTORE).attempts, 1);
   });
 });

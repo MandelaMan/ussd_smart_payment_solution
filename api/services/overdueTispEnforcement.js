@@ -293,9 +293,6 @@ async function listPaidInvoiceCustomers(today, customerId = null, options = {}) 
   }));
 }
 
-const BILLING_STALE_MS = 30 * 60 * 1000;
-const LIVE_ZOHO_REFRESH_CAP = 8;
-
 /**
  * Active C2B customers whose service looks off: Suspended, or the TISP due
  * date is not after today. Paused and cancelled accounts are left out.
@@ -305,11 +302,9 @@ async function listDisconnectedCustomers(today) {
     `SELECT c.id,
             c.customer_number,
             c.subscription_status,
-            ts.due_date AS tisp_due_date,
-            MAX(zi.synced_at) AS billing_synced_at
+            ts.due_date AS tisp_due_date
      FROM customers c
      LEFT JOIN tisp_customer_snapshots ts ON ts.customer_id = c.id
-     LEFT JOIN zoho_customer_invoices zi ON zi.customer_id = c.id
      WHERE c.status = 'active'
        AND UPPER(COALESCE(c.customer_type, '')) <> 'B2B'
        AND LOWER(COALESCE(c.subscription_status, '')) NOT LIKE '%pause%'
@@ -319,60 +314,9 @@ async function listDisconnectedCustomers(today) {
          OR ts.due_date IS NULL
          OR ts.due_date <= ?
        )
-     GROUP BY c.id, c.customer_number, c.subscription_status, ts.due_date
-     ORDER BY MAX(zi.synced_at) IS NULL DESC, MAX(zi.synced_at) ASC, c.id ASC`,
+     ORDER BY c.id ASC`,
     [today]
   );
-}
-
-function billingSnapshotIsStale(syncedAt, now = Date.now()) {
-  if (!syncedAt) return true;
-  const at = new Date(syncedAt).getTime();
-  if (!Number.isFinite(at)) return true;
-  return now - at >= BILLING_STALE_MS;
-}
-
-async function refreshCustomerBillingFromZoho(customerId) {
-  const id = Number(customerId);
-  if (!Number.isFinite(id) || id <= 0) {
-    return { ok: false, reason: "missing_customer" };
-  }
-  const integrationSnapshot = require("../repositories/integrationSnapshot.repository");
-  const contactId = await integrationSnapshot.getStoredZohoContactId(id);
-  if (!contactId) return { ok: false, reason: "no_zoho_contact" };
-
-  const { canRunBackgroundBatch } = require("../lib/zohoApiBudget");
-  if (!(await canRunBackgroundBatch(3))) {
-    return { ok: false, reason: "zoho_budget" };
-  }
-
-  const {
-    getInvoices_JS,
-    getCustomerPayments_JS,
-  } = require("../controllers/zoho.controller");
-  const [invoices, payments] = await Promise.all([
-    getInvoices_JS({
-      customer_id: contactId,
-      per_page: 50,
-      throwOnError: true,
-    }),
-    getCustomerPayments_JS({
-      customer_id: contactId,
-      per_page: 50,
-    }),
-  ]);
-  await integrationSnapshot.saveZohoBillingSnapshot(id, {
-    contact: { contact_id: contactId },
-    invoices: invoices || [],
-    payments: payments || [],
-  });
-  try {
-    const { invalidateCustomerZoho } = require("../utils/zohoInvoiceCache");
-    invalidateCustomerZoho(id);
-  } catch {
-    /* best-effort */
-  }
-  return { ok: true };
 }
 
 /**
@@ -1187,31 +1131,21 @@ async function extendPaidCoverageAfterPayment(customerNumber) {
   }
 }
 
-/** Restore suspended customers whose current invoice is paid and still covers today. */
+/**
+ * Restore suspended customers whose current invoice is paid and still covers
+ * today. Billing is read from the local Zoho snapshot. Invoice sync, payment
+ * sync, and the payment flow keep that snapshot current, so this frequent
+ * check does not call Zoho.
+ */
 async function restorePaidSuspendedCustomers({ today } = {}) {
   const day = toCalendarDate(today) || todayInTimeZone();
   const jobSettings = await require("./jobSettingsStore").getOverdueTispJobSettings();
   const disconnected = await listDisconnectedCustomers(day);
-  let liveRefreshes = 0;
   const results = await mapWithConcurrency(
     disconnected,
     jobSettings.concurrency,
     async (row) => {
       try {
-        if (
-          liveRefreshes < LIVE_ZOHO_REFRESH_CAP &&
-          billingSnapshotIsStale(row.billing_synced_at)
-        ) {
-          liveRefreshes += 1;
-          try {
-            await refreshCustomerBillingFromZoho(row.id);
-          } catch (err) {
-            console.warn(
-              `Zoho refresh before paid restore failed for ${row.customer_number}:`,
-              err.message
-            );
-          }
-        }
         return await extendPaidCoverageForCustomerNumber(row.customer_number, {
           today: day,
         });
@@ -1232,7 +1166,7 @@ async function restorePaidSuspendedCustomers({ today } = {}) {
     today: day,
     checked: results.length,
     restored: restored.length,
-    liveRefreshes,
+    liveRefreshes: 0,
     skipped: results.filter((row) => row.ok && row.skipped).length,
     failed: failed.length,
     lines: restored.map((row) =>
@@ -1279,8 +1213,6 @@ module.exports = {
   listOverdueInvoiceCustomers,
   listPaidInvoiceCustomers,
   listDisconnectedCustomers,
-  billingSnapshotIsStale,
-  refreshCustomerBillingFromZoho,
   alignOneCustomer,
   alignCustomerFromLiveBilling,
   needsLocalSuspendForOverdueSkip,

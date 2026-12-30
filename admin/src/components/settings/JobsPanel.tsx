@@ -265,9 +265,8 @@ function OverdueJobSettingsForm({
             with no overdue invoice and a paid current invoice is turned back
             on for their billing period, even when that payment differs from
             the package price on file. A separate check every 5 minutes
-            looks at every suspended customer, refreshes Zoho when the local
-            billing copy is stale, and turns paid-up accounts back on. The
-            daily findings go to
+            looks at every suspended customer from the local billing copy
+            and turns paid-up accounts back on. The daily findings go to
             it@sulsolutions.biz and digitalmarketing@sulsolutions.biz. The
             customer is not emailed.
           </Text>

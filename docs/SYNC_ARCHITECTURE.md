@@ -43,7 +43,7 @@ TISP  Zoho  M-Pesa
 | `payments`      | `payment-sync`         | 2 min            | MySQL (local)   |
 | `reconciliation`| `reconciliation-sync`  | 15 min quick / 6 hr full Zoho | Zoho + TISP |
 | `products`      | `products-sync`        | 1 hour           | MySQL (local)   |
-| `paid-tisp-restore` | `paid-tisp-restore` | 5 min         | Zoho + TISP |
+| `paid-tisp-restore` | `paid-tisp-restore` | 5 min         | TISP (local Zoho snapshot) |
 
 Each queue has a dead-letter queue (`*-dlq`) for jobs that exhaust retries.
 

@@ -18,8 +18,13 @@ function defaultJobOptions(integration) {
   // A failed overdue check used to replay the whole job, and each replay
   // sent the same IT notice again. One attempt; the daily catch-up may
   // try the unfinished customers once later the same day.
+  // Paid restore runs every few minutes, so a failed customer is picked
+  // up on the next pass instead of replaying the whole sweep.
   const attempts =
-    integration === INTEGRATIONS.OVERDUE_TISP ? 1 : env.MAX_RETRIES + 1;
+    integration === INTEGRATIONS.OVERDUE_TISP ||
+    integration === INTEGRATIONS.PAID_TISP_RESTORE
+      ? 1
+      : env.MAX_RETRIES + 1;
   return {
     attempts,
     backoff: {

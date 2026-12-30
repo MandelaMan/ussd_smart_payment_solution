@@ -9,11 +9,12 @@ const { restorePaidSuspendedCustomers } = require("../services/overdueTispEnforc
 const INTEGRATION = INTEGRATIONS.PAID_TISP_RESTORE;
 
 /**
- * Frequent sweep of every suspended customer. Stale Zoho billing is
- * refreshed first. A paid-up account with no overdue balance is turned
- * back on if TISP is still suspended or the due date is not after today.
- * The daily overdue job still disconnects unpaid accounts and emails IT.
- * This run does not email anyone.
+ * Frequent sweep of every suspended customer. Paid-up status is read from
+ * the local Zoho invoice and payment snapshot. A paid-up account with no
+ * overdue balance is turned back on if TISP is still suspended or the due
+ * date is not after today. The daily overdue job still disconnects unpaid
+ * accounts and emails IT. This run does not email anyone and does not call
+ * Zoho.
  */
 async function processPaidTispRestoreJob(job) {
   const started = Date.now();
