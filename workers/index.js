@@ -39,6 +39,11 @@ async function main() {
     enqueueOverdueTispRemediationIfNeeded,
   } = require("../api/services/dailyJobGuard");
   startDailyJobWatch();
+  const {
+    startPaidRestoreWatch,
+    stopPaidRestoreWatch,
+  } = require("../api/services/paidRestoreWatch");
+  startPaidRestoreWatch();
   try {
     const remediation = await enqueueOverdueTispRemediationIfNeeded();
     syncLog.info("overdue_tisp_deploy_remediation", remediation);
@@ -58,6 +63,7 @@ async function main() {
   const shutdown = async (signal) => {
     syncLog.info("worker_shutdown", { signal });
     stopDailyJobWatch();
+    stopPaidRestoreWatch();
     stopLogArchiveScheduler();
     await closeAllWorkers();
     await closeQueues();

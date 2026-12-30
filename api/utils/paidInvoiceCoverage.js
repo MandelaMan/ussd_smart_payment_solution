@@ -14,9 +14,10 @@ const {
  * advanced one monthly cycle. A suspended customer whose current invoice is
  * paid, and who has no overdue balance, is turned back on for their own
  * billing period even when that payment differs from the package price on
- * file. A settled invoice with no payment, and a payment on an older
- * invoice, do not extend service. Customers are not emailed. The payment is
- * listed on the internal notice.
+ * file. A payment on an older invoice does not extend service. When the
+ * current invoice is paid and the payment snapshot is missing, the invoice
+ * payment date still covers the billing period. Customers are not emailed.
+ * The payment is listed on the internal notice.
  */
 
 const PERIOD_RANK = { yearly: 3, quarterly: 2, monthly: 1, custom: 0 };
@@ -304,6 +305,57 @@ function settlementsFromBilling({ invoices, payments } = {}) {
   return list;
 }
 
+function invoiceLastPaymentDate(invoice) {
+  return toCalendarDate(
+    invoice?.lastPaymentDate ||
+      invoice?.last_payment_date ||
+      invoice?.paymentDate ||
+      invoice?.payment_date
+  );
+}
+
+/**
+ * When the current invoice is paid but Zoho payment rows are missing or
+ * linked to another invoice number, still treat that paid invoice as
+ * covering service. The dashboard can show the invoice as paid from the
+ * invoice itself even when the payment snapshot is incomplete.
+ */
+function settlementsFromPaidCurrentInvoice({ invoices, lastPaymentDate } = {}) {
+  if (!currentInvoiceIsSettled(invoices)) return [];
+  const current = pickCurrentInvoice(invoices);
+  if (!current) return [];
+  const row = (invoices || []).find((inv) => invoiceNumberOf(inv) === current.invoiceNumber);
+  if (!row) return [];
+  const amount = roundMoney(row.total ?? row.amount);
+  const paymentDate =
+    invoiceLastPaymentDate(row) ||
+    toCalendarDate(lastPaymentDate) ||
+    current.invoiceDate;
+  if (!(amount > 0) || !paymentDate) return [];
+  const payment = {
+    paymentId: null,
+    reference: null,
+    amount,
+    paymentDate,
+    invoiceNumber: current.invoiceNumber,
+  };
+  return [
+    {
+      amount,
+      anchorDate: paymentDate,
+      invoiceNumber: current.invoiceNumber,
+      fromPayment: true,
+      payments: [payment],
+    },
+  ];
+}
+
+function settlementsForPaidCoverage({ invoices, payments, lastPaymentDate } = {}) {
+  const linked = settlementsFromBilling({ invoices, payments });
+  if (linked.length) return linked;
+  return settlementsFromPaidCurrentInvoice({ invoices, lastPaymentDate });
+}
+
 function settlementPayments(row) {
   if (!row?.fromPayment) return [];
   return (Array.isArray(row.payments) ? row.payments : [])
@@ -489,6 +541,8 @@ module.exports = {
   paymentAppliesToInvoice,
   formatPaymentList,
   settlementsFromBilling,
+  settlementsFromPaidCurrentInvoice,
+  settlementsForPaidCoverage,
   planPaidInvoiceCoverage,
   describePaidCoverageAction,
   paidOutcomeFromResult,

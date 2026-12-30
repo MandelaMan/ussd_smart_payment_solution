@@ -296,6 +296,8 @@ async function bootstrapSync() {
     try {
       const { startScheduledSync } = require("./api/services/reconciliationStore");
       startScheduledSync();
+      const { startInlinePaidRestore } = require("./api/services/paidRestoreWatch");
+      startInlinePaidRestore();
     } catch (e) {
       console.warn("[reconciliation] scheduled sync not started:", e.message);
     }
@@ -309,6 +311,8 @@ async function bootstrapSync() {
       syncLog.warn("redis_unavailable_fallback_inline_sync");
       const { startScheduledSync } = require("./api/services/reconciliationStore");
       startScheduledSync();
+      const { startInlinePaidRestore } = require("./api/services/paidRestoreWatch");
+      startInlinePaidRestore();
       return;
     }
 
@@ -331,6 +335,8 @@ async function bootstrapSync() {
           error: err?.message || String(err),
         });
       }
+      const { startPaidRestoreWatch } = require("./api/services/paidRestoreWatch");
+      startPaidRestoreWatch();
       syncLog.info("inline_workers_and_schedulers_started");
       return;
     }
@@ -343,6 +349,8 @@ async function bootstrapSync() {
     try {
       const { startScheduledSync } = require("./api/services/reconciliationStore");
       startScheduledSync();
+      const { startInlinePaidRestore } = require("./api/services/paidRestoreWatch");
+      startInlinePaidRestore();
     } catch {
       /* ignore */
     }

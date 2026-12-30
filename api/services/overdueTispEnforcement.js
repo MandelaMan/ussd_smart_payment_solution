@@ -13,7 +13,7 @@ const {
 const { normalizeSubscriptionStatus } = require("../utils/subscriptionStatus");
 const {
   planPaidInvoiceCoverage,
-  settlementsFromBilling,
+  settlementsForPaidCoverage,
   currentInvoiceIsSettled,
   describePaidCoverageAction,
   formatPaymentList,
@@ -135,10 +135,21 @@ const OPEN_INVOICE_SQL = `
  * must not block correcting TISP after a quarterly or yearly payment. Anyone
  * still overdue stays on the disconnect path. B2B houses are left out.
  */
-async function listPaidInvoiceCustomers(today, customerId = null) {
+async function listPaidInvoiceCustomers(today, customerId = null, options = {}) {
   const onlyId = Number(customerId);
   const idFilter = Number.isFinite(onlyId) && onlyId > 0 ? "AND c.id = ?" : "";
   const idParams = idFilter ? [onlyId] : [];
+  const onlyDisconnected = options.onlyDisconnected === true;
+  const disconnectedFilter = onlyDisconnected
+    ? `AND LOWER(COALESCE(c.subscription_status, '')) NOT LIKE '%pause%'
+       AND LOWER(COALESCE(c.subscription_status, '')) NOT LIKE '%cancel%'
+       AND (
+         LOWER(COALESCE(c.subscription_status, '')) NOT LIKE '%active%'
+         OR ts.due_date IS NULL
+         OR ts.due_date <= ?
+       )`
+    : "";
+  const disconnectedParams = onlyDisconnected ? [today] : [];
   const customers = await query(
     `SELECT c.id,
             c.customer_number,
@@ -148,6 +159,7 @@ async function listPaidInvoiceCustomers(today, customerId = null) {
             c.payment_frequency,
             c.custom_period_days,
             c.package_price,
+            c.last_payment_date,
             c.tv_count,
             c.decoder_fee_amount,
             c.decoder_fee_required,
@@ -189,8 +201,9 @@ async function listPaidInvoiceCustomers(today, customerId = null) {
              AND paid.payment_date >= DATE_SUB(?, INTERVAL ${PAID_LOOKBACK_DAYS} DAY)
          )
        )
+       ${disconnectedFilter}
        ${idFilter}`,
-    [SETTLED_BALANCE, today, SETTLED_BALANCE, today, today, ...idParams]
+    [SETTLED_BALANCE, today, SETTLED_BALANCE, today, today, ...disconnectedParams, ...idParams]
   );
   if (!customers.length) return [];
 
@@ -200,15 +213,15 @@ async function listPaidInvoiceCustomers(today, customerId = null) {
             zi.invoice_number,
             zi.invoice_date,
             zi.total,
-            zi.balance_due
+            zi.balance_due,
+            JSON_UNQUOTE(JSON_EXTRACT(zi.raw_json, '$.last_payment_date')) AS last_payment_date
      FROM zoho_customer_invoices zi
      JOIN customers c ON c.id = zi.customer_id
      WHERE c.status = 'active'
        AND UPPER(COALESCE(c.customer_type, '')) <> 'B2B'
-       AND zi.balance_due <= ?
        AND zi.invoice_date >= DATE_SUB(?, INTERVAL ${PAID_LOOKBACK_DAYS} DAY)
        AND ${OPEN_INVOICE_SQL.replace(/status/g, "zi.status")}`,
-    [SETTLED_BALANCE, today]
+    [today]
   );
   const payments = await query(
     `SELECT zp.customer_id,
@@ -247,6 +260,7 @@ async function listPaidInvoiceCustomers(today, customerId = null) {
       invoiceDate: row.invoice_date,
       total: row.total,
       balanceDue: row.balance_due,
+      lastPaymentDate: row.last_payment_date || null,
     });
   }
   const paymentsByCustomer = new Map();
@@ -277,6 +291,88 @@ async function listPaidInvoiceCustomers(today, customerId = null) {
     payments: paymentsByCustomer.get(Number(row.id)) || [],
     catalogPrices: pricesByProduct.get(Number(row.product_id)) || [],
   }));
+}
+
+const BILLING_STALE_MS = 30 * 60 * 1000;
+const LIVE_ZOHO_REFRESH_CAP = 8;
+
+/**
+ * Active C2B customers whose service looks off: Suspended, or the TISP due
+ * date is not after today. Paused and cancelled accounts are left out.
+ */
+async function listDisconnectedCustomers(today) {
+  return query(
+    `SELECT c.id,
+            c.customer_number,
+            c.subscription_status,
+            ts.due_date AS tisp_due_date,
+            MAX(zi.synced_at) AS billing_synced_at
+     FROM customers c
+     LEFT JOIN tisp_customer_snapshots ts ON ts.customer_id = c.id
+     LEFT JOIN zoho_customer_invoices zi ON zi.customer_id = c.id
+     WHERE c.status = 'active'
+       AND UPPER(COALESCE(c.customer_type, '')) <> 'B2B'
+       AND LOWER(COALESCE(c.subscription_status, '')) NOT LIKE '%pause%'
+       AND LOWER(COALESCE(c.subscription_status, '')) NOT LIKE '%cancel%'
+       AND (
+         LOWER(COALESCE(c.subscription_status, '')) NOT LIKE '%active%'
+         OR ts.due_date IS NULL
+         OR ts.due_date <= ?
+       )
+     GROUP BY c.id, c.customer_number, c.subscription_status, ts.due_date
+     ORDER BY MAX(zi.synced_at) IS NULL DESC, MAX(zi.synced_at) ASC, c.id ASC`,
+    [today]
+  );
+}
+
+function billingSnapshotIsStale(syncedAt, now = Date.now()) {
+  if (!syncedAt) return true;
+  const at = new Date(syncedAt).getTime();
+  if (!Number.isFinite(at)) return true;
+  return now - at >= BILLING_STALE_MS;
+}
+
+async function refreshCustomerBillingFromZoho(customerId) {
+  const id = Number(customerId);
+  if (!Number.isFinite(id) || id <= 0) {
+    return { ok: false, reason: "missing_customer" };
+  }
+  const integrationSnapshot = require("../repositories/integrationSnapshot.repository");
+  const contactId = await integrationSnapshot.getStoredZohoContactId(id);
+  if (!contactId) return { ok: false, reason: "no_zoho_contact" };
+
+  const { canRunBackgroundBatch } = require("../lib/zohoApiBudget");
+  if (!(await canRunBackgroundBatch(3))) {
+    return { ok: false, reason: "zoho_budget" };
+  }
+
+  const {
+    getInvoices_JS,
+    getCustomerPayments_JS,
+  } = require("../controllers/zoho.controller");
+  const [invoices, payments] = await Promise.all([
+    getInvoices_JS({
+      customer_id: contactId,
+      per_page: 50,
+      throwOnError: true,
+    }),
+    getCustomerPayments_JS({
+      customer_id: contactId,
+      per_page: 50,
+    }),
+  ]);
+  await integrationSnapshot.saveZohoBillingSnapshot(id, {
+    contact: { contact_id: contactId },
+    invoices: invoices || [],
+    payments: payments || [],
+  });
+  try {
+    const { invalidateCustomerZoho } = require("../utils/zohoInvoiceCache");
+    invalidateCustomerZoho(id);
+  } catch {
+    /* best-effort */
+  }
+  return { ok: true };
 }
 
 /**
@@ -755,9 +851,10 @@ async function enforceOverdueInvoicesOnTisp({ today = todayInTimeZone() } = {}) 
       decoder: Number(row.decoder_fee_required) ? resolveDstvOneTimeFee(row) : 0,
       currentInvoiceSettled: currentInvoiceIsSettled(row.invoices),
       hasOverdueUnpaid: overdueIds.has(Number(row.id)),
-      settlements: settlementsFromBilling({
+      settlements: settlementsForPaidCoverage({
         invoices: row.invoices,
         payments: row.payments,
+        lastPaymentDate: row.last_payment_date,
       }),
       today: day,
     }),
@@ -981,9 +1078,10 @@ function paidCoveragePlanForRow(row, { today, tispDueDate, hasOverdueUnpaid }) {
     decoder: Number(row.decoder_fee_required) ? resolveDstvOneTimeFee(row) : 0,
     currentInvoiceSettled: currentInvoiceIsSettled(row.invoices),
     hasOverdueUnpaid: hasOverdueUnpaid === true,
-    settlements: settlementsFromBilling({
+    settlements: settlementsForPaidCoverage({
       invoices: row.invoices,
       payments: row.payments,
+      lastPaymentDate: row.last_payment_date,
     }),
     today,
   });
@@ -1078,6 +1176,67 @@ async function extendPaidCoverageAfterPayment(customerNumber) {
   }
 }
 
+/** Restore suspended customers whose current invoice is paid and still covers today. */
+async function restorePaidSuspendedCustomers({ today } = {}) {
+  const day = toCalendarDate(today) || todayInTimeZone();
+  const jobSettings = await require("./jobSettingsStore").getOverdueTispJobSettings();
+  const disconnected = await listDisconnectedCustomers(day);
+  let liveRefreshes = 0;
+  const results = await mapWithConcurrency(
+    disconnected,
+    jobSettings.concurrency,
+    async (row) => {
+      try {
+        if (
+          liveRefreshes < LIVE_ZOHO_REFRESH_CAP &&
+          billingSnapshotIsStale(row.billing_synced_at)
+        ) {
+          liveRefreshes += 1;
+          try {
+            await refreshCustomerBillingFromZoho(row.id);
+          } catch (err) {
+            console.warn(
+              `Zoho refresh before paid restore failed for ${row.customer_number}:`,
+              err.message
+            );
+          }
+        }
+        return await extendPaidCoverageForCustomerNumber(row.customer_number, {
+          today: day,
+        });
+      } catch (err) {
+        return {
+          ok: false,
+          skipped: false,
+          customerNumber: row.customer_number,
+          error: err.message || "Paid customer restore failed",
+        };
+      }
+    }
+  );
+  const restored = results.filter((row) => row.ok && !row.skipped);
+  const failed = results.filter((row) => !row.ok);
+  return {
+    ok: failed.length === 0,
+    today: day,
+    checked: results.length,
+    restored: restored.length,
+    liveRefreshes,
+    skipped: results.filter((row) => row.ok && row.skipped).length,
+    failed: failed.length,
+    lines: restored.map((row) =>
+      describePaidCoverageAction({
+        ...row,
+        wasDisconnected: true,
+      })
+    ),
+    failures: failed.slice(0, 20).map((row) => ({
+      customerNumber: row.customerNumber,
+      error: row.error,
+    })),
+  };
+}
+
 /** Extend every active customer whose paid invoice covers more than the live TISP date. */
 async function extendPaidCoverageForAllCustomers({ today } = {}) {
   const day = toCalendarDate(today) || todayInTimeZone();
@@ -1108,6 +1267,9 @@ async function extendPaidCoverageForAllCustomers({ today } = {}) {
 module.exports = {
   listOverdueInvoiceCustomers,
   listPaidInvoiceCustomers,
+  listDisconnectedCustomers,
+  billingSnapshotIsStale,
+  refreshCustomerBillingFromZoho,
   alignOneCustomer,
   alignCustomerFromLiveBilling,
   needsLocalSuspendForOverdueSkip,
@@ -1115,5 +1277,6 @@ module.exports = {
   extendPaidCoverageForCustomerNumber,
   extendPaidCoverageAfterPayment,
   extendPaidCoverageForAllCustomers,
+  restorePaidSuspendedCustomers,
   enforceOverdueInvoicesOnTisp,
 };

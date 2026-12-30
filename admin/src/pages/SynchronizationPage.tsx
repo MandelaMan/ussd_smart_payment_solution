@@ -37,6 +37,7 @@ const OTHER_MODULE_ORDER = [
   "reconciliation",
   "products",
   "overdue-tisp",
+  "paid-tisp-restore",
   "auto-resume-pause",
 ];
 

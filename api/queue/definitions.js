@@ -10,6 +10,7 @@ const INTEGRATIONS = {
   RECONCILIATION: "reconciliation",
   PRODUCTS: "products",
   OVERDUE_TISP: "overdue-tisp",
+  PAID_TISP_RESTORE: "paid-tisp-restore",
   AUTO_RESUME_PAUSE: "auto-resume-pause",
 };
 
@@ -68,6 +69,11 @@ const QUEUE_CONFIG = {
     name: "overdue-tisp",
     dlqName: "overdue-tisp-dlq",
     defaultJobName: "enforce-overdue-tisp",
+  },
+  [INTEGRATIONS.PAID_TISP_RESTORE]: {
+    name: "paid-tisp-restore",
+    dlqName: "paid-tisp-restore-dlq",
+    defaultJobName: "restore-paid-suspended",
   },
   [INTEGRATIONS.AUTO_RESUME_PAUSE]: {
     name: "auto-resume-pause",

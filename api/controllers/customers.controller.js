@@ -10590,6 +10590,34 @@ async function getCustomerInvoices(req, res, next) {
       }
     }
 
+    const subscription = String(
+      customer.subscriptionStatus || customer.subscription_status || ""
+    ).toLowerCase();
+    const looksSuspended =
+      subscription.includes("suspend") ||
+      subscription.includes("disconnect") ||
+      subscription.includes("inactive") ||
+      !subscription.includes("active");
+    if (
+      Number(zoho?.unpaidCount) === 0 &&
+      customer.status !== "cancelled" &&
+      looksSuspended
+    ) {
+      try {
+        const {
+          extendPaidCoverageForCustomerNumber,
+        } = require("../services/overdueTispEnforcement");
+        await extendPaidCoverageForCustomerNumber(
+          customer.customerNumber || customer.customer_number
+        );
+      } catch (e) {
+        console.warn(
+          `paid TISP restore on invoice load failed for ${customer.customerNumber}:`,
+          e.message
+        );
+      }
+    }
+
     return res.json({
       invoices: zoho.invoices,
       zohoLinked: zoho.linked,
@@ -11012,6 +11040,27 @@ async function refreshCustomerStatus(req, res, next) {
         overdueAlign = { ok: false, error: e.message || "align failed" };
       }
 
+      let paidRestore = null;
+      if (customer.status !== "cancelled") {
+        try {
+          const {
+            extendPaidCoverageForCustomerNumber,
+          } = require("../services/overdueTispEnforcement");
+          paidRestore = await extendPaidCoverageForCustomerNumber(
+            customer.customerNumber || customer.customer_number
+          );
+          if (paidRestore?.ok && !paidRestore?.skipped) {
+            customer = await attachTispDueDate(await store.getCustomerById(id));
+          }
+        } catch (e) {
+          console.warn(
+            `paid TISP restore on refresh failed for customer ${id}:`,
+            e.message
+          );
+          paidRestore = { ok: false, error: e.message || "restore failed" };
+        }
+      }
+
       return res.json({
         customer,
         events,
@@ -11022,6 +11071,7 @@ async function refreshCustomerStatus(req, res, next) {
           migrated: tispMigrated,
           dueDate: customer.tispDueDate || null,
           overdueAlign,
+          paidRestore,
         },
       });
     } finally {

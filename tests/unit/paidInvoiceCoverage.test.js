@@ -5,6 +5,8 @@ const {
   planPaidInvoiceCoverage,
   currentInvoiceIsSettled,
   settlementsFromBilling,
+  settlementsFromPaidCurrentInvoice,
+  settlementsForPaidCoverage,
   describePaidCoverageAction,
   paidOutcomeFromResult,
 } = require("../../api/utils/paidInvoiceCoverage");
@@ -494,6 +496,67 @@ describe("paid invoice coverage", () => {
     assert.equal(plan.action, "extend");
     assert.equal(plan.frequency, "yearly");
     assert.equal(plan.dueDate, "2027-11-01");
+  });
+
+  it("covers a paid current invoice when the payment snapshot is missing", () => {
+    const invoices = [
+      {
+        invoiceNumber: "INV-NOW",
+        invoiceId: "30",
+        invoiceDate: "2026-12-23",
+        total: 4700,
+        balanceDue: 0,
+        lastPaymentDate: "2026-12-23",
+      },
+    ];
+    const settlements = settlementsForPaidCoverage({
+      invoices,
+      payments: [],
+      lastPaymentDate: "2026-12-23",
+    });
+    assert.equal(settlements.length, 1);
+    assert.equal(settlements[0].invoiceNumber, "INV-NOW");
+    assert.equal(settlements[0].anchorDate, "2026-12-23");
+
+    const plan = planPaidInvoiceCoverage({
+      accountStatus: "active",
+      subscriptionStatus: "Suspended",
+      tispDueDate: "2026-12-30",
+      packagePrice: 4700,
+      paymentFrequency: "monthly",
+      currentInvoiceSettled: true,
+      settlements,
+      today: "2026-12-30",
+    });
+    assert.equal(plan.action, "extend");
+    assert.equal(plan.dueDate, "2027-01-23");
+    assert.equal(plan.wasDisconnected, true);
+  });
+
+  it("does not invent coverage from a paid invoice whose period has ended", () => {
+    const settlements = settlementsFromPaidCurrentInvoice({
+      invoices: [
+        {
+          invoiceNumber: "INV-OLD",
+          invoiceId: "31",
+          invoiceDate: "2026-10-23",
+          total: 4700,
+          balanceDue: 0,
+          lastPaymentDate: "2026-10-23",
+        },
+      ],
+    });
+    const plan = planPaidInvoiceCoverage({
+      accountStatus: "active",
+      subscriptionStatus: "Suspended",
+      tispDueDate: "2026-11-23",
+      packagePrice: 4700,
+      paymentFrequency: "monthly",
+      currentInvoiceSettled: true,
+      settlements,
+      today: "2026-12-30",
+    });
+    assert.equal(plan.reason, "no_covering_payment");
   });
 
   it("does not treat a payment linked to another invoice as an orphan", () => {

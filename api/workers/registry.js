@@ -8,6 +8,7 @@ const { processPaymentSyncJob } = require("./payment.worker");
 const { processReconciliationSyncJob } = require("./reconciliation.worker");
 const { processProductsSyncJob } = require("./products.worker");
 const { processOverdueTispJob } = require("./overdueTisp.worker");
+const { processPaidTispRestoreJob } = require("./paidTispRestore.worker");
 const { processAutoResumePauseJob } = require("./autoResumePause.worker");
 const { createZohoModuleProcessor } = require("./zohoModule.worker");
 const syncJobRepo = require("../repositories/syncJob.repository");
@@ -26,6 +27,7 @@ const HANDLERS = {
   reconciliation: processReconciliationSyncJob,
   products: processProductsSyncJob,
   "overdue-tisp": processOverdueTispJob,
+  "paid-tisp-restore": processPaidTispRestoreJob,
   "auto-resume-pause": processAutoResumePauseJob,
 };
 

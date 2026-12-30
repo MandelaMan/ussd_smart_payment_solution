@@ -18,6 +18,7 @@ const LABELS = {
   [INTEGRATIONS.RECONCILIATION]: "Billing reconciliation",
   [INTEGRATIONS.PRODUCTS]: "Products / packages",
   [INTEGRATIONS.OVERDUE_TISP]: "Paid and overdue invoices on TISP",
+  [INTEGRATIONS.PAID_TISP_RESTORE]: "Restore paid suspended customers",
   [INTEGRATIONS.AUTO_RESUME_PAUSE]: "Auto-resume expired pauses",
 };
 

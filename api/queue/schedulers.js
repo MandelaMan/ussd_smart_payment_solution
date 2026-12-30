@@ -98,6 +98,13 @@ const ALL_SCHEDULES = [
     enabled: true,
   },
   {
+    integration: INTEGRATIONS.PAID_TISP_RESTORE,
+    jobId: "repeat-paid-tisp-restore",
+    intervalMs: env.PAID_TISP_RESTORE_INTERVAL_MS,
+    payload: { triggeredBy: "scheduled" },
+    enabled: true,
+  },
+  {
     integration: INTEGRATIONS.AUTO_RESUME_PAUSE,
     jobId: "repeat-auto-resume-pause",
     intervalMs: 60 * 60 * 1000,
@@ -231,6 +238,10 @@ async function triggerInitialSync() {
     {
       integration: INTEGRATIONS.RECONCILIATION,
       payload: { triggeredBy: "boot", fullZoho: false, browseOnly: true },
+    },
+    {
+      integration: INTEGRATIONS.PAID_TISP_RESTORE,
+      payload: { triggeredBy: "boot" },
     },
   ];
 

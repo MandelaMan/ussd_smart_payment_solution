@@ -238,6 +238,19 @@ async function processCustomerSyncJob(job) {
     ...result,
   });
 
+  try {
+    const { enqueueSync } = require("../queue/manager");
+    await enqueueSync(
+      require("../queue/definitions").INTEGRATIONS.PAID_TISP_RESTORE,
+      { triggeredBy: "customer-sync" },
+      { dedupeKey: "paid-tisp-restore-after-customers" }
+    );
+  } catch (err) {
+    syncLog.warn("paid_restore_after_customer_sync_failed", {
+      error: err?.message || String(err),
+    });
+  }
+
   return result;
 }
 

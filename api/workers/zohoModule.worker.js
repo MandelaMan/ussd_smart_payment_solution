@@ -134,6 +134,23 @@ function createZohoModuleProcessor(integration) {
       ...result,
     });
 
+    if (integration === "invoices" || integration === "zoho-payments") {
+      try {
+        const { enqueueSync } = require("../queue/manager");
+        const { INTEGRATIONS } = require("../queue/definitions");
+        await enqueueSync(
+          INTEGRATIONS.PAID_TISP_RESTORE,
+          { triggeredBy: integration },
+          { dedupeKey: `paid-tisp-restore-after-${integration}` }
+        );
+      } catch (err) {
+        syncLog.warn("paid_restore_after_zoho_sync_failed", {
+          integration,
+          error: err?.message || String(err),
+        });
+      }
+    }
+
     return payload;
   };
 }
