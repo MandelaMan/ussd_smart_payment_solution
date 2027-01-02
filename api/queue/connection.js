@@ -22,7 +22,8 @@ function defaultJobOptions(integration) {
   // up on the next pass instead of replaying the whole sweep.
   const attempts =
     integration === INTEGRATIONS.OVERDUE_TISP ||
-    integration === INTEGRATIONS.PAID_TISP_RESTORE
+    integration === INTEGRATIONS.PAID_TISP_RESTORE ||
+    integration === INTEGRATIONS.PAYMENT_PACKAGE_MATCH
       ? 1
       : env.MAX_RETRIES + 1;
   return {

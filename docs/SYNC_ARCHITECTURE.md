@@ -44,6 +44,7 @@ TISP  Zoho  M-Pesa
 | `reconciliation`| `reconciliation-sync`  | 15 min quick / 6 hr full Zoho | Zoho + TISP |
 | `products`      | `products-sync`        | 1 hour           | MySQL (local)   |
 | `paid-tisp-restore` | `paid-tisp-restore` | 5 min         | TISP (local Zoho snapshot) |
+| `payment-package-match` | `payment-package-match` | 6 hours | Local snapshots; Zoho only for mismatches |
 
 Each queue has a dead-letter queue (`*-dlq`) for jobs that exhaust retries.
 
@@ -56,6 +57,7 @@ Zoho Books limits organizations to **10,000 API calls per day**. The system enfo
 - **Background sync** may only use `ZOHO_DAILY_API_LIMIT - ZOHO_DAILY_API_RESERVE` calls
 - **Invoice worker** pauses mid-run and saves cursor when budget is low
 - **Scheduled full reconciliation** downgrades to quick sync (no Zoho) if estimated calls exceed remaining budget
+- **Payment package match** reads local snapshots first and only calls Zoho for mismatched recurring invoices, with a per-run cap
 - **Manual sync** uses the interactive pool (can consume the reserve)
 
 Configure in `.env`:

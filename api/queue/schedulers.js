@@ -111,6 +111,13 @@ const ALL_SCHEDULES = [
     payload: { triggeredBy: "scheduled" },
     enabled: true,
   },
+  {
+    integration: INTEGRATIONS.PAYMENT_PACKAGE_MATCH,
+    jobId: "repeat-payment-package-match",
+    intervalMs: env.PAYMENT_PACKAGE_MATCH_INTERVAL_MS,
+    payload: { triggeredBy: "scheduled" },
+    enabled: true,
+  },
 ];
 
 const SCHEDULES = ALL_SCHEDULES.filter((s) => s.enabled);
@@ -175,7 +182,8 @@ async function registerRepeatableJobs() {
         removeOnComplete: true,
         removeOnFail: false,
         ...(schedule.integration === INTEGRATIONS.OVERDUE_TISP ||
-        schedule.integration === INTEGRATIONS.PAID_TISP_RESTORE
+        schedule.integration === INTEGRATIONS.PAID_TISP_RESTORE ||
+        schedule.integration === INTEGRATIONS.PAYMENT_PACKAGE_MATCH
           ? { attempts: 1 }
           : {}),
       }

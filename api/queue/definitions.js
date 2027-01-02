@@ -12,6 +12,7 @@ const INTEGRATIONS = {
   OVERDUE_TISP: "overdue-tisp",
   PAID_TISP_RESTORE: "paid-tisp-restore",
   AUTO_RESUME_PAUSE: "auto-resume-pause",
+  PAYMENT_PACKAGE_MATCH: "payment-package-match",
 };
 
 const QUEUE_CONFIG = {
@@ -79,6 +80,11 @@ const QUEUE_CONFIG = {
     name: "auto-resume-pause",
     dlqName: "auto-resume-pause-dlq",
     defaultJobName: "auto-resume-expired-pauses",
+  },
+  [INTEGRATIONS.PAYMENT_PACKAGE_MATCH]: {
+    name: "payment-package-match",
+    dlqName: "payment-package-match-dlq",
+    defaultJobName: "match-package-to-last-payment",
   },
 };
 

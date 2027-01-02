@@ -502,6 +502,24 @@ const getInvoices_JS = async (params = {}) => {
   }
 };
 
+const getInvoice_JS = async (invoiceId) => {
+  if (!invoiceId) return null;
+  try {
+    const data = await withTimeout(
+      callZoho(`invoices/${invoiceId}`, "GET"),
+      10_000,
+      "get-invoice",
+    );
+    return data.invoice || data || null;
+  } catch (error) {
+    console.error(
+      "getInvoice_JS error:",
+      error.response?.data || error.message,
+    );
+    return null;
+  }
+};
+
 /**
  * Open invoices for this contact, newest first.
  * Status.Unpaid alone misses drafts and, on some orgs, partial and overdue
@@ -2783,6 +2801,7 @@ module.exports = {
 
   // Programmatic/core JS functions
   getInvoices_JS,
+  getInvoice_JS,
   listOpenInvoicesForCustomer_JS,
   getRecurringInvoices_JS,
   getRecurringInvoice_JS,
